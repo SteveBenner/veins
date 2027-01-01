@@ -1,0 +1,146 @@
+namespace veins
+
+pub struct NotebookCell {
+    code: bool
+    line: u32
+    text: str
+}
+
+pub struct Notebook {
+    language: Language
+    cells: Vec<NotebookCell>
+}
+
+struct DocNames {
+    kernel: str
+    info: str
+    cell: str
+    spec: str
+}
+
+@derive(Copy)
+struct DocMark {
+    at: u64
+    line: u32
+    found: bool
+}
+
+pub fn read_notebook(src: [u8]) -> Notebook fails { Refusal } {
+    doc_notebook(src[doc_after_bom(src)..]) catch {
+        std.json.Bad { .. } => fail .Corrupt
+        r => fail r
+    }
+}
+
+fn doc_notebook(src: [u8]) -> Notebook fails { std.json.Bad, Refusal } {
+    let out = Notebook { language: .Unknown, cells: [] }
+    let names = DocNames { kernel: "", info: "", cell: "", spec: "" }
+    let mark = DocMark { at: 0, line: 1, found: false }
+    let p = std.json.Pull.new(src)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "cells") {
+            doc_cells(src, mut p, mut mark, mut names, mut out)?
+        } else if std.json.key_eq(key, "worksheets") {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(inner) {
+                    if std.json.key_eq(inner, "cells") {
+                        doc_cells(src, mut p, mut mark, mut names, mut out)?
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            }
+        } else if std.json.key_eq(key, "metadata") && p.peek_kind()? == .Object {
+            doc_notebook_names(mut p, mut names)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() || !mark.found { fail .Corrupt }
+    for name in [names.kernel, names.info, names.cell, names.spec] {
+        if out.language == .Unknown { out.language = doc_kernel_language(name) }
+    }
+    out
+}
+
+fn doc_notebook_names(mut p: std.json.Pull, mut names: DocNames) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        let spec = std.json.key_eq(key, "kernelspec")
+        let info = std.json.key_eq(key, "language_info")
+        if (!spec && !info) || p.peek_kind()? != .Object {
+            p.skip_value()?
+            continue
+        }
+        p.enter_object()?
+        while p.next_field_key()? is .Some(inner) {
+            let language = std.json.key_eq(inner, "language")
+            let name = std.json.key_eq(inner, "name")
+            if (!language && !name) || p.peek_kind()? != .Str {
+                p.skip_value()?
+                continue
+            }
+            let value = p.read_str()?
+            if spec && language { names.kernel = value } else if spec { names.spec = value } else if name { names.info = value }
+        }
+    }
+}
+
+fn doc_cells(src: [u8], mut p: std.json.Pull, mut mark: DocMark, mut names: DocNames, mut out: Notebook) fails { std.json.Bad } {
+    mark.found = true
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let at = std.json.skip_ws(src, p.offset())
+        for b in src[mark.at..at] { if b == '\n' { mark.line += 1 } }
+        mark.at = at
+        let cell = NotebookCell { code: false, line: mark.line, text: "" }
+        p.enter_object()?
+        while p.next_field_key()? is .Some(key) {
+            let kind = std.json.key_eq(key, "cell_type")
+            let source = std.json.key_eq(key, "source") || std.json.key_eq(key, "input")
+            let language = std.json.key_eq(key, "language")
+            if source {
+                cell.text = doc_cell_text(mut p)?
+            } else if kind {
+                cell.code = p.read_str()? == "code"
+            } else if language && p.peek_kind()? == .Str {
+                names.cell = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        }
+        out.cells.push(cell)
+    }
+}
+
+fn doc_cell_text(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? == .Str { return p.read_str()? }
+    let text: str = ""
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) { text.push(p.read_str()?) }
+    text
+}
+
+fn doc_kernel_language(name: str) -> Language {
+    let key = doc_part_key(name)
+    if key.starts_with("python") || key.starts_with("ipython") { return .Python }
+    if key.starts_with("ruby") || key == "iruby" { return .Ruby }
+    if key == "rust" || key == "evcxr" { return .Rust }
+    if key == "typescript" || key == "deno" { return .TypeScript }
+    if key.starts_with("javascript") || key == "node" { return .JavaScript }
+    if key == "bash" || key == "sh" || key == "shell" { return .Bash }
+    if key == "c" { return .C }
+    if key == "c++" || key == "cpp" { return .Cpp }
+    if key == "java" { return .Java }
+    if key == "go" || key == "golang" { return .Go }
+    if key == "csharp" || key == "c#" || key == "cs" { return .CSharp }
+    if key == "kotlin" || key == "kt" { return .Kotlin }
+    if key == "php" { return .Php }
+    if key == "swift" { return .Swift }
+    if key == "lua" { return .Lua }
+    if key == "blood" { return .Blood }
+    .Unknown
+}

@@ -1,0 +1,136 @@
+namespace veins
+
+const PA_DAY_S: i64 = 86400
+const PA_WINDOW_DAYS: i64 = 90
+const PA_HALF_LIFE_DAYS: f64 = 30.0
+const PA_ALL_COMMITS: u64 = 1000000
+const PA_ADVICE: str = "advice only: in a test on this code, the top 10% held 27% of the files fixed later, and 6% of the listed files needed a fix"
+
+@derive(Copy)
+struct PaHeat {
+    weight: f64
+    commits: u32
+    last: i64
+}
+
+struct PaRisk {
+    path: str
+    file: u32
+    heat: PaHeat
+}
+
+fn pa_window(c: Checkout, since: i64) -> (Vec<Commit>, bool) needs { std.sys.Fs } fails { Refusal } {
+    let ask: u64 = 1000
+    while true {
+        let commits = history(c, ask)?
+        let whole = commits.len() < ask || commits[commits.len() - 1].at < since
+        if whole || ask >= 16000 { return (commits, whole) }
+        ask = ask * 4
+    }
+    ([], true)
+}
+
+fn pa_every(c: Checkout) -> (Vec<Commit>, bool) needs { std.sys.Fs } fails { Refusal } {
+    let commits = history(c, PA_ALL_COMMITS)?
+    let whole = commits.len() < PA_ALL_COMMITS
+    (commits, whole)
+}
+
+fn pa_heat(commits: [Commit], now: i64, since: i64) -> Map<str, PaHeat> {
+    let out: Map<str, PaHeat> = Map.new()
+    for c in commits {
+        if c.at < since { continue }
+        let age = std.num.max(now - c.at, 0).to_f64() / PA_DAY_S.to_f64()
+        let weight = std.f64.exp2(0.0 - age / PA_HALF_LIFE_DAYS)
+        for p in c.paths {
+            let h = out.remove(p) ?? PaHeat { weight: 0.0, commits: 0, last: 0 }
+            h.weight += weight
+            h.commits += 1
+            h.last = std.num.max(h.last, c.at)
+            out.insert(p.clone(), h)
+        }
+    }
+    out
+}
+
+fn pa_file_callers(g: Graph, f: SourceFile) -> (u64, str) {
+    let outside: Set<u32> = Set.new()
+    let best = ""
+    let most: u64 = 0
+    for id in f.first_symbol..f.first_symbol + f.symbol_count {
+        let mine: Set<u32> = Set.new()
+        for e in edges_into(g, id) {
+            if !(e.kind is .Call | .Construct) || e.certainty is .Ambiguous { continue }
+            if e.source != id { let _ = mine.insert(e.source) }
+            if e.source < f.first_symbol || e.source >= f.first_symbol + f.symbol_count { let _ = outside.insert(e.source) }
+        }
+        if mine.len() > most {
+            most = mine.len()
+            best = shown_name(symbol_row(g, id))
+        }
+    }
+    (outside.len(), best)
+}
+
+fn pa_ago(now: i64, at: i64) -> str {
+    let days = std.num.max(now - at, 0) / PA_DAY_S
+    if days == 0 { "today" } else if days == 1 { "1 day ago" } else { "$days days ago" }
+}
+
+pub fn cmd_risk(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let given = read_args(args, ["commits"], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() > 0 { return usage("risk [--commits] [--limit N]") }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    defer close_session(move s)
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let plain = has_switch(given, "commits")
+    let since = if plain { 0 } else { now - PA_WINDOW_DAYS * PA_DAY_S }
+    let (commits, whole) = if plain { pa_every(c)? } else { pa_window(c, since)? }
+    let heat = pa_heat(commits, now, since)
+    let rows: Vec<PaRisk> = []
+    let other: u64 = 0
+    for i in 0..file_count(s.graph) {
+        let f = file_row(s.graph, i)
+        let .Some(h) = heat.remove(f.path) else { continue }
+        if !pa_is_code(f.language) || pa_left_out(f.path) {
+            other += 1
+            continue
+        }
+        rows.push(PaRisk { path: f.path.clone(), file: i, heat: h })
+    }
+    let a = answer_new()
+    a.lines.push(if plain { "files by the number of commits that changed them, in ${pa_counted(commits.len(), "commit", "commits")} without merges" } else { PA_ADVICE.clone() })
+    if rows.len() == 0 {
+        let span = if plain { "" } else { " in the last $PA_WINDOW_DAYS days" }
+        a.lines.push("no source file changed$span, in ${pa_counted(commits.len(), "commit", "commits")}")
+        a.status = 1
+        return a
+    }
+    if plain { for i in 0..rows.len() { rows[i].heat.weight = rows[i].heat.commits.to_f64() } }
+    rows.sort_by { x, y => if x.heat.weight != y.heat.weight { y.heat.weight.cmp(x.heat.weight) } else { x.path.cmp(y.path) } }
+    let lines: Vec<str> = []
+    let limit = list_limit(given)
+    for r in rows {
+        if lines.len() >= limit {
+            lines.push("")
+            continue
+        }
+        let f = file_row(s.graph, r.file)
+        let (callers, best) = pa_file_callers(s.graph, f)
+        if lines.len() == 0 {
+            a.next = if best.len() > 0 { "veins impact ${shell_word(best)}" } else { "veins outline ${shell_word(r.path)}" }
+        }
+        let n = pa_counted(r.heat.commits.to_u64(), "commit", "commits")
+        let called = if callers == 0 { "" } else { ", ${pa_counted(callers, "caller", "callers")} in other files" }
+        if plain {
+            lines.push("${r.path} $n, last ${pa_ago(now, r.heat.last)}, ${f.lines} lines$called")
+            continue
+        }
+        lines.push("${r.path} $n, last ${pa_ago(now, r.heat.last)}, weight ${std.text.fmt_f64_fixed(r.heat.weight, 1)}, ${f.lines} lines$called")
+    }
+    put_cut(mut a, lines, limit)
+    if other > 0 { a.lines.push("left out: ${pa_counted(other, "changed file that is", "changed files that are")} documents, configuration, vendored, or generated") }
+    if !whole { a.lines.push("history cut: only the last ${commits.len()} commits were counted") }
+    a
+}

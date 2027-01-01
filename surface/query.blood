@@ -1,0 +1,369 @@
+namespace veins
+
+const QU_USAGE: str = "query KIND [FIELD=VALUE ...] [--sort FIELD] [--count FIELD] [--limit N], or query --schema"
+
+struct QuTerm {
+    side: str
+    field: str
+    no: bool
+    part: bool
+    words: Vec<str>
+    low: u64
+    high: u64
+}
+
+struct QuAsk {
+    kind: str
+    terms: Vec<QuTerm>
+    sort: str
+    count: str
+    limit: u64
+    wrong: str
+}
+
+@derive(Copy)
+struct QuRow {
+    id: u32
+    order: u64
+}
+
+const QU_NUMBERS: [str; 8] = ["line", "lines", "args", "members", "callers", "calls", "bytes", "symbols"]
+const QU_TEXTS: [str; 8] = ["name", "path", "language", "kind", "owner", "signature", "exported", "certainty"]
+const QU_NODES: [str; 15] = ["file", "module", "class", "struct", "enum", "interface", "trait", "function", "method", "constant", "variable", "field", "alias", "section", "key"]
+const QU_EDGES: [str; 7] = ["call", "construct", "import", "inherit", "type-use", "value-use", "mention"]
+
+fn qu_edge_word(k: RefKind) -> str {
+    match k {
+        .Call => "call"
+        .Construct => "construct"
+        .Import => "import"
+        .Inherit => "inherit"
+        .TypeUse => "type-use"
+        .ValueUse => "value-use"
+        .Mention => "mention"
+    }
+}
+
+fn qu_is_edge(kind: str) -> bool { kind == "edge" || listed(QU_EDGES, kind) }
+
+fn qu_side(text: str) -> (str, str) {
+    for side in ["from", "to"] { if text.starts_with("$side.") { return (side.clone(), text[side.len() + 1..].clone()) } }
+    ("", text.clone())
+}
+
+fn qu_field_fits(kind: str, side: str, field: str) -> bool {
+    if qu_is_edge(kind) && side.len() == 0 { return field is "line" | "certainty" | "kind" }
+    if !qu_is_edge(kind) && side.len() > 0 || field == "certainty" { return false }
+    listed(QU_NUMBERS, field) || listed(QU_TEXTS, field)
+}
+
+fn qu_number(text: str) -> Option<u64> {
+    if !is_number(text) { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() { n = n * 10 + (text.byte(i) - '0').to_u64() }
+    .Some(n)
+}
+
+fn qu_term(kind: str, text: str) -> Option<QuTerm> {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) != '=' && text.byte(at) != '~' && text.byte(at) != '!' { at += 1 }
+    let no = at < text.len() && text.byte(at) == '!'
+    let op = if no { at + 1 } else { at }
+    if at == 0 || op >= text.len() || !(text.byte(op) == '=' || text.byte(op) == '~') { return .None }
+    let (side, field) = qu_side(text[0..at].clone())
+    if !qu_field_fits(kind, side, field) { return .None }
+    let value = text[op + 1..].clone()
+    let out = QuTerm { side: side, field: field.clone(), no: no, part: text.byte(op) == '~', words: [], low: 0, high: 0xffff_ffff_ffff_ffff }
+    if !listed(QU_NUMBERS, field) {
+        for w in value.split(",") { out.words.push(std.text.ascii_lower_str(w)) }
+        return .Some(out)
+    }
+    if out.part { return .None }
+    let ends = value.split("..")
+    if ends.len() > 2 || value == ".." || value.len() == 0 { return .None }
+    if ends[0].len() > 0 {
+        let .Some(n) = qu_number(ends[0]) else { return .None }
+        out.low = n
+        if ends.len() == 1 { out.high = n }
+    }
+    if ends.len() == 2 && ends[1].len() > 0 {
+        let .Some(n) = qu_number(ends[1]) else { return .None }
+        out.high = n
+    }
+    .Some(out)
+}
+
+fn qu_owner(g: Graph, id: u32) -> str {
+    let owner = symbol_owner(g, id)
+    if owner == NONE || symbol_kind(g, owner) is .File { "" } else { shown_name(symbol_row(g, owner)) }
+}
+
+fn qu_text(g: Graph, id: u32, field: str) -> str {
+    match field {
+        "name" => shown_name(symbol_row(g, id))
+        "path" => file_row(g, symbol_file(g, id)).path
+        "language" => language_word(file_row(g, symbol_file(g, id)).language)
+        "kind" => kind_word(symbol_kind(g, id))
+        "owner" => qu_owner(g, id)
+        "signature" => symbol_row(g, id).signature
+        "exported" => if symbol_row(g, id).exported { "yes" } else { "no" }
+        _ => ""
+    }
+}
+
+fn qu_distinct(g: Graph, id: u32, inward: bool) -> u64 {
+    let seen: Set<u32> = Set.new()
+    for e in if inward { edges_into(g, id) } else { edges_from(g, id) } {
+        if !(e.kind is .Call | .Construct) || e.certainty is .Ambiguous || e.source == e.target { continue }
+        let _ = seen.insert(if inward { e.source } else { e.target })
+    }
+    seen.len()
+}
+
+fn qu_members(g: Graph, id: u32) -> u64 {
+    let f = file_row(g, symbol_file(g, id))
+    let n: u64 = 0
+    for i in id + 1..f.first_symbol + f.symbol_count { if symbol_owner(g, i) == id { n += 1 } }
+    n
+}
+
+fn qu_count(g: Graph, id: u32, field: str) -> u64 {
+    match field {
+        "line" => symbol_row(g, id).start_line.to_u64()
+        "lines" => {
+            if symbol_kind(g, id) is .File { return file_row(g, symbol_file(g, id)).lines.to_u64() }
+            let s = symbol_row(g, id)
+            s.end_line.to_u64() + 1 - s.start_line.to_u64()
+        }
+        "args" => {
+            let s = symbol_row(g, id)
+            if s.max_args == ANY_ARGS { s.min_args.to_u64() } else { s.max_args.to_u64() }
+        }
+        "members" => qu_members(g, id)
+        "callers" => qu_distinct(g, id, true)
+        "calls" => qu_distinct(g, id, false)
+        "bytes" => {
+            if symbol_kind(g, id) is .File { return file_row(g, symbol_file(g, id)).size }
+            let s = symbol_row(g, id)
+            s.end_byte.to_u64() - s.start_byte.to_u64()
+        }
+        _ => file_row(g, symbol_file(g, id)).symbol_count.to_u64() - 1
+    }
+}
+
+fn qu_says(t: QuTerm, value: str) -> bool {
+    let low = std.text.ascii_lower_str(value)
+    for w in t.words {
+        if t.part {
+            if std.text.contains(low, w) { return true }
+        } else if low == w || (t.field == "name" && (low.ends_with("::$w") || low.ends_with(".$w") || low.ends_with("#$w"))) { return true }
+    }
+    false
+}
+
+fn qu_holds(g: Graph, id: u32, t: QuTerm) -> bool {
+    let fits = if listed(QU_NUMBERS, t.field) {
+        let n = qu_count(g, id, t.field)
+        n >= t.low && n <= t.high
+    } else { qu_says(t, qu_text(g, id, t.field)) }
+    fits != t.no
+}
+
+fn qu_edge_holds(g: Graph, e: Edge, t: QuTerm) -> bool {
+    if t.side == "from" { return qu_holds(g, e.source, t) }
+    if t.side == "to" { return qu_holds(g, e.target, t) }
+    let fits = match t.field {
+        "line" => e.line.to_u64() >= t.low && e.line.to_u64() <= t.high
+        "certainty" => qu_says(t, ch_certainty(e.certainty))
+        _ => qu_says(t, qu_edge_word(e.kind))
+    }
+    fits != t.no
+}
+
+fn qu_dear(field: str) -> bool { field is "callers" | "calls" | "members" | "signature" }
+
+fn qu_tally(mut a: Answer, counts: Map<str, u64>, limit: u64) {
+    let names: Vec<str> = []
+    for k in counts.keys_view() { names.push(k.clone()) }
+    names.sort_by { x, y =>
+        let n = counts.get(x) ?? 0
+        let m = counts.get(y) ?? 0
+        if n != m { m.cmp(n) } else { x.cmp(y) }
+    }
+    let rows: Vec<str> = []
+    for n in names { rows.push("  ${counts.get(n) ?? 0} ${if n.len() == 0 { "(none)" } else { n }}") }
+    put_cut(mut a, rows, limit)
+}
+
+fn qu_add(mut counts: Map<str, u64>, key: str) {
+    let n = counts.get(key) ?? 0
+    counts.insert(key.clone(), n + 1)
+}
+
+fn qu_value(g: Graph, id: u32, field: str) -> str {
+    if listed(QU_NUMBERS, field) { "${qu_count(g, id, field)}" } else { qu_text(g, id, field) }
+}
+
+fn qu_shown(g: Graph, id: u32, q: QuAsk) -> str {
+    let fields: Vec<str> = []
+    for t in q.terms { if listed(QU_NUMBERS, t.field) && !listed(fields, t.field) { fields.push(t.field.clone()) } }
+    if q.sort.len() > 0 && !listed(fields, q.sort) { fields.push(q.sort.clone()) }
+    let out = "  ${re_heading(g, id)}"
+    for f in fields { out = "$out, $f ${qu_value(g, id, f)}" }
+    out
+}
+
+fn qu_nodes(g: Graph, q: QuAsk) -> Answer {
+    let rows: Vec<QuRow> = []
+    let counts: Map<str, u64> = Map.new()
+    let searched: u64 = 0
+    for id in 0..symbol_count(g) {
+        let kind = symbol_kind(g, id)
+        if q.kind == "symbol" && kind is .File || q.kind != "symbol" && kind_word(kind) != q.kind { continue }
+        searched += 1
+        let fits = true
+        for t in q.terms { if fits && !qu_holds(g, id, t) { fits = false } }
+        if !fits { continue }
+        if q.count.len() > 0 { qu_add(mut counts, qu_value(g, id, q.count)) }
+        rows.push(QuRow { id: id, order: if q.sort.len() > 0 { qu_count(g, id, q.sort) } else { 0 } })
+    }
+    if rows.len() == 0 { return nothing("none of ${re_many(searched, q.kind)} fits") }
+    if q.sort.len() > 0 { rows.sort_by { x, y => if x.order != y.order { y.order.cmp(x.order) } else { x.id.cmp(y.id) } } }
+    let a = answer_new()
+    a.lines.push("${re_number(rows.len())} of ${re_many(searched, q.kind)}")
+    if q.count.len() > 0 {
+        qu_tally(mut a, counts, q.limit)
+    } else {
+        let shown = std.num.min(rows.len(), q.limit)
+        for i in 0..shown { a.lines.push(qu_shown(g, rows[i].id, q)) }
+        if rows.len() > shown { a.lines.push("  ${rows.len() - shown} more, use --limit ${rows.len()}") }
+    }
+    let first = rows[0].id
+    a.next = if symbol_kind(g, first) is .File { "veins outline ${shell_word(file_row(g, symbol_file(g, first)).path)}" } else { "veins find ${shell_word(shown_name(symbol_row(g, first)))}" }
+    a
+}
+
+fn qu_edge_value(g: Graph, e: Edge, field: str) -> str {
+    let (side, name) = qu_side(field)
+    if side == "from" { return qu_value(g, e.source, name) }
+    if side == "to" { return qu_value(g, e.target, name) }
+    match name {
+        "line" => "${e.line}"
+        "certainty" => ch_certainty(e.certainty)
+        _ => qu_edge_word(e.kind)
+    }
+}
+
+fn qu_edges(g: Graph, q: QuAsk) -> Answer {
+    let asked = q.count == "certainty"
+    for t in q.terms { if t.field == "certainty" { asked = true } }
+    let rows: Vec<Edge> = []
+    let total: u64 = 0
+    let searched: u64 = 0
+    let unsure: u64 = 0
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..edge_count(g) {
+        let e = edge_at(g, i)
+        if e.target == NONE || q.kind != "edge" && qu_edge_word(e.kind) != q.kind { continue }
+        searched += 1
+        let fits = true
+        for t in q.terms { if fits && !qu_edge_holds(g, e, t) { fits = false } }
+        if !fits { continue }
+        if e.certainty is .Ambiguous && !asked {
+            unsure += 1
+            continue
+        }
+        total += 1
+        if q.count.len() > 0 { qu_add(mut counts, qu_edge_value(g, e, q.count)) }
+        if rows.len() < q.limit { rows.push(e) }
+    }
+    if total == 0 {
+        let more = if unsure > 0 { ", and ${re_number(unsure)} ambiguous fit, add certainty=ambiguous to see them" } else { "" }
+        return nothing("none of ${re_many(searched, q.kind)} fits$more")
+    }
+    let a = answer_new()
+    a.lines.push("${re_number(total)} of ${re_many(searched, q.kind)}")
+    if q.count.len() > 0 {
+        qu_tally(mut a, counts, q.limit)
+    } else {
+        for e in rows {
+            let path = file_row(g, symbol_file(g, e.source)).path
+            let note = if e.certainty is .Ambiguous { " (ambiguous)" } else { certainty_note(e.certainty, 1) }
+            a.lines.push("  $path:${e.line} ${re_owner_name(g, e.source)} ${re_kind_verb(e.kind)} ${re_heading(g, e.target)}$note")
+        }
+        if total > rows.len() { a.lines.push("  ${total - rows.len()} more, use --limit $total") }
+    }
+    if unsure > 0 { a.lines.push("left out: ${re_number(unsure)} ambiguous, add certainty=ambiguous to see them") }
+    if rows.len() > 0 { a.next = "veins find ${shell_word(shown_name(symbol_row(g, rows[0].target)))}" }
+    a
+}
+
+fn qu_schema(g: Graph) -> Answer {
+    let nodes: Map<str, u64> = Map.new()
+    for id in 0..symbol_count(g) { qu_add(mut nodes, kind_word(symbol_kind(g, id))) }
+    let edges: Map<str, u64> = Map.new()
+    for i in 0..edge_count(g) { qu_add(mut edges, qu_edge_word(edge_at(g, i).kind)) }
+    let a = answer_new()
+    a.lines.push("kinds of symbols; symbol means every one but files")
+    qu_tally(mut a, nodes, 100)
+    a.lines.push("kinds of edges; edge means every one")
+    qu_tally(mut a, edges, 100)
+    a.lines.push("text fields of a symbol: name path language kind owner signature exported")
+    a.lines.push("number fields of a symbol: line lines args members callers calls bytes symbols")
+    a.lines.push("fields of an edge: line certainty kind, and every field of its ends as from.FIELD and to.FIELD")
+    a.lines.push("FIELD=A,B is one of these, FIELD~A holds this text, != and !~ turn it around, and numbers take 5, 5.., ..5, or 5..9")
+    a.next = "veins query function callers=20.. --sort callers"
+    a
+}
+
+fn qu_read(args: [str]) -> QuAsk {
+    let q = QuAsk { kind: "", terms: [], sort: "", count: "", limit: 30, wrong: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i]
+        i += 1
+        if word is "--sort" | "--count" | "--limit" {
+            if i >= args.len() { q.wrong = "$word needs a value"; return q }
+            let value = args[i].clone()
+            i += 1
+            if word == "--sort" { q.sort = value } else if word == "--count" { q.count = value } else {
+                let .Some(n) = qu_number(value) else { q.wrong = "--limit needs a number"; return q }
+                q.limit = std.num.max(n, 1)
+            }
+            continue
+        }
+        if q.kind.len() == 0 {
+            q.kind = word.clone()
+            if !(word is "symbol" | "edge") && !listed(QU_NODES, word) && !listed(QU_EDGES, word) { q.wrong = "$word is no kind"; return q }
+            continue
+        }
+        let .Some(t) = qu_term(q.kind, word) else { q.wrong = "cannot read '$word' for ${q.kind}"; return q }
+        q.terms.push(t)
+    }
+    if q.kind.len() == 0 { q.wrong = "name a kind first"; return q }
+    if q.sort.len() > 0 && (qu_is_edge(q.kind) || !listed(QU_NUMBERS, q.sort)) { q.wrong = "--sort takes a number field of a symbol" }
+    let (side, field) = qu_side(q.count)
+    if q.count.len() > 0 && !qu_field_fits(q.kind, side, field) { q.wrong = "--count cannot use '${q.count}' for ${q.kind}" }
+    let cheap = [t.clone() for t in q.terms if !qu_dear(t.field)]
+    for t in q.terms { if qu_dear(t.field) { cheap.push(t.clone()) } }
+    q.terms = move cheap
+    q
+}
+
+pub fn cmd_query(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let schema = args.len() == 1 && args[0] == "--schema"
+    let q = if schema { qu_read(["symbol"]) } else { qu_read(args) }
+    if q.wrong.len() > 0 {
+        let a = usage(QU_USAGE)
+        a.lines.push(q.wrong.clone())
+        a.next = "veins query --schema"
+        return a
+    }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    let g = s.graph
+    let a = if schema { qu_schema(g) } else if qu_is_edge(q.kind) { qu_edges(g, q) } else { qu_nodes(g, q) }
+    if !schema { put_unread(mut a, g, files_unread(g)) }
+    close_session(move s)
+    a
+}

@@ -1,0 +1,336 @@
+namespace veins
+
+@repr(C) @derive(Copy)
+struct TsPoint {
+    row: u32
+    column: u32
+}
+
+@repr(C) @derive(Copy)
+struct TsNode {
+    c0: u32
+    c1: u32
+    c2: u32
+    c3: u32
+    id: u64
+    tree: u64
+}
+
+@repr(C) @derive(Copy)
+struct TsCursor {
+    tree: u64
+    id: u64
+    c0: u32
+    c1: u32
+    c2: u32
+}
+
+@repr(transparent) @derive(Copy)
+struct TsLanguage { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+struct TsParser { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+struct TsTree { priv raw: u64 }
+
+pub shareable extern service Parsers {
+    fn bash() -> TsLanguage = "tree_sitter_bash"
+    fn blood() -> TsLanguage = "tree_sitter_blood"
+    fn c() -> TsLanguage = "tree_sitter_c"
+    fn cpp() -> TsLanguage = "tree_sitter_cpp"
+    fn golang() -> TsLanguage = "tree_sitter_go"
+    fn java() -> TsLanguage = "tree_sitter_java"
+    fn css() -> TsLanguage = "tree_sitter_css"
+    fn html() -> TsLanguage = "tree_sitter_html"
+    fn javascript() -> TsLanguage = "tree_sitter_javascript"
+    fn json() -> TsLanguage = "tree_sitter_json"
+    fn csharp() -> TsLanguage = "tree_sitter_c_sharp"
+    fn php() -> TsLanguage = "tree_sitter_php"
+    fn kotlin() -> TsLanguage = "tree_sitter_kotlin"
+    fn swift() -> TsLanguage = "tree_sitter_swift"
+    fn lua() -> TsLanguage = "tree_sitter_lua"
+    fn python() -> TsLanguage = "tree_sitter_python"
+    fn ruby() -> TsLanguage = "tree_sitter_ruby"
+    fn rust() -> TsLanguage = "tree_sitter_rust"
+    fn svelte() -> TsLanguage = "tree_sitter_svelte"
+    fn toml() -> TsLanguage = "tree_sitter_toml"
+    fn tsx() -> TsLanguage = "tree_sitter_tsx"
+    fn typescript() -> TsLanguage = "tree_sitter_typescript"
+    fn yaml() -> TsLanguage = "tree_sitter_yaml"
+    fn symbol_count(l: TsLanguage) -> u32 = "ts_language_symbol_count"
+    fn symbol_name(l: TsLanguage, id: u16) -> std.ffi.CStr = "ts_language_symbol_name"
+    fn symbol_type(l: TsLanguage, id: u16) -> u32 = "ts_language_symbol_type"
+    fn symbol_for_name(l: TsLanguage, @ptr name: [u8], len: u32, named: bool) -> u16 = "ts_language_symbol_for_name"
+    fn field_count(l: TsLanguage) -> u32 = "ts_language_field_count"
+    fn field_name(l: TsLanguage, id: u16) -> std.ffi.CStr = "ts_language_field_name_for_id"
+    fn parser_new() -> TsParser = "ts_parser_new"
+    fn parser_delete(p: TsParser) = "ts_parser_delete"
+    fn parser_reset(p: TsParser) = "ts_parser_reset"
+    fn set_language(p: TsParser, l: TsLanguage) -> bool = "ts_parser_set_language"
+    fn parse(p: TsParser, old: Option<TsTree>, @ptr src: [u8], len: u32) -> Option<TsTree> = "ts_parser_parse_string"
+    fn tree_delete(t: TsTree) = "ts_tree_delete"
+    fn root(t: TsTree) -> TsNode = "ts_tree_root_node"
+    fn descendant_count(move n: TsNode) -> u32 = "ts_node_descendant_count"
+    fn cursor_new(move n: TsNode) -> TsCursor = "ts_tree_cursor_new"
+    fn cursor_delete(mut c: TsCursor) = "ts_tree_cursor_delete"
+    fn cursor_node(c: TsCursor) -> TsNode = "ts_tree_cursor_current_node"
+    fn cursor_field(c: TsCursor) -> u16 = "ts_tree_cursor_current_field_id"
+    fn first_child(mut c: TsCursor) -> bool = "ts_tree_cursor_goto_first_child"
+    fn next_sibling(mut c: TsCursor) -> bool = "ts_tree_cursor_goto_next_sibling"
+    fn goto_parent(mut c: TsCursor) -> bool = "ts_tree_cursor_goto_parent"
+    fn symbol(move n: TsNode) -> u16 = "ts_node_symbol"
+    fn start_byte(move n: TsNode) -> u32 = "ts_node_start_byte"
+    fn end_byte(move n: TsNode) -> u32 = "ts_node_end_byte"
+    fn start_point(move n: TsNode) -> TsPoint = "ts_node_start_point"
+    fn end_point(move n: TsNode) -> TsPoint = "ts_node_end_point"
+    fn is_named(move n: TsNode) -> bool = "ts_node_is_named"
+    fn is_error(move n: TsNode) -> bool = "ts_node_is_error"
+    fn is_missing(move n: TsNode) -> bool = "ts_node_is_missing"
+    fn is_extra(move n: TsNode) -> bool = "ts_node_is_extra"
+}
+
+pub struct Grammar {
+    language: Language
+    kinds: Map<str, u16>
+    tokens: Map<str, u16>
+    fields: Map<str, u16>
+}
+
+@derive(Copy, Eq)
+pub struct SyntaxNode {
+    kind: u16
+    field: u16
+    start: u32
+    end: u32
+    line: u32
+    end_line: u32
+    parent: u32
+    child: u32
+    next: u32
+    named: bool
+    broken: bool
+    extra: bool
+}
+
+pub struct SyntaxTree {
+    nodes: Vec<SyntaxNode>
+    errors: u32
+}
+
+fn grammar_handle(language: Language) -> Option<TsLanguage> needs { TreeSitter } {
+    match language {
+        .Bash => .Some(Parsers.bash())
+        .Blood => .Some(Parsers.blood())
+        .C => .Some(Parsers.c())
+        .Cpp => .Some(Parsers.cpp())
+        .Go => .Some(Parsers.golang())
+        .Java => .Some(Parsers.java())
+        .Css => .Some(Parsers.css())
+        .Html => .Some(Parsers.html())
+        .JavaScript => .Some(Parsers.javascript())
+        .Json => .Some(Parsers.json())
+        .CSharp => .Some(Parsers.csharp())
+        .Php => .Some(Parsers.php())
+        .Kotlin => .Some(Parsers.kotlin())
+        .Swift => .Some(Parsers.swift())
+        .Lua => .Some(Parsers.lua())
+        .Python | .Starlark => .Some(Parsers.python())
+        .Ruby => .Some(Parsers.ruby())
+        .Rust => .Some(Parsers.rust())
+        .Svelte => .Some(Parsers.svelte())
+        .Toml => .Some(Parsers.toml())
+        .Tsx => .Some(Parsers.tsx())
+        .TypeScript => .Some(Parsers.typescript())
+        .Yaml => .Some(Parsers.yaml())
+        _ => .None
+    }
+}
+
+pub fn load_grammar(language: Language) -> Option<Grammar> needs { TreeSitter } {
+    let .Some(handle) = grammar_handle(language) else { return .None }
+    let g = Grammar { language: language, kinds: Map.new(), tokens: Map.new(), fields: Map.new() }
+    for i in 0..Parsers.symbol_count(handle) {
+        let id = i.to_u16()
+        let name = Parsers.symbol_name(handle, id).to_str() catch { std.Malformed { .. } => continue }
+        match Parsers.symbol_type(handle, id) {
+            0 => if !g.kinds.contains(name) {
+                let public_id = Parsers.symbol_for_name(handle, name, name.len().to_u32(), true)
+                g.kinds.insert(name, public_id)
+            }
+            1 => if !g.tokens.contains(name) {
+                let public_id = Parsers.symbol_for_name(handle, name, name.len().to_u32(), false)
+                g.tokens.insert(name, public_id)
+            }
+            _ => ()
+        }
+    }
+    for i in 1..=Parsers.field_count(handle) {
+        let id = i.to_u16()
+        let name = Parsers.field_name(handle, id).to_str() catch { std.Malformed { .. } => continue }
+        g.fields.insert(name, id)
+    }
+    .Some(g)
+}
+
+pub fn kind_of(g: Grammar, name: str) -> u16 { g.kinds.get(name) ?? 65535 }
+
+pub fn token_of(g: Grammar, name: str) -> u16 { g.tokens.get(name) ?? 65535 }
+
+pub fn field_of(g: Grammar, name: str) -> u16 { g.fields.get(name) ?? 65535 }
+
+pub fn parse_syntax(language: Language, src: [u8]) -> Option<SyntaxTree> needs { TreeSitter } {
+    let parsers: Vec<SyntaxParserSlot> = []
+    let result = parse_syntax_reusing(language, src, mut parsers)
+    dispose_syntax_parsers(move parsers)
+    result
+}
+
+pub linear struct SyntaxParserSlot {
+    language: Language
+    parser: TsParser
+    spare: Vec<SyntaxNode>
+}
+
+pub fn parse_syntax_reusing(language: Language, src: [u8], mut parsers: Vec<SyntaxParserSlot>) -> Option<SyntaxTree> needs { TreeSitter } {
+    if src.len() > 67108864 { return .None }
+    let .Some(handle) = grammar_handle(language) else { return .None }
+    let at = parsers.len()
+    for i in 0..parsers.len() { if parsers[i].language == language { at = i; break } }
+    if at == parsers.len() {
+        let parser = Parsers.parser_new()
+        if !Parsers.set_language(parser, handle) { Parsers.parser_delete(parser); return .None }
+        parsers.push(SyntaxParserSlot { language, parser, spare: [] })
+    }
+    let parser = parsers[at].parser
+    Parsers.parser_reset(parser)
+    let parsed = Parsers.parse(parser, .None, src, src.len().to_u32())
+    let result: Option<SyntaxTree> = .None
+    if parsed is .Some(t) {
+        let nodes = std.mem.take(mut parsers[at].spare)
+        result = .Some(flatten(t, move nodes))
+        Parsers.tree_delete(t)
+    }
+    result
+}
+
+pub fn dispose_syntax_parsers(move parsers: Vec<SyntaxParserSlot>) needs { TreeSitter } {
+    for slot in move parsers {
+        let SyntaxParserSlot { parser, language: _, spare: _ } = move slot
+        Parsers.parser_delete(parser)
+    }
+}
+
+pub fn recycle_syntax(language: Language, move tree: SyntaxTree, mut parsers: Vec<SyntaxParserSlot>) {
+    if tree.nodes.len() > 262144 { return }
+    for i in 0..parsers.len() {
+        if parsers[i].language == language {
+            tree.nodes.truncate(0)
+            parsers[i].spare = move tree.nodes
+            return
+        }
+    }
+}
+
+fn flatten(t: TsTree, move nodes: Vec<SyntaxNode>) -> SyntaxTree needs { TreeSitter } {
+    let root = Parsers.root(t)
+    let out = SyntaxTree { nodes: move nodes, errors: 0 }
+    out.nodes.reserve(Parsers.descendant_count(root).to_u64())
+    let cursor = Parsers.cursor_new(root)
+    let parent = NONE
+    let previous = NONE
+    let live = true
+    while live {
+        let n = Parsers.cursor_node(cursor)
+        let at = out.nodes.len().to_u32()
+        let broken = Parsers.is_error(n) || Parsers.is_missing(n)
+        if broken { out.errors += 1 }
+        out.nodes.push(SyntaxNode {
+            kind: Parsers.symbol(n)
+            field: Parsers.cursor_field(cursor)
+            start: Parsers.start_byte(n)
+            end: Parsers.end_byte(n)
+            line: Parsers.start_point(n).row + 1
+            end_line: Parsers.end_point(n).row + 1
+            parent: parent
+            child: NONE
+            next: NONE
+            named: Parsers.is_named(n)
+            broken: broken
+            extra: Parsers.is_extra(n)
+        })
+        if previous != NONE {
+            out.nodes[previous.to_u64()].next = at
+        } else if parent != NONE {
+            out.nodes[parent.to_u64()].child = at
+        }
+        if Parsers.first_child(mut cursor) {
+            parent = at
+            previous = NONE
+        } else {
+            previous = at
+            while live && !Parsers.next_sibling(mut cursor) {
+                if Parsers.goto_parent(mut cursor) {
+                    previous = parent
+                    parent = out.nodes[previous.to_u64()].parent
+                } else {
+                    live = false
+                }
+            }
+        }
+    }
+    Parsers.cursor_delete(mut cursor)
+    out
+}
+
+pub fn node_text(src: [u8], n: SyntaxNode) -> [u8] { src[n.start.to_u64()..n.end.to_u64()] }
+
+pub fn node_str(src: [u8], n: SyntaxNode) -> str { std.text.from_utf8_lossy(node_text(src, n)) }
+
+pub fn field_child(t: SyntaxTree, at: u32, field: u16) -> u32 {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        if t.nodes[c.to_u64()].field == field { return c }
+        c = t.nodes[c.to_u64()].next
+    }
+    NONE
+}
+
+pub fn kind_child(t: SyntaxTree, at: u32, kind: u16) -> u32 {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        if t.nodes[c.to_u64()].kind == kind { return c }
+        c = t.nodes[c.to_u64()].next
+    }
+    NONE
+}
+
+fn is_comment(n: SyntaxNode, src: [u8]) -> bool {
+    if !n.extra || n.end <= n.start { return false }
+    let b = src[n.start.to_u64()]
+    b == '/' || b == '#'
+}
+
+pub fn body_fingerprint(t: SyntaxTree, src: [u8], at: u32, names: [u16]) -> (u64, u32) {
+    let h: u64 = 14695981039346656037
+    let tokens: u32 = 0
+    let last = t.nodes[at.to_u64()].end
+    let i = at.to_u64()
+    while i < t.nodes.len() && t.nodes[i].start < last {
+        let n = t.nodes[i]
+        if is_comment(n, src) {
+            i += 1
+            while i < t.nodes.len() && t.nodes[i].start < n.end { i += 1 }
+            continue
+        }
+        if n.child == NONE && n.end > n.start {
+            tokens += 1
+            let renamed = false
+            for k in names { if k == n.kind { renamed = true } }
+            h = std.hash.mix64(h ^ n.kind.to_u64())
+            if !renamed && n.named { h = std.hash.fnv1a_from(h, node_text(src, n)) }
+        }
+        i += 1
+    }
+    (h, tokens)
+}

@@ -1,0 +1,202 @@
+namespace veins
+
+struct LoadedGrammar {
+    grammar: Grammar
+    web: Option<TsXGrammar>
+}
+
+pub struct Grammars { list: Vec<LoadedGrammar> }
+
+const GRAMMAR_LANGUAGES: [Language; 24] = [
+    .Bash, .Blood, .C, .Cpp, .Css, .Go, .Html, .Java, .JavaScript, .Json, .CSharp, .Php, .Kotlin, .Swift, .Lua, .Python, .Ruby, .Rust, .Starlark, .Svelte, .Toml, .Tsx, .TypeScript, .Yaml,
+]
+
+pub fn load_grammars() -> Grammars needs { TreeSitter } {
+    grammars_for(GRAMMAR_LANGUAGES)
+}
+
+fn grammars_for(languages: [Language]) -> Grammars needs { TreeSitter } {
+    let out = Grammars { list: [] }
+    for l in languages {
+        if grammar_at(out, l) < out.list.len() { continue }
+        if load_grammar(l) is .Some(g) {
+            let web: Option<TsXGrammar> = if l is .TypeScript | .Tsx | .JavaScript { .Some(ts_x_grammar(g)) } else { .None }
+            out.list.push(LoadedGrammar { grammar: move g, web: move web })
+        }
+    }
+    out
+}
+
+fn grammar_at(gs: Grammars, language: Language) -> u64 {
+    for i in 0..gs.list.len() {
+        if gs.list[i].grammar.language == language { return i }
+    }
+    gs.list.len()
+}
+
+fn refused(language: Language, reason: str) -> Facts {
+    let f = facts_new(language)
+    f.unreadable = reason.clone()
+    f
+}
+
+pub fn extract_facts(gs: Grammars, language: Language, src: [u8]) -> Facts needs { TreeSitter } {
+    let parsers: Vec<SyntaxParserSlot> = []
+    let out = extract_facts_reusing(gs, language, src, mut parsers)
+    dispose_syntax_parsers(move parsers)
+    out
+}
+
+pub fn extract_facts_reusing(gs: Grammars, language: Language, src: [u8], mut parsers: Vec<SyntaxParserSlot>) -> Facts needs { TreeSitter } {
+    match language {
+        .Unknown => facts_new(language)
+        .Markdown => extract_markdown(src)
+        .Text => extract_text(src)
+        .Docx => extract_docx(src)
+        .Pptx => extract_pptx(src)
+        .Xlsx => extract_xlsx(src)
+        .Pdf => extract_pdf(src)
+        .Notebook => extract_notebook(gs, src, mut parsers)
+        _ => extract_code(gs, language, src, mut parsers)
+    }
+}
+
+const NESTING_LIMIT: u64 = 2000
+const LOOSE_TAGS: [str; 28] = [
+    "area", "base", "body", "br", "col", "dd", "dt", "embed", "head", "hr", "html", "img", "input", "li",
+    "link", "meta", "optgroup", "option", "p", "param", "source", "tbody", "td", "tfoot", "th", "thead", "tr", "track",
+]
+
+fn tag_nests(name: [u8]) -> bool {
+    for t in LOOSE_TAGS {
+        if std.bytes.eq(name, t) { return false }
+    }
+    true
+}
+
+fn tag_end(src: [u8], from: u64) -> u64 {
+    let at = from
+    let quote: u8 = 0
+    while at < src.len() {
+        let b = src[at]
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return at
+        }
+        at += 1
+    }
+    at
+}
+
+fn nested_too_deeply(src: [u8]) -> bool {
+    let depth: u64 = 0
+    let at: u64 = 0
+    while at + 1 < src.len() {
+        if src[at] != '<' {
+            at += 1
+            continue
+        }
+        let closing = src[at + 1] == '/'
+        let from = if closing { at + 2 } else { at + 1 }
+        let to = from
+        while to < src.len() && (is_word_byte(src[to]) || src[to] == '-') { to += 1 }
+        at += 1
+        if to == from || !tag_nests(src[from..to]) { continue }
+        if closing {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        let end = tag_end(src, to)
+        if end >= src.len() { continue }
+        at = end
+        if src[end - 1] == '/' { continue }
+        depth += 1
+        if depth > NESTING_LIMIT { return true }
+    }
+    false
+}
+
+fn extract_code(gs: Grammars, language: Language, src: [u8], mut parsers: Vec<SyntaxParserSlot>) -> Facts needs { TreeSitter } {
+    let at = grammar_at(gs, language)
+    if at == gs.list.len() { return refused(language, "no grammar") }
+    let g = gs.list[at].grammar
+    if (language == .Html || language == .Svelte) && nested_too_deeply(src) { return refused(language, "nested too deeply") }
+    let .Some(t) = parse_syntax_reusing(language, src, mut parsers) else { return refused(language, "could not be parsed") }
+    let facts = match language {
+        .Bash => extract_bash(g, t, src)
+        .Blood => extract_blood(g, t, src)
+        .C => extract_c(g, t, src)
+        .Cpp => extract_cpp(g, t, src)
+        .Go => extract_go(g, t, src)
+        .Java => extract_java(g, t, src)
+        .Css => extract_css(g, t, src)
+        .Html => extract_html(g, t, src)
+        .CSharp => extract_csharp(g, t, src)
+        .Php => extract_php(g, t, src)
+        .Kotlin => extract_kotlin(g, t, src)
+        .Swift => extract_swift(g, t, src)
+        .Lua => extract_lua(g, t, src)
+        .Python | .Starlark => extract_python(g, t, src, language)
+        .Ruby => extract_ruby(g, t, src)
+        .Rust => extract_rust(g, t, src)
+        .Svelte => extract_component(gs, g, t, src, mut parsers)
+        .TypeScript | .Tsx | .JavaScript => {
+            let .Some(web) = gs.list[at].web else { return refused(language, "no grammar") }
+            extract_typescript(web, t, src)
+        }
+        _ => extract_config(g, t, src)
+    }
+    recycle_syntax(language, move t, mut parsers)
+    facts
+}
+
+fn extract_component(gs: Grammars, g: Grammar, t: SyntaxTree, src: [u8], mut parsers: Vec<SyntaxParserSlot>) -> Facts needs { TreeSitter } {
+    let parts = svelte_scripts(g, t, src)
+    let scripts: Vec<Facts> = []
+    for p in parts {
+        let language: Language = if p.typed { .TypeScript } else { .JavaScript }
+        scripts.push(extract_code(gs, language, src[p.start.to_u64()..p.end.to_u64()], mut parsers))
+    }
+    extract_svelte(g, t, src, scripts, parts)
+}
+
+fn notebook_magic(line: [u8]) -> bool {
+    for b in line {
+        if b == ' ' || b == '\t' { continue }
+        return b == '%' || b == '!'
+    }
+    false
+}
+
+fn extract_notebook(gs: Grammars, src: [u8], mut parsers: Vec<SyntaxParserSlot>) -> Facts needs { TreeSitter } {
+    let book = read_notebook(src) catch { e => return refused(.Notebook, "damaged notebook, ${std.text.show(e)}") }
+    let code = std.bytes.Bytes.with_capacity(src.len() / 2)
+    let line: u32 = 1
+    for c in book.cells {
+        if !c.code { continue }
+        while line < c.line {
+            code.push_byte('\n')
+            line += 1
+        }
+        let text: [u8] = c.text
+        let at: u64 = 0
+        while at < text.len() {
+            let from = at
+            let row = text[from..std.bytes.next_line(text, mut at)]
+            if !notebook_magic(row) { code.push_bytes(row) }
+            code.push_byte('\n')
+            line += 1
+        }
+    }
+    let known = grammar_at(gs, book.language) < gs.list.len()
+    let out = if known { extract_code(gs, book.language, code.view_of(), mut parsers) } else { facts_new(.Notebook) }
+    out.language = .Notebook
+    for c in book.cells {
+        if !c.code { mentions_in(c.text, c.line, 0, mut out) }
+        out.passages.push(PassageFact { symbol: 0, line: c.line, text: c.text.clone() })
+    }
+    out
+}

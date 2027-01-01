@@ -1,0 +1,729 @@
+namespace veins
+
+const LK_FULL: u64 = 5
+const LK_LEAST: u64 = 6
+const LK_CROWD: u64 = 3
+const LK_LIST: u64 = 30
+const LK_PARTS: u64 = 16
+const LK_REST: u64 = 10
+const LK_MENTIONS: u64 = 3
+const LK_LINES: u64 = 8
+
+struct LkMatch {
+    ids: Vec<u32>
+    main: u32
+    code: bool
+    score: u64
+    weight: u8
+    path: str
+    line: u32
+}
+
+struct LkUse {
+    id: u32
+    path: str
+    lines: Vec<u32>
+    certainty: Certainty
+    candidates: u64
+    via: str
+}
+
+struct LkCommon {
+    family: u8
+    names: Set<str>
+    globals: Set<str>
+}
+
+fn lk_typed(k: SymbolKind) -> bool { k is .Module | .Class | .Struct | .Enum | .Interface | .Trait }
+
+fn lk_callable(k: SymbolKind) -> bool { k is .Function | .Method }
+
+fn lk_named_only(k: SymbolKind) -> bool { k is .File | .Section | .Key }
+
+fn lk_symbol_family(g: Graph, id: u32) -> u8 { ln_family(file_row(g, symbol_file(g, id)).language) }
+
+fn lk_merges(family: u8) -> bool { family == LN_RUBY || family == LN_RUST || family == LN_BLOOD }
+
+fn lk_parts(g: Graph, id: u32) -> Vec<u32> {
+    let s = symbol_row(g, id)
+    let family = lk_symbol_family(g, id)
+    if !lk_typed(s.kind) || !lk_merges(family) { return [id] }
+    let out: Vec<u32> = []
+    for other in symbols_named(g, s.name) {
+        if other == id {
+            out.push(id)
+            continue
+        }
+        let o = symbol_row(g, other)
+        if lk_typed(o.kind) && o.qualified == s.qualified && lk_symbol_family(g, other) == family { out.push(other) }
+    }
+    if out.len() == 0 { [id] } else { out }
+}
+
+fn lk_score(g: Graph, ids: [u32]) -> u64 {
+    let sure: u64 = 0
+    let vague: u64 = 0
+    for id in ids {
+        for e in edges_into(g, id) {
+            if e.kind == .Mention || e.source == id { continue }
+            if e.certainty == .Ambiguous { vague += 1 } else { sure += 1 }
+        }
+    }
+    sure * 1048576 + vague
+}
+
+fn lk_inside(g: Graph, ids: Vec<u32>, id: u32) -> bool {
+    let at = id
+    while at != NONE {
+        if ids.contains(at) { return true }
+        at = symbol_owner(g, at)
+    }
+    false
+}
+
+fn lk_member_uses(g: Graph, ids: Vec<u32>) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    if ids.len() > LK_PARTS || !lk_typed(symbol_kind(g, ids[0])) { return out }
+    for id in ids {
+        for k in lk_kids(g, id) {
+            if lk_typed(symbol_kind(g, k)) { continue }
+            let maker = symbol_row(g, k).name is "initialize" | "constructor" | "__init__"
+            for e in edges_into(g, k) {
+                if e.kind is .Mention | .Import || (e.kind == .Construct && maker) || lk_inside(g, ids, e.source) { continue }
+                out.push(e)
+            }
+        }
+    }
+    out
+}
+
+fn lk_put_member_uses(mut a: Answer, g: Graph, uses: [Edge], limit: u64) {
+    if uses.len() == 0 { return }
+    let out: Vec<LkUse> = []
+    let names: Vec<Vec<str>> = []
+    let slots: Map<u32, u64> = Map.new()
+    for e in uses {
+        let name = symbol_row(g, e.target).name
+        let at = slots.get_cloned(e.source) ?? out.len()
+        if at == out.len() {
+            slots.insert(e.source, at)
+            out.push(lk_use(g, e))
+            names.push([])
+        }
+        lk_merge(mut out[at].lines, mut out[at].certainty, e)
+        if !names[at].contains(name) { names[at].push(move name) }
+    }
+    for i in 0..out.len() {
+        lk_settle(mut out[i].lines)
+        let n = std.num.min(names[i].len(), 3)
+        out[i].via = " through ${std.text.join(names[i].slice(0, n), ", ")}${if names[i].len() > n { " and ${names[i].len() - n} more" } else { "" }}"
+    }
+    out.sort_by { x, y => lk_use_order(x, y) }
+    lk_put_users(mut a, g, "members used by", out, limit)
+}
+
+fn lk_use(g: Graph, e: Edge) -> LkUse {
+    LkUse {
+        id: e.source
+        path: file_row(g, symbol_file(g, e.source)).path
+        lines: [e.line]
+        certainty: e.certainty
+        candidates: lk_candidates(g, e)
+        via: ""
+    }
+}
+
+fn lk_weight(k: SymbolKind) -> u8 {
+    match k {
+        .Class | .Struct | .Enum | .Interface | .Trait | .Function | .Method => 0
+        .Module | .Alias | .Constant => 1
+        .Variable | .Field => 2
+        .Section | .Key | .File => 3
+    }
+}
+
+fn lk_main_part(g: Graph, ids: [u32]) -> u32 {
+    let best = ids[0]
+    let size: u64 = 0
+    for id in ids {
+        let s = symbol_row(g, id)
+        let span = (s.end_line - std.num.min(s.start_line, s.end_line)).to_u64() + if s.kind == .Module { 0 } else { 4294967296 }
+        if span > size {
+            best = id
+            size = span
+        }
+    }
+    best
+}
+
+fn lk_match(g: Graph, move ids: Vec<u32>) -> LkMatch {
+    let main = lk_main_part(g, ids)
+    let s = symbol_row(g, main)
+    LkMatch {
+        score: lk_score(g, ids) + lk_member_uses(g, ids).len() * 1048576
+        ids: move ids
+        main
+        code: !lk_named_only(s.kind)
+        weight: lk_weight(s.kind)
+        path: file_row(g, s.file).path
+        line: s.start_line
+    }
+}
+
+fn lk_better(a: LkMatch, b: LkMatch) -> Ordering {
+    if a.code != b.code { return if a.code { .Less } else { .Greater } }
+    if a.score != b.score { return b.score.cmp(a.score) }
+    if a.weight != b.weight { return a.weight.cmp(b.weight) }
+    if a.path.starts_with(".") != b.path.starts_with(".") { return if b.path.starts_with(".") { .Less } else { .Greater } }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    a.line.cmp(b.line)
+}
+
+fn lk_flat(name: str) -> str { name.replace("::", ".").replace("#", ".") }
+
+fn lk_clean_name(text: str) -> str {
+    let s = text.trim()
+    if s.ends_with("()") { s = s[0..s.len() - 2].clone() }
+    if s.starts_with("#") || (s.starts_with(".") && !s.starts_with("..")) { s = s[1..].clone() }
+    s
+}
+
+fn lk_ids(g: Graph, name: str) -> Vec<u32> {
+    let exact = symbols_named(g, name)
+    if exact.len() > 0 { return exact }
+    let flat = lk_flat(name)
+    let at = std.bytes.rfind_byte(flat, '.') ?? return []
+    if at + 1 >= flat.len() { return [] }
+    let tail = ".$flat"
+    let out: Vec<u32> = []
+    for id in symbols_named(g, flat[at + 1..].clone()) {
+        let whole = ".${lk_flat(symbol_row(g, id).qualified)}"
+        if whole.ends_with(tail) { out.push(id) }
+    }
+    out
+}
+
+fn lk_matches(g: Graph, name: str) -> Vec<LkMatch> {
+    let out: Vec<LkMatch> = []
+    let taken: Set<u32> = Set.new()
+    for id in lk_ids(g, name) {
+        if taken.contains(id) { continue }
+        let ids = lk_parts(g, id)
+        for p in ids { let _ = taken.insert(p) }
+        out.push(lk_match(g, move ids))
+    }
+    out.sort_by { a, b => lk_better(a, b) }
+    out
+}
+
+fn lk_rank(c: Certainty) -> u8 {
+    match c {
+        .Proven => 0
+        .Inferred => 1
+        .Ambiguous => 2
+    }
+}
+
+fn lk_candidates(g: Graph, e: Edge) -> u64 {
+    if e.certainty != .Ambiguous { return 1 }
+    let name = symbol_row(g, e.target).name
+    let n: u64 = 0
+    for o in edges_from(g, e.source) {
+        if o.line == e.line && o.certainty == .Ambiguous && symbol_row(g, o.target).name == name { n += 1 }
+    }
+    n
+}
+
+fn lk_merge(mut lines: Vec<u32>, mut known: Certainty, e: Edge) {
+    lines.push(e.line)
+    if lk_rank(e.certainty) < lk_rank(known) { known = e.certainty }
+}
+
+fn lk_settle(mut lines: Vec<u32>) {
+    lines.sort()
+    lines.dedup()
+}
+
+fn lk_use_order(a: LkUse, b: LkUse) -> Ordering {
+    if a.certainty != b.certainty { return lk_rank(a.certainty).cmp(lk_rank(b.certainty)) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    a.lines[0].cmp(b.lines[0])
+}
+
+fn lk_users(g: Graph, ids: [u32], wanted: Vec<RefKind>) -> Vec<LkUse> {
+    let out: Vec<LkUse> = []
+    let slots: Map<u64, u64> = Map.new()
+    for id in ids {
+        for e in edges_into(g, id) {
+            if !wanted.contains(e.kind) { continue }
+            let key = (e.source.to_u64() << 1) | if e.certainty == .Ambiguous { 1 } else { 0 }
+            if slots.get_cloned(key) is .Some(i) {
+                lk_merge(mut out[i].lines, mut out[i].certainty, e)
+                continue
+            }
+            slots.insert(key, out.len())
+            out.push(lk_use(g, e))
+        }
+    }
+    for u in mut out { lk_settle(mut u.lines) }
+    out.sort_by { a, b => lk_use_order(a, b) }
+    out
+}
+
+fn lk_more_lines(lines: [u32], from: u64, limit: u64) -> str {
+    if lines.len() <= from { return "" }
+    let most = if limit > LK_LIST { limit } else { LK_LINES }
+    let shown = [std.text.show(lines[i]) for i in from..std.num.min(lines.len(), from + most)]
+    let rest = lines.len() - from - shown.len()
+    "${std.text.join(shown, ", ")}${if rest > 0 { " and $rest more" } else { "" }}"
+}
+
+fn lk_owner_name(g: Graph, id: u32) -> str {
+    let s = symbol_row(g, id)
+    if s.kind == .File { "top level" } else { shown_name(s) }
+}
+
+fn lk_use_line(g: Graph, u: LkUse, limit: u64) -> str {
+    let more = lk_more_lines(u.lines, 1, limit)
+    let also = if more.len() > 0 { ", also $more" } else { "" }
+    "  ${u.path}:${u.lines[0]} ${lk_owner_name(g, u.id)}$also${u.via}${lk_note(u.certainty, u.candidates)}"
+}
+
+fn lk_note(c: Certainty, candidates: u64) -> str {
+    if c == .Ambiguous && candidates == 1 { " (ambiguous, 1 candidate)" } else { certainty_note(c, candidates) }
+}
+
+fn lk_put_users(mut a: Answer, g: Graph, title: str, users: [LkUse], limit: u64) {
+    let places: u64 = 0
+    for u in users { places += u.lines.len() }
+    let where_text = if places > users.len() { " in $places places" } else { "" }
+    a.lines.push("$title ${users.len()}$where_text")
+    put_cut(mut a, [lk_use_line(g, u, limit) for u in users], limit)
+}
+
+fn lk_common_of(family: u8) -> LkCommon {
+    let (names, globals): (str, str) = if family == LN_RUBY {
+        (LN_RUBY_COMMON, LN_RUBY_GLOBAL)
+    } else if family == LN_RUST {
+        (LN_RUST_COMMON, LN_RUST_GLOBAL)
+    } else if family == LN_BLOOD {
+        (LN_BLOOD_COMMON, LN_BLOOD_GLOBAL)
+    } else if family == LN_C {
+        (LN_C_COMMON, LN_C_GLOBAL)
+    } else if family == LN_WEB {
+        (LN_WEB_COMMON, LN_WEB_GLOBAL)
+    } else if family == LN_PYTHON {
+        (LN_PYTHON_COMMON, LN_PYTHON_GLOBAL)
+    } else {
+        (LN_BASH_COMMON, "")
+    }
+    let out = LkCommon { family, names: Set.new(), globals: Set.new() }
+    for w in names.split(" ") { let _ = out.names.insert(w.clone()) }
+    for w in globals.split(" ") { let _ = out.globals.insert(w.clone()) }
+    out
+}
+
+fn lk_is_common(c: LkCommon, name: str) -> bool { c.names.contains(name) || c.globals.contains(name) }
+
+fn lk_first_word(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() && is_word_byte(text.byte(end)) { end += 1 }
+    text[0..end].clone()
+}
+
+fn lk_defined_here(g: Graph, family: u8, name: str) -> bool {
+    for id in symbols_named(g, name) {
+        let k = symbol_kind(g, id)
+        if !lk_named_only(k) && lk_symbol_family(g, id) == family { return true }
+    }
+    false
+}
+
+fn lk_call_text(r: LooseRef) -> str { if r.receiver.len() == 0 { r.name.clone() } else { "${r.receiver}.${r.name}" } }
+
+fn lk_missing_note(g: Graph, r: LooseRef) -> str {
+    if r.certain && r.container != NONE { " (no such member in ${shown_name(symbol_row(g, r.container))})" } else { "" }
+}
+
+fn lk_put_unresolved(mut a: Answer, g: Graph, id: u32, limit: u64) {
+    let common = lk_common_of(lk_symbol_family(g, id))
+    let path = file_row(g, symbol_file(g, id)).path
+    let lines: Vec<str> = []
+    let library: u64 = 0
+    for r in loose_from(g, id) {
+        if !(r.kind is .Call | .Construct) { continue }
+        let outside = lk_is_common(common, r.name) || common.globals.contains(lk_first_word(r.receiver)) || !lk_defined_here(g, common.family, r.name)
+        if outside && !r.certain {
+            library += 1
+            continue
+        }
+        lines.push("  $path:${r.line} ${lk_call_text(r)}${lk_missing_note(g, r)}")
+    }
+    if lines.len() > 0 {
+        a.lines.push("unresolved ${lines.len()}${if library > 0 { ", and $library library calls" } else { "" }}")
+        put_cut(mut a, lines, limit)
+    } else if library > 0 {
+        a.lines.push("library calls $library")
+    }
+}
+
+struct LkCallee {
+    target: u32
+    path: str
+    start: u32
+    lines: Vec<u32>
+    certainty: Certainty
+    candidates: u64
+}
+
+fn lk_callees(g: Graph, id: u32) -> Vec<LkCallee> {
+    let edges = edges_from(g, id)
+    let own_path = file_row(g, symbol_file(g, id)).path
+    let made: Set<str> = Set.new()
+    let rivals: Map<str, u64> = Map.new()
+    for e in edges {
+        if e.kind == .Construct {
+            let owner = symbol_owner(g, e.target)
+            if owner != NONE { let _ = made.insert("${e.line} ${symbol_row(g, owner).qualified}") }
+        }
+        if e.certainty == .Ambiguous {
+            let key = "${e.line} ${symbol_row(g, e.target).name}"
+            let n = rivals.get_cloned(key) ?? 0
+            rivals.insert(move key, n + 1)
+        }
+    }
+    let out: Vec<LkCallee> = []
+    let slots: Map<str, u64> = Map.new()
+    for e in edges {
+        if !(e.kind is .Call | .Construct) { continue }
+        let t = symbol_row(g, e.target)
+        if e.kind == .Construct && lk_typed(t.kind) && made.contains("${e.line} ${t.qualified}") { continue }
+        let candidates: u64 = if e.certainty == .Ambiguous { rivals.get_cloned("${e.line} ${t.name}") ?? 1 } else { 1 }
+        let vague = candidates > 1
+        let key = if vague { "?${t.name}" } else { "${e.target}" }
+        if slots.get_cloned(key) is .Some(i) {
+            lk_merge(mut out[i].lines, mut out[i].certainty, e)
+            continue
+        }
+        slots.insert(move key, out.len())
+        out.push(LkCallee {
+            target: e.target
+            path: if vague { own_path.clone() } else { file_row(g, t.file).path }
+            start: if vague { e.line } else { t.start_line }
+            lines: [e.line]
+            certainty: e.certainty
+            candidates
+        })
+    }
+    for c in mut out { lk_settle(mut c.lines) }
+    out.sort_by { x, y =>
+        if x.certainty != y.certainty {
+            lk_rank(x.certainty).cmp(lk_rank(y.certainty))
+        } else if x.path != y.path {
+            x.path.cmp(y.path)
+        } else {
+            x.start.cmp(y.start)
+        }
+    }
+    out
+}
+
+fn lk_callee_line(g: Graph, c: LkCallee, limit: u64) -> str {
+    let t = symbol_row(g, c.target)
+    if c.candidates > 1 {
+        let more = lk_more_lines(c.lines, 1, limit)
+        return "  ${c.path}:${c.lines[0]} ${t.name}${if more.len() > 0 { ", also $more" } else { "" }}${certainty_note(c.certainty, c.candidates)}"
+    }
+    "  ${place(g, c.target)} ${shown_name(t)}, line ${lk_more_lines(c.lines, 0, limit)}${lk_note(c.certainty, c.candidates)}"
+}
+
+fn lk_put_callees(mut a: Answer, g: Graph, id: u32, limit: u64) {
+    let callees = lk_callees(g, id)
+    if callees.len() == 0 { return }
+    a.lines.push("calls ${callees.len()}")
+    put_cut(mut a, [lk_callee_line(g, c, limit) for c in callees], limit)
+}
+
+fn lk_kids(g: Graph, id: u32) -> Vec<u32> {
+    let file = file_row(g, symbol_file(g, id))
+    let whole = symbol_row(g, id)
+    let blood = file.language == .Blood && whole.kind != .Module && lk_typed(whole.kind)
+    let lead = "${whole.qualified}."
+    let out: Vec<u32> = []
+    for i in file.first_symbol..file.first_symbol + file.symbol_count {
+        if i == id { continue }
+        if symbol_owner(g, i) == id || (blood && lk_callable(symbol_kind(g, i)) && symbol_row(g, i).qualified.starts_with(lead)) { out.push(i) }
+    }
+    out.sort_by { a, b => symbol_row(g, a).start_byte.cmp(symbol_row(g, b).start_byte) }
+    out
+}
+
+fn lk_put_members(mut a: Answer, g: Graph, ids: [u32], title: str, limit: u64) {
+    let kids: Vec<u32> = []
+    let files: Set<u32> = Set.new()
+    for id in ids {
+        for k in lk_kids(g, id) {
+            kids.push(k)
+            let _ = files.insert(symbol_file(g, k))
+        }
+    }
+    if kids.len() == 0 { return }
+    let wide = files.len() > 1 || symbol_file(g, kids[0]) != symbol_file(g, lk_main_part(g, ids))
+    a.lines.push("$title ${kids.len()}${if files.len() > 1 { " in ${files.len()} files" } else { "" }}")
+    put_cut(mut a, lk_symbol_lines(g, kids, "  ", wide), limit)
+}
+
+fn lk_put_parents(mut a: Answer, g: Graph, ids: [u32], limit: u64) {
+    let seen: Set<str> = Set.new()
+    let lines: Vec<str> = []
+    for id in ids {
+        for e in edges_from(g, id) {
+            if e.kind != .Inherit { continue }
+            let t = symbol_row(g, e.target)
+            if seen.insert(shown_name(t)) { lines.push("  ${place(g, e.target)} ${shown_name(t)}${lk_note(e.certainty, lk_candidates(g, e))}") }
+        }
+    }
+    let outside: Vec<str> = []
+    for id in ids {
+        for r in loose_from(g, id) {
+            let whole = lk_call_text(r)
+            if r.kind == .Inherit && seen.insert(whole.clone()) { outside.push(move whole) }
+        }
+    }
+    if outside.len() > 0 { lines.push("  outside this repository: ${std.text.join(outside, ", ")}") }
+    if lines.len() == 0 { return }
+    a.lines.push("inherits ${seen.len()}")
+    put_cut(mut a, lines, limit)
+}
+
+fn lk_put_used(mut a: Answer, g: Graph, ids: [u32], title: str, kind: RefKind, limit: u64) {
+    let users = lk_users(g, ids, [kind])
+    if users.len() > 0 { lk_put_users(mut a, g, title, users, limit) }
+}
+
+fn lk_put_mentions(mut a: Answer, g: Graph, ids: [u32], limit: u64) {
+    let users = lk_users(g, ids, [RefKind.Mention])
+    if users.len() == 0 { return }
+    let docs: Vec<LkUse> = []
+    let logs: u64 = 0
+    for u in move users {
+        if u.path.starts_with(".") || u.path.contains("/.") { logs += 1 } else { docs.push(u) }
+    }
+    if docs.len() > 0 { lk_put_users(mut a, g, "mentioned by", docs, limit) }
+    if logs > 0 { a.lines.push("mentioned in hidden folders $logs") }
+}
+
+fn lk_put_match(mut a: Answer, g: Graph, m: LkMatch, limit: u64, mentions: u64, alone: bool) {
+    let s = symbol_row(g, m.main)
+    a.lines.push("${place(g, m.main)} ${kind_word(s.kind)} ${shown_name(s)}")
+    if s.signature.len() > 0 { a.lines.push("  ${s.signature}") }
+    let typed = lk_typed(s.kind)
+    if typed {
+        let others = [id for id in m.ids if id != m.main]
+        if others.len() > 0 {
+            a.lines.push("also defined at ${others.len()}")
+            put_cut(mut a, ["  ${place(g, id)}" for id in others], limit)
+        }
+        lk_put_parents(mut a, g, m.ids, limit)
+        lk_put_used(mut a, g, m.ids, "inherited by", .Inherit, limit)
+        lk_put_members(mut a, g, m.ids, "members", limit)
+        lk_put_used(mut a, g, m.ids, "constructed by", .Construct, limit)
+        lk_put_used(mut a, g, m.ids, "called by", .Call, limit)
+        lk_put_member_uses(mut a, g, lk_member_uses(g, m.ids), limit)
+    } else {
+        let users = lk_users(g, m.ids, [RefKind.Call, RefKind.Construct])
+        if !alone { users.retain { u => u.certainty != .Ambiguous } }
+        if users.len() > 0 { lk_put_users(mut a, g, "called by", users, limit) } else if lk_callable(s.kind) {
+            a.lines.push("no linked callers in this result; check veins status and unresolved calls")
+        }
+    }
+    lk_put_used(mut a, g, m.ids, "used as a type by", .TypeUse, limit)
+    lk_put_used(mut a, g, m.ids, "used as a value by", .ValueUse, limit)
+    let imports = lk_users(g, m.ids, [RefKind.Import])
+    if imports.len() > 0 {
+        if m.score >> 20 > imports.len() { a.lines.push("imported by ${lk_count(imports.len(), "file")}") } else { lk_put_users(mut a, g, "imported by", imports, limit) }
+    }
+    if s.kind == .Field && m.score == 0 { a.lines.push("uses of fields are not indexed, use: veins search ${shell_word(s.name)}") }
+    if !typed && s.kind != .File {
+        lk_put_callees(mut a, g, m.main, limit)
+        lk_put_unresolved(mut a, g, m.main, limit)
+        lk_put_members(mut a, g, m.ids, "contains", limit)
+    }
+    lk_put_mentions(mut a, g, m.ids, mentions)
+}
+
+fn lk_put_name_calls(mut a: Answer, g: Graph, found: [LkMatch], limit: u64) {
+    let families: Set<u8> = Set.new()
+    let owners: Set<str> = Set.new()
+    let every: Vec<u32> = []
+    for m in found {
+        let k = symbol_kind(g, m.main)
+        if lk_callable(k) || k == .Field {
+            let _ = families.insert(lk_symbol_family(g, m.main))
+            for id in m.ids {
+                every.push(id)
+                if symbol_owner(g, id) != NONE { let _ = owners.insert(symbol_row(g, symbol_owner(g, id)).name.clone()) }
+            }
+        }
+    }
+    if families.len() == 0 { return }
+    let name = symbol_row(g, found[0].main).name
+    let common = false
+    for f in families.items_view() { if lk_is_common(lk_common_of(f), name) { common = true } }
+    let rows: Vec<(str, u32, str)> = []
+    if found.len() > 1 {
+        for u in lk_users(g, every, [RefKind.Call, RefKind.Construct]) {
+            if u.certainty == .Ambiguous { rows.push((u.path.clone(), u.lines[0], lk_use_line(g, u, limit))) }
+        }
+    }
+    let vague = rows.len()
+    for r in loose_named(g, name) {
+        if !(r.kind is .Call | .Construct) || !families.contains(lk_symbol_family(g, r.source)) { continue }
+        if r.container != NONE && !owners.contains(symbol_row(g, r.container).name) { continue }
+        let path = file_row(g, symbol_file(g, r.source)).path
+        let text = "  $path:${r.line} ${lk_owner_name(g, r.source)}, as ${lk_call_text(r)}"
+        rows.push((path, r.line, text))
+    }
+    if rows.len() == 0 { return }
+    if common && rows.len() > vague {
+        a.lines.push("not linked: ${rows.len() - vague} calls of the common name $name with an unknown receiver")
+        rows.truncate(vague)
+        if vague == 0 { return }
+    }
+    rows.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    a.lines.push("may also be called by ${rows.len()}, not certain")
+    put_cut(mut a, [r.2.clone() for r in rows], limit)
+}
+
+fn lk_put_gaps(mut a: Answer, s: Session) {
+    let files: Vec<u32> = []
+    for i in files_unread(s.graph) {
+        let f = file_row(s.graph, i)
+        if f.unreadable.len() == 0 || f.unreadable == "minified" { continue }
+        if ln_family(language_of(f.path, "")) != LN_OTHER { files.push(i) }
+    }
+    put_unread(mut a, s.graph, files)
+    let lost = [p.clone() for p in s.unread if file_named(s.graph, p) == NONE]
+    for i in 0..std.num.min(lost.len(), 5) { a.lines.push("not read: ${lost[i]}") }
+    if lost.len() > 5 { a.lines.push("not read: ${lost.len() - 5} more") }
+}
+
+fn lk_put_file(mut a: Answer, g: Graph, file: u32, limit: u64) {
+    let f = file_row(g, file)
+    a.lines.push("${f.path}:1-${std.num.max(f.lines, 1)} file, ${f.symbol_count - std.num.min(f.symbol_count, 1)} symbols")
+    lk_put_used(mut a, g, [f.first_symbol], "imported by", .Import, limit)
+    let seen: Set<str> = Set.new()
+    let lines: Vec<str> = []
+    for e in edges_from(g, f.first_symbol) {
+        if e.kind != .Import { continue }
+        let t = symbol_row(g, e.target)
+        let name = if t.kind == .File { "" } else { " ${shown_name(t)}" }
+        let line = "  ${if t.kind == .File { t.qualified.clone() } else { place(g, e.target) }}$name, line ${e.line}"
+        if seen.insert(line.clone()) { lines.push(move line) }
+    }
+    if lines.len() > 0 {
+        a.lines.push("imports ${lines.len()}")
+        put_cut(mut a, lines, limit)
+    }
+    lk_put_mentions(mut a, g, [f.first_symbol], limit)
+}
+
+fn lk_missing(s: Session, name: str, limit: u64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let g = s.graph
+    let a = nothing("no symbol named $name in ${s.checkout.name}, ${symbol_count(g)} symbols searched")
+    let last = lk_flat(name)
+    if std.bytes.rfind_byte(last, '.') is .Some(at) { last = last[at + 1..].clone() }
+    let root = store_root() ?? ""
+    let near = if root.len() == 0 { store_similar(g, name, last, 10) } else { store_similar_indexed(root, s.checkout, g, name, last, 10) }
+    if name.len() < 4 { near.retain { id => symbol_row(g, id).name.lower().starts_with(name.lower()) } }
+    if near.len() > 0 {
+        a.lines.push("similar ${near.len()}")
+        for id in near {
+            let r = symbol_row(g, id)
+            a.lines.push("  ${place(g, id)} ${kind_word(r.kind)} ${shown_name(r)}")
+        }
+    }
+    let used: Vec<str> = []
+    for r in loose_named(g, name) {
+        used.push("  ${file_row(g, symbol_file(g, r.source)).path}:${r.line} ${lk_owner_name(g, r.source)}, as ${lk_call_text(r)}")
+    }
+    if used.len() > 0 {
+        a.lines.push("used but not defined here ${used.len()}")
+        put_cut(mut a, used, limit)
+    }
+    a.next = if near.len() > 0 && symbol_kind(g, near[0]) != .File {
+        "veins find ${shell_word(shown_name(symbol_row(g, near[0])))}"
+    } else {
+        "veins search ${shell_word(name)}"
+    }
+    a
+}
+
+fn lk_find(s: Session, name: str, limit: u64, fixed: bool, start: str) -> Answer needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let g = s.graph
+    let found = lk_matches(g, name)
+    if found.len() == 0 || symbol_kind(g, found[0].main) == .File {
+        let files = lk_files(s, name, start)
+        if files.len() == 1 {
+            let a = answer_new()
+            lk_put_file(mut a, g, files[0], limit)
+            a.next = "veins outline ${shell_word(file_row(g, files[0]).path)}"
+            return a
+        }
+        if found.len() == 0 {
+            let a = lk_missing(s, name, limit)
+            lk_put_gaps(mut a, s)
+            return a
+        }
+    }
+    let a = answer_new()
+    let code: u64 = 0
+    for m in found { if m.code { code += 1 } }
+    let full = std.num.min(if code > 0 { code } else { found.len() }, LK_FULL)
+    let each = if fixed || full == 1 { limit } else if found.len() > LK_FULL { LK_CROWD } else { std.num.max(limit / full, LK_LEAST) }
+    if found.len() > 1 { a.lines.push("${found.len()} definitions of $name, most used first") }
+    for i in 0..full { lk_put_match(mut a, g, found[i], each, if fixed { limit } else { LK_MENTIONS }, found.len() == 1) }
+    lk_put_name_calls(mut a, g, found, if fixed { limit } else { std.num.min(each, LK_REST) })
+    if found.len() > full {
+        a.lines.push("${found.len() - full} more ${if found.len() - full == 1 { "definition" } else { "definitions" }}")
+        let rest: Vec<str> = []
+        for i in full..found.len() {
+            let r = symbol_row(g, found[i].main)
+            let uses = found[i].score >> 20
+            rest.push("  ${place(g, r.id)} ${kind_word(r.kind)} ${shown_name(r)}${if uses > 0 { ", ${lk_count(uses, "use")}" } else { "" }}")
+        }
+        put_cut(mut a, rest, if fixed { limit } else { std.num.min(each, LK_REST) })
+    }
+    lk_put_gaps(mut a, s)
+    let target = if found.len() == 1 { shown_name(symbol_row(g, found[0].main)) } else { "${s.checkout.root}/${found[0].path}:${found[0].line}" }
+    a.next = "veins pack ${shell_word(target)} --tokens 2000"
+    a
+}
+
+const LK_BATCH: u64 = 64
+
+pub fn cmd_find(args: [str], start: str, explicit: bool) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let a = read_args(args, ["all"], ["limit"])
+    let across = has_switch(a, "all")
+    let many = explicit && !across
+    let maximum = if many { LK_BATCH } else { 1 }
+    let syntax = if many { "find NAME ... [--limit N] (up to $LK_BATCH names) or find NAME --all [--limit N]" } else { "find NAME [--limit N] [--all]" }
+    if a.wrong.len() > 0 || a.words.len() == 0 || a.words.len() > maximum { return usage(syntax) }
+    let names = [lk_clean_name(word) for word in a.words]
+    for name in names { if name.len() == 0 { return usage(syntax) } }
+    let limit = list_limit(a)
+    if across { return cmd_find_all(names[0], limit, start)? }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    let fixed = value_of(a, "limit").len() > 0
+    let out = lk_find(s, names[0], limit, fixed, start)
+    for i in 1..names.len() {
+        if out.next.len() > 0 { out.lines.push("next: ${out.next}") }
+        let part = lk_find(s, names[i], limit, fixed, start)
+        out.status = std.num.max(out.status, part.status)
+        out.next = part.next
+        for line in move part.lines { out.lines.push(move line) }
+    }
+    close_session(move s)
+    out
+}

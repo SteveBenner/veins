@@ -1,0 +1,311 @@
+namespace veins
+
+@derive(Copy, Eq)
+priv enum ShTag {
+    Other
+    Function
+    Command
+    CommandName
+    Word
+    Quoted
+    Raw
+    Redirect
+    HereString
+    Substitution
+}
+
+priv struct ShWalk {
+    tags: Vec<ShTag>
+    name: u16
+    body: u16
+    argument: u16
+    destination: u16
+    names: Vec<u16>
+    own: Vec<u32>
+    functions: Set<str>
+    spawned: Set<u64>
+    out: Facts
+}
+
+priv fn sh_tag_table(g: Grammar) -> Vec<ShTag> {
+    let v: Vec<ShTag> = Vec.filled(2048, ShTag.Other)
+    let rows: Vec<(str, ShTag)> = [
+        ("function_definition", .Function), ("command", .Command), ("command_name", .CommandName), ("word", .Word),
+        ("string", .Quoted), ("raw_string", .Raw), ("file_redirect", .Redirect), ("process_substitution", .Substitution),
+        ("herestring_redirect", .HereString),
+    ]
+    for r in rows {
+        let k = kind_of(g, r.0).to_u64()
+        if k < v.len() { v[k] = r.1 }
+    }
+    v
+}
+
+priv fn sh_tag(w: ShWalk, t: SyntaxTree, at: u32) -> ShTag {
+    if at == NONE { return .Other }
+    let k = t.nodes[at.to_u64()].kind.to_u64()
+    if k < w.tags.len() { w.tags[k] } else { .Other }
+}
+
+priv fn sh_text(w: ShWalk, t: SyntaxTree, src: [u8], at: u32) -> str {
+    let text = rb_bytes(t, src, at)
+    let tag = sh_tag(w, t, at)
+    if (tag == .Quoted || tag == .Raw) && text.len() >= 2 { return collapse_space(text[1..text.len() - 1], 80) }
+    collapse_space(text, 80)
+}
+
+pub fn extract_bash(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let out = facts_new(.Bash)
+    rb_file(mut out, src, t.errors)
+    let w = ShWalk {
+        tags: sh_tag_table(g)
+        name: field_of(g, "name")
+        body: field_of(g, "body")
+        argument: field_of(g, "argument")
+        destination: field_of(g, "destination")
+        names: [kind_of(g, "variable_name")]
+        own: Vec.filled(t.nodes.len(), 0u32)
+        functions: Set.new()
+        spawned: Set.new()
+        out: out
+    }
+    for i in 0..t.nodes.len() {
+        if sh_tag(w, t, i.to_u32()) == .Function {
+            let name = field_child(t, i.to_u32(), w.name)
+            if name != NONE { let _ = w.functions.insert(rb_str(t, src, name)) }
+        }
+    }
+    for i in 0..t.nodes.len() {
+        let at = i.to_u32()
+        let n = t.nodes[i]
+        let o = if n.parent == NONE { 0 } else { w.own[n.parent.to_u64()] }
+        w.own[i] = o
+        if !n.named { continue }
+        match sh_tag(w, t, at) {
+            .Function => sh_function(mut w, t, src, at, n, o)
+            .Command => sh_command(mut w, t, src, n, o)
+            .Redirect => sh_redirect(mut w, t, src, at, n, o)
+            _ => ()
+        }
+    }
+    move w.out
+}
+
+priv fn sh_function(mut w: ShWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32) {
+    let name = field_child(t, at, w.name)
+    if name == NONE || rb_bytes(t, src, name).len() == 0 { return }
+    let body = field_child(t, at, w.body)
+    let text = rb_str(t, src, name)
+    let signature = if rb_bytes(t, src, at).len() > 9 && rb_bytes(t, src, at)[..9] == b"function " { "function ${text}" } else { "${text}()" }
+    let id = rb_symbol(mut w.out, .Function, text, o, n, signature)
+    if body != NONE && o == 0 {
+        let (hash, tokens) = body_fingerprint(t, src, body, w.names)
+        w.out.symbols[id.to_u64()].body_hash = hash
+        w.out.symbols[id.to_u64()].body_tokens = tokens
+    }
+    w.own[at.to_u64()] = id
+}
+
+priv fn sh_builtin(name: str) -> bool {
+    match name {
+        "set" | "echo" | "cd" | "exit" | "local" | "export" | "return" | "printf" | "read" | "shift" | "test" | "[" | ":" => true
+        "true" | "false" | "type" | "hash" | "ulimit" | "umask" | "wait" | "kill" | "jobs" | "bg" | "fg" | "getopts" | "let" => true
+        "declare" | "typeset" | "readonly" | "pushd" | "popd" | "dirs" | "shopt" | "unset" | "break" | "continue" | "alias" => true
+        "unalias" | "mapfile" | "readarray" | "times" | "disown" | "caller" | "compgen" | "complete" | "compopt" | "enable" => true
+        "bind" | "help" | "history" | "logout" | "suspend" | "eval" | "trap" | "pwd" | "exec" | "command" | "builtin" => true
+        _ => false
+    }
+}
+
+priv fn sh_wrapper(name: str) -> bool {
+    match name {
+        "sudo" | "env" | "exec" | "command" | "builtin" | "nohup" | "time" | "timeout" | "xargs" | "nice" | "ionice" => true
+        "stdbuf" | "setsid" | "doas" | "/usr/bin/env" | "if" => true
+        _ => false
+    }
+}
+
+priv fn sh_takes_value(wrapper: str, option: str) -> bool {
+    match wrapper {
+        "sudo" | "doas" => option == "-u" || option == "-g" || option == "-C"
+        "xargs" => option == "-n" || option == "-P" || option == "-I" || option == "-L" || option == "-d" || option == "-a"
+        "nice" | "ionice" => option == "-n" || option == "-c"
+        "timeout" => option == "-s" || option == "-k"
+        "env" | "/usr/bin/env" => option == "-u" || option == "-C"
+        "exec" => option == "-a"
+        _ => false
+    }
+}
+
+priv fn sh_skips(wrapper: str, word: str) -> bool {
+    if word.starts_with("-") { return true }
+    (wrapper == "env" || wrapper == "/usr/bin/env" || wrapper == "sudo") && word.contains("=") && !word.starts_with("$")
+}
+
+priv fn sh_words(w: ShWalk, t: SyntaxTree, n: SyntaxNode) -> Vec<u32> {
+    let words: Vec<u32> = []
+    let c = n.child
+    while c != NONE {
+        let e = t.nodes[c.to_u64()]
+        if e.named {
+            if sh_tag(w, t, c) == .CommandName {
+                let inner = rb_named(t, e.child)
+                words.push(if inner == NONE { c } else { inner })
+            } else if e.field == w.argument {
+                words.push(c)
+            }
+        }
+        c = e.next
+    }
+    words
+}
+
+priv fn sh_command(mut w: ShWalk, t: SyntaxTree, src: [u8], n: SyntaxNode, o: u32) {
+    let words = sh_words(w, t, n)
+    if words.len() == 0 { return }
+    let at: u64 = 0
+    let name = sh_text(w, t, src, words[0])
+    if name == "source" || name == "." {
+        if words.len() > 1 { sh_source(mut w, t, src, words[1], n.line) }
+        return
+    }
+    if name == "trap" && !w.functions.contains(name) {
+        let handler_at: u64 = if words.len() > 1 && sh_text(w, t, src, words[1]) == "--" { 2 } else { 1 }
+        if words.len() > handler_at + 1 {
+            let tag = sh_tag(w, t, words[handler_at])
+            let handler = rb_str(t, src, words[handler_at])
+            if (tag == .Quoted || tag == .Raw) && handler.len() >= 2 {
+                handler = handler[1..handler.len() - 1].clone()
+            }
+            if (tag == .Word || tag == .Quoted || tag == .Raw) && w.functions.contains(handler) {
+                rb_ref(mut w.out, .Call, handler, "", o, n.line, 0)
+            }
+        }
+        return
+    }
+    let bypass = false
+    for _ in 0..4 {
+        if !sh_wrapper(name) || w.functions.contains(name) { break }
+        if name == "sudo" || name == "doas" { sh_spawn(mut w, t, src, n, words, at, name, o, false) }
+        if name == "builtin" { return }
+        if name == "command" { bypass = true }
+        let next = at + 1
+        while next < words.len() {
+            let word = sh_text(w, t, src, words[next])
+            if name == "command" && (word == "-v" || word == "-V") { return }
+            if !sh_skips(name, word) { break }
+            next += if sh_takes_value(name, word) { 2 } else { 1 }
+        }
+        if name == "timeout" { next += 1 }
+        if next >= words.len() { return }
+        at = next
+        name = sh_text(w, t, src, words[at])
+    }
+    let rest = words.view_of()[at + 1..]
+    if !bypass && w.functions.contains(name) {
+        rb_ref(mut w.out, .Call, name, "", o, t.nodes[words[at].to_u64()].line, sh_count(w, t, src, rest))
+        return
+    }
+    if name.len() == 0 || sh_builtin(name) { return }
+    let line = t.nodes[words[at].to_u64()].line
+    match name {
+        "rm" | "rmdir" | "unlink" | "shred" => {
+            rb_act(mut w.out, name, "", o, line, sh_count(w, t, src, rest), .Deletes, sh_target(w, t, src, rest, false))
+            return
+        }
+        "curl" | "wget" => {
+            rb_act(mut w.out, name, "", o, line, sh_count(w, t, src, rest), .Sends, sh_target(w, t, src, rest, true))
+            return
+        }
+        "bash" | "sh" | "zsh" | "ruby" | "python3" | "python" | "node" => {
+            if rest.len() > 0 { sh_mention(mut w, sh_text(w, t, src, rest[0]), o, line) }
+        }
+        _ => sh_mention(mut w, name, o, line)
+    }
+    sh_spawn(mut w, t, src, n, words, at, name, o, bypass)
+}
+
+priv fn sh_mention(mut w: ShWalk, path: str, o: u32, line: u32) {
+    if !path.contains("/") || path.contains("$") || path.contains(" ") { return }
+    if path.ends_with(".sh") || path.ends_with(".rb") || path.ends_with(".py") || path.ends_with(".js") || path.ends_with(".mjs") {
+        rb_ref(mut w.out, .Mention, path.clone(), "", o, line, 0)
+    }
+}
+
+priv fn sh_spawn(mut w: ShWalk, t: SyntaxTree, src: [u8], n: SyntaxNode, words: Vec<u32>, at: u64, name: str, o: u32, bypass: bool) {
+    let line = t.nodes[words[at].to_u64()].line
+    let args = sh_count(w, t, src, words.view_of()[at + 1..])
+    if !w.spawned.insert(rb_key(o, name)) {
+        if !bypass && name.contains("_") && !name.contains("$") && !name.contains("/") { rb_ref(mut w.out, .Call, name.clone(), "", o, line, args) }
+        return
+    }
+    let from = t.nodes[words[at].to_u64()].start
+    let operand = if n.end > from { collapse_space(src[from.to_u64()..n.end.to_u64()], 80) } else { name.clone() }
+    if !bypass && name.contains("_") && !name.contains("$") && !name.contains("/") {
+        rb_ref(mut w.out, .Call, name.clone(), "", o, line, args)
+    } else {
+        rb_act(mut w.out, name.clone(), "", o, line, args, .Spawns, operand)
+    }
+}
+
+priv fn sh_count(w: ShWalk, t: SyntaxTree, src: [u8], words: [u32]) -> u16 {
+    for at in words {
+        let text = rb_bytes(t, src, at)
+        match sh_tag(w, t, at) {
+            .Raw => ()
+            .Quoted => if rb_operand(t, src, at).contains("@") { return ANY_ARGS }
+            _ => for b in text { if b == '$' || b == '*' || b == '`' || b == '{' || b == '?' { return ANY_ARGS } }
+        }
+    }
+    rb_small(words.len().to_u32())
+}
+
+priv fn sh_target(w: ShWalk, t: SyntaxTree, src: [u8], words: [u32], remote: bool) -> str {
+    let fallback: str = ""
+    for at in words {
+        let text = sh_text(w, t, src, at)
+        if text.starts_with("-") { continue }
+        if !remote || text.contains("://") { return text }
+        if fallback.len() == 0 || (!fallback.contains("$") && text.contains("$")) { fallback = text }
+    }
+    fallback
+}
+
+priv fn sh_source(mut w: ShWalk, t: SyntaxTree, src: [u8], at: u32, line: u32) {
+    let raw = rb_bytes(t, src, at)
+    let text = if (sh_tag(w, t, at) == .Quoted || sh_tag(w, t, at) == .Raw) && raw.len() >= 2 { raw[1..raw.len() - 1] } else { raw }
+    let path = collapse_space(text, 240)
+    let folder = path.starts_with("$(dirname ") || path.starts_with("$(cd ") || path.starts_with("$${BASH_SOURCE")
+    if folder {
+        let bytes = std.bytes.of_str(path)
+        let found = std.bytes.rfind(bytes, b")/")
+        if found is .None { found = std.bytes.rfind(bytes, b"}/") }
+        if found is .Some(k) {
+            let climb = path[..k].clone().split("..").len() - 1
+            let prefix: str = if climb == 0 { "./" } else { "" }
+            for _ in 0..climb { prefix.push("../") }
+            path = "${prefix}${path[k + 2..]}"
+        }
+    }
+    if path.len() > 0 { w.out.imports.push(ImportFact { path: path, name: "", alias: "", line: line }) }
+}
+
+priv fn sh_redirect(mut w: ShWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32) {
+    let target = field_child(t, at, w.destination)
+    if target == NONE || sh_tag(w, t, target) == .Substitution { return }
+    let c = n.child
+    let sign: str = ""
+    while c != NONE && c != target {
+        if !t.nodes[c.to_u64()].named { sign = rb_str(t, src, c) }
+        c = t.nodes[c.to_u64()].next
+    }
+    let text = sh_text(w, t, src, target)
+    if sign.len() == 0 || text.len() == 0 || text.starts_with("/dev/") || text == "-" || text.starts_with("&") { return }
+    if sign.ends_with("&") {
+        let digits = true
+        for b in std.bytes.of_str(text) { if b < '0' || b > '9' { digits = false } }
+        if digits || text.starts_with("$") { return }
+    }
+    let action: Action = if sign.starts_with("<") && !sign.contains(">") { .Reads } else { .Writes }
+    rb_act(mut w.out, sign, "", o, n.line, 1, action, text)
+}

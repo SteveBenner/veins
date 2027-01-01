@@ -1,0 +1,977 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum BlTag {
+    Other
+    Namespace
+    Manifest
+    Struct
+    Enum
+    Variant
+    Field
+    Const
+    TypeItem
+    Fn
+    Titled
+    Service
+    Layer
+    Bundle
+    Trait
+    Impl
+    State
+    TypeParam
+    Param
+    Row
+    Attribute
+    TypePath
+    SelfType
+    Scalar
+    View
+    Block
+    Closure
+    ClosureHead
+    ClosureParam
+    Let
+    Arm
+    Catch
+    For
+    LoopState
+    Fail
+    Peel
+    Binary
+    Call
+    CallBlock
+    Argument
+    Member
+    Primary
+    Path
+    Implicit
+    Build
+    FieldInit
+    Text
+    ListText
+    Inserted
+    Statement
+    Match
+    Comment
+    Comprehension
+}
+
+const BL_KINDS: [(str, BlTag); 64] = [
+    ("namespace_item", BlTag.Namespace)
+    ("manifest_item", BlTag.Manifest)
+    ("struct_item", BlTag.Struct)
+    ("enum_item", BlTag.Enum)
+    ("variant", BlTag.Variant)
+    ("field", BlTag.Field)
+    ("const_item", BlTag.Const)
+    ("type_item", BlTag.TypeItem)
+    ("fn_item", BlTag.Fn)
+    ("test_item", BlTag.Titled)
+    ("service_item", BlTag.Service)
+    ("layer_item", BlTag.Layer)
+    ("bundle_item", BlTag.Bundle)
+    ("trait_item", BlTag.Trait)
+    ("impl_item", BlTag.Impl)
+    ("let_member", BlTag.State)
+    ("type_parameter", BlTag.TypeParam)
+    ("parameter", BlTag.Param)
+    ("needs_clause", BlTag.Row)
+    ("fails_clause", BlTag.Row)
+    ("attribute", BlTag.Attribute)
+    ("type_path", BlTag.TypePath)
+    ("self_type", BlTag.SelfType)
+    ("scalar_type", BlTag.Scalar)
+    ("view_type", BlTag.View)
+    ("block", BlTag.Block)
+    ("closure", BlTag.Closure)
+    ("block_params", BlTag.ClosureHead)
+    ("closure_parameter", BlTag.ClosureParam)
+    ("let_statement", BlTag.Let)
+    ("match_arm", BlTag.Arm)
+    ("catch_arm", BlTag.Arm)
+    ("catch_expr", BlTag.Catch)
+    ("for_expr", BlTag.For)
+    ("loop_state", BlTag.LoopState)
+    ("loop_expr", BlTag.For)
+    ("fail_expr", BlTag.Fail)
+    ("question_expr", BlTag.Peel)
+    ("unary_expr", BlTag.Peel)
+    ("try_result_expr", BlTag.Peel)
+    ("binary_expr", BlTag.Binary)
+    ("call_expr", BlTag.Call)
+    ("generic_call_expr", BlTag.Call)
+    ("call_block_expr", BlTag.CallBlock)
+    ("argument", BlTag.Argument)
+    ("member_expr", BlTag.Member)
+    ("applied_member_expr", BlTag.Member)
+    ("primary", BlTag.Primary)
+    ("path", BlTag.Path)
+    ("implicit_variant", BlTag.Implicit)
+    ("construct_expr", BlTag.Build)
+    ("field_initializer", BlTag.FieldInit)
+    ("string", BlTag.Text)
+    ("raw_string", BlTag.Text)
+    ("block_string", BlTag.Text)
+    ("c_string", BlTag.Text)
+    ("list_expr", BlTag.ListText)
+    ("interpolation_name", BlTag.Inserted)
+    ("statement", BlTag.Statement)
+    ("match_expr", BlTag.Match)
+    ("line_comment", BlTag.Comment)
+    ("doc_comment", BlTag.Comment)
+    ("comprehension", BlTag.Comprehension)
+    ("bytes_string", BlTag.ListText)
+]
+
+struct BlLang {
+    tags: Vec<BlTag>
+    names: Vec<u16>
+    f_name: u16
+    f_type: u16
+    f_trait: u16
+    f_body: u16
+    f_value: u16
+    f_service: u16
+    f_pattern: u16
+    f_function: u16
+    f_object: u16
+    f_property: u16
+    f_parameters: u16
+    f_return: u16
+    f_default: u16
+    f_left: u16
+    f_right: u16
+    visibility: u16
+}
+
+fn bl_lang(g: Grammar) -> BlLang {
+    BlLang {
+        tags: rs_tag_table(g, BL_KINDS, BlTag.Other)
+        names: [kind_of(g, "identifier"), kind_of(g, "raw_identifier"), kind_of(g, "interpolation_name")]
+        f_name: field_of(g, "name")
+        f_type: field_of(g, "type")
+        f_trait: field_of(g, "trait")
+        f_body: field_of(g, "body")
+        f_value: field_of(g, "value")
+        f_service: field_of(g, "service")
+        f_pattern: field_of(g, "pattern")
+        f_function: field_of(g, "function")
+        f_object: field_of(g, "object")
+        f_property: field_of(g, "property")
+        f_parameters: field_of(g, "parameters")
+        f_return: field_of(g, "return")
+        f_default: field_of(g, "default")
+        f_left: field_of(g, "left")
+        f_right: field_of(g, "right")
+        visibility: kind_of(g, "visibility")
+    }
+}
+
+fn bl_tag(l: BlLang, kind: u16) -> BlTag { if kind.to_u64() < l.tags.len() { l.tags[kind.to_u64()] } else { .Other } }
+
+fn bl_tag_at(l: BlLang, t: SyntaxTree, at: u32) -> BlTag {
+    if at == NONE { .Other } else { bl_tag(l, t.nodes[at.to_u64()].kind) }
+}
+
+fn bl_split(path: str) -> (str, str) {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '.' {
+            let head: str = path[..i - 1].clone()
+            let tail: str = path[i..].clone()
+            return (move head, rs_bare(tail))
+        }
+        i -= 1
+    }
+    ("", rs_bare(path))
+}
+
+fn bl_first(path: str) -> str {
+    for i in 0..path.len() { if path.byte(i) == '.' { return path[..i].clone() } }
+    path.clone()
+}
+
+fn bl_names(l: BlLang, t: SyntaxTree, src: [u8], at: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE && out.len() < 8 {
+        let n = t.nodes[c.to_u64()]
+        if n.named && n.field == l.f_name { out.push(rs_bare(node_str(src, n))) }
+        c = n.next
+    }
+    out
+}
+
+fn bl_shown(l: BlLang, t: SyntaxTree, src: [u8], at: u32) -> bool {
+    let v = kind_child(t, at, l.visibility)
+    v != NONE && node_text(src, t.nodes[v.to_u64()]).len() >= 3 && node_text(src, t.nodes[v.to_u64()])[1] == 'u'
+}
+
+fn bl_type_name(l: BlLang, t: SyntaxTree, src: [u8], start: u32, own: str) -> str {
+    let at = start
+    for _ in 0..64 {
+        if at == NONE { return "" }
+        let n = t.nodes[at.to_u64()]
+        match bl_tag(l, n.kind) {
+            .View => { at = first_named_child(t, at) }
+            .SelfType => { return own.clone() }
+            .Scalar => { return node_str(src, n) }
+            .TypePath => {
+                let name = rs_path_text(node_text(src, n))
+                if !rs_one_of(name, ["Option", "Result", "Box"]) { return if name == "?" { "" } else { name } }
+                let segment = first_named_child(t, at)
+                let c = if segment == NONE { NONE } else { first_named_child(t, segment) }
+                if c == NONE || t.nodes[c.to_u64()].next == NONE { return "" }
+                at = first_named_child(t, t.nodes[c.to_u64()].next)
+            }
+            _ => { return "" }
+        }
+    }
+    ""
+}
+
+fn bl_word(l: BlLang, t: SyntaxTree, src: [u8], start: u32) -> str {
+    let at = start
+    if bl_tag_at(l, t, at) == .Primary { at = first_named_child(t, at) }
+    if bl_tag_at(l, t, at) == .Path { rs_path_at(t, src, at) } else { "" }
+}
+
+fn bl_implied(l: BlLang, t: SyntaxTree, src: [u8], start: u32) -> str {
+    let at = start
+    if bl_tag_at(l, t, at) == .Primary { at = first_named_child(t, at) }
+    if bl_tag_at(l, t, at) != .Implicit { return "" }
+    rs_bare(rs_text_at(t, src, first_named_child(t, at)))
+}
+
+fn bl_first_arg(l: BlLang, t: SyntaxTree, call: u32) -> u32 {
+    let c = t.nodes[call.to_u64()].child
+    while c != NONE {
+        if bl_tag_at(l, t, c) == .Argument {
+            let v = field_child(t, c, l.f_value)
+            return if v == NONE { first_named_child(t, c) } else { v }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    NONE
+}
+
+fn bl_origin(b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], start: u32, owner: u32) -> RsOrigin {
+    let at = start
+    for _ in 0..32 {
+        if at == NONE { return rs_unknown() }
+        let n = t.nodes[at.to_u64()]
+        match bl_tag(l, n.kind) {
+            .Peel => { at = first_named_child(t, at) }
+            .Catch => { at = field_child(t, at, l.f_value) }
+            .CallBlock => { at = field_child(t, at, l.f_function) }
+            .Binary => {
+                let left = field_child(t, at, l.f_left)
+                if left == NONE || t.nodes[left.to_u64()].next == NONE { return rs_unknown() }
+                if !rs_is_text(src, t.nodes[t.nodes[left.to_u64()].next.to_u64()], "??") { return rs_unknown() }
+                at = left
+            }
+            .Primary => { at = first_named_child(t, at) }
+            .Text => { return rs_typed("str") }
+            .ListText => { return rs_typed("Vec") }
+            .Build => {
+                let path = rs_path_at(t, src, first_named_child(t, at))
+                if path == "?" { return rs_unknown() }
+                let (receiver, name) = bl_split(path)
+                if name == "Self" { return rs_typed(rs_self_name(b, owner)) }
+                return if rs_upper(name) { rs_typed(if rs_upper(rs_last(receiver)) { receiver } else { path }) } else { rs_unknown() }
+            }
+            .Path | .Member => {
+                let path = rs_path_text(node_text(src, n))
+                if b.bound.get_view_str(path) is .Some(i) {
+                    let old = b.out.bindings[i.to_u64()]
+                    if old.owner == owner {
+                        return rs_again(b, i)
+                    }
+                }
+                let (receiver, name) = bl_split(path)
+                if rs_upper(rs_last(receiver)) && rs_upper(name) && !rs_shouts(name) { return rs_typed(receiver) }
+                return rs_unknown()
+            }
+            .Call => {
+                let f = field_child(t, at, l.f_function)
+                let implied = bl_implied(l, t, src, f)
+                if implied == "Some" || implied == "Ok" {
+                    at = bl_first_arg(l, t, at)
+                    continue
+                }
+                if implied.len() > 0 { return rs_unknown() }
+                if bl_tag_at(l, t, f) == .Member {
+                    let name = rs_bare(rs_text_at(t, src, field_child(t, f, l.f_property)))
+                    let object = field_child(t, f, l.f_object)
+                    if rs_one_of(name, ["clone", "to_owned", "unwrap_or", "share"]) {
+                        if bl_tag_at(l, t, object) == .Member { return rs_unknown() }
+                        at = object
+                        continue
+                    }
+                    let receiver = rs_path_at(t, src, object)
+                    if rs_upper(name) { return rs_typed(receiver) }
+                    if rs_upper(rs_last(receiver)) && !rs_shouts(rs_last(receiver)) && rs_one_of(name, ["new", "with_capacity"]) {
+                        return rs_typed(receiver)
+                    }
+                    return rs_called(name, receiver)
+                }
+                let name = bl_word(l, t, src, f)
+                if name.len() == 0 || name == "?" { return rs_unknown() }
+                return if rs_upper(name) { rs_typed(name) } else { rs_called(name, "") }
+            }
+            _ => { return rs_unknown() }
+        }
+    }
+    rs_unknown()
+}
+
+fn bl_payload(l: BlLang, t: SyntaxTree, src: [u8], pattern: u32) -> (str, u32) {
+    let name = bl_word(l, t, src, pattern)
+    if name.len() > 0 { return (name, pattern) }
+    if bl_tag_at(l, t, pattern) != .Call { return ("", NONE) }
+    let f = field_child(t, pattern, l.f_function)
+    let head = bl_implied(l, t, src, f)
+    if head.len() == 0 { head = bl_word(l, t, src, f) }
+    if head != "Some" && head != "Ok" { return ("", NONE) }
+    let inner = bl_first_arg(l, t, pattern)
+    (bl_word(l, t, src, inner), inner)
+}
+
+fn bl_bind_pattern(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], pattern: u32, value: u32, owner: u32) {
+    let (name, at) = bl_payload(l, t, src, pattern)
+    if name.len() == 0 || rs_upper(name) || at == NONE || std.bytes.find_byte(name, 0, name.len(), '.') < name.len() { return }
+    let from = bl_origin(b, l, t, src, value, owner)
+    let n = t.nodes[at.to_u64()]
+    rs_settle(mut b, owner, name, move from, n.line, n.start)
+}
+
+fn bl_type_symbol(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) -> u32 {
+    if b.made.get_view(at) is .Some(id) { return id }
+    let kind: SymbolKind = match bl_tag_at(l, t, at) {
+        .Enum => .Enum
+        .Trait => .Trait
+        .Service => .Interface
+        .Layer => .Class
+        .TypeItem | .Bundle => .Alias
+        _ => .Struct
+    }
+    let n = t.nodes[at.to_u64()]
+    let names = bl_names(l, t, src, at)
+    let head = bl_head(l, t, at)
+    let stop = head.to_u64()
+    if kind != .Alias { while stop < n.end.to_u64() && src[stop] != '{' { stop += 1 } } else { stop = n.end.to_u64() }
+    let id = rs_add(mut b, t, src, at, RsItem {
+        kind: kind
+        name: if names.len() == 0 { "" } else { names[names.len() - 1].clone() }
+        owner: owner
+        body: NONE
+        exported: bl_shown(l, t, src, at)
+    })
+    b.out.symbols[id.to_u64()].signature = collapse_space(src[head.to_u64()..stop], 240)
+    b.made.insert(at, id)
+    id
+}
+
+fn bl_head(l: BlLang, t: SyntaxTree, at: u32) -> u32 {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE && bl_tag_at(l, t, c) == .Attribute { c = t.nodes[c.to_u64()].next }
+    t.nodes[if c == NONE { at.to_u64() } else { c.to_u64() }].start
+}
+
+fn bl_holder(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], names: [str], home: u32, at: u32) -> u32 {
+    let holder = home
+    let path: str = ""
+    for name in names {
+        if path.len() > 0 { path.push(".") }
+        path.push(name)
+        let key: str = "${b.section}:$path"
+        if b.types.get_view_str(key) is .Some(node) {
+            holder = bl_type_symbol(mut b, l, t, src, node, holder)
+        } else if b.foreign.get_view_str(key) is .Some(id) {
+            holder = id
+        } else {
+            let id = rs_add(mut b, t, src, at, RsItem { kind: .Module, name: name.clone(), owner: holder, body: NONE, exported: true })
+            b.out.symbols[id.to_u64()].signature = path.clone()
+            b.foreign.insert(key, id)
+            holder = id
+        }
+    }
+    holder
+}
+
+fn bl_callable(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) -> u32 {
+    let n = t.nodes[at.to_u64()]
+    let names = bl_names(l, t, src, at)
+    let up = bl_tag_at(l, t, n.parent)
+    let member = up is .Service | .Layer | .Trait | .Impl
+    let holder = owner
+    if names.len() > 1 { holder = bl_holder(mut b, l, t, src, names.view_of()[..names.len() - 1], owner, at) }
+    let body = field_child(t, at, l.f_body)
+    let shown = bl_shown(l, t, src, at)
+    if up is .Layer | .Impl { shown = true }
+    if up is .Service | .Trait { shown = b.out.symbols[owner.to_u64()].exported }
+    let id = rs_add(mut b, t, src, at, RsItem {
+        kind: if member || names.len() > 1 { .Method } else { .Function }
+        name: if names.len() == 0 { "" } else { names[names.len() - 1].clone() }
+        owner: holder
+        body: body
+        exported: shown
+    })
+    let head = bl_head(l, t, at)
+    if head > n.start {
+        let stop = if body == NONE { n.end } else { t.nodes[body.to_u64()].start }
+        if stop > head { b.out.symbols[id.to_u64()].signature = collapse_space(src[head.to_u64()..stop.to_u64()], 240) }
+    }
+    let least: u32 = 0
+    let most: u32 = 0
+    let list = field_child(t, at, l.f_parameters)
+    if list != NONE {
+        let c = t.nodes[list.to_u64()].child
+        while c != NONE {
+            if bl_tag_at(l, t, c) == .Param {
+                most += 1
+                if field_child(t, c, l.f_default) == NONE { least += 1 }
+            }
+            c = t.nodes[c.to_u64()].next
+        }
+    }
+    let returns = bl_type_name(l, t, src, field_child(t, at, l.f_return), rs_self_name(b, holder))
+    b.out.symbols[id.to_u64()].min_args = if least > 60000 { 60000 } else { least.to_u16() }
+    b.out.symbols[id.to_u64()].max_args = if most > 60000 { ANY_ARGS } else { most.to_u16() }
+    if !rs_covered(b.generics, returns, b.reached) { b.out.symbols[id.to_u64()].returns = returns }
+    rs_print(mut b, t, src, id, body, l.names)
+    id
+}
+
+fn bl_row(mut b: RsBook, src: [u8], n: SyntaxNode, owner: u32) {
+    let raw = node_text(src, n)
+    let line = n.line
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '\n' { line += 1 }
+        if !is_word_byte(raw[i]) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < raw.len() && (is_word_byte(raw[i]) || raw[i] == '.') { i += 1 }
+        let (receiver, name) = bl_split(std.text.from_utf8_lossy(raw[from..i]))
+        if rs_upper(name) && !rs_covered(b.generics, name, n.start) { rs_refer(mut b, .TypeUse, name, receiver, owner, line, ANY_ARGS) }
+    }
+}
+
+fn bl_attribute(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    if rs_text_at(t, src, first_named_child(t, at)) != "derive" { return }
+    let c = t.nodes[first_named_child(t, at).to_u64()].next
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named {
+            let (receiver, name) = bl_split(rs_path_text(node_text(src, n)))
+            if rs_upper(name) { rs_refer(mut b, .Inherit, name, receiver, owner, n.line, ANY_ARGS) }
+        }
+        c = n.next
+    }
+}
+
+fn bl_starts(name: str, heads: [str]) -> bool {
+    for h in heads { if name.starts_with(h) { return true } }
+    false
+}
+
+fn bl_call_action(l: BlLang, t: SyntaxTree, src: [u8], name: str, receiver: str, call: u32) -> (Action, str) {
+    let holder = rs_last(receiver)
+    let first = bl_first_arg(l, t, call)
+    let action: Action = .Nothing
+    if holder == "Fs" || receiver == "std.os" {
+        if bl_starts(name, ["remove", "unlink", "rmdir"]) {
+            action = .Deletes
+        } else if bl_starts(name, ["write", "rename", "make_dir", "create_dir", "copy", "link", "symlink", "truncate", "exchange", "set_times", "mkdir", "save_atomic", "replace_file"]) {
+            action = .Writes
+        } else if name.starts_with("open") {
+            let raw = node_text(src, t.nodes[call.to_u64()])
+            if raw.len() > 400 { raw = raw[..400] }
+            action = if rs_holds(raw, "rite") || rs_holds(raw, "reate") || rs_holds(raw, "ppend") || rs_holds(raw, "O_CREAT") { .Writes } else { .Reads }
+        } else if bl_starts(name, ["read", "list", "stat", "lstat", "exists", "mmap", "size", "resolve"]) {
+            action = .Reads
+        }
+        if holder == "os" && bl_starts(name, ["send", "tcp_connect", "unix_connect"]) { action = .Sends }
+    } else if holder == "Net" || holder == "Unix" {
+        if bl_starts(name, ["connect", "send", "try_sendfile"]) { action = .Sends }
+    } else if holder == "Process" && name.starts_with("run") {
+        action = .Spawns
+    } else if receiver == "std.sys" {
+        if name == "command" || bl_starts(name, ["run_", "spawn_"]) { action = .Spawns }
+        if name == "write_text" { action = .Writes }
+    } else if holder == "Stdio" {
+        if bl_starts(name, ["write", "eprint"]) { action = .Writes }
+        if name.starts_with("read") { action = .Reads }
+    } else if (holder == "http" || holder == "client") && rs_one_of(name, ["get", "post", "put", "patch", "delete", "request", "send"]) {
+        action = .Sends
+    }
+    let text = NONE
+    let c = t.nodes[call.to_u64()].child
+    while c != NONE && text == NONE {
+        if bl_tag_at(l, t, c) == .Argument {
+            let v = field_child(t, c, l.f_value)
+            if bl_tag_at(l, t, v) == .Primary { v = first_named_child(t, v) }
+            if bl_tag_at(l, t, v) == .Text { text = v }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    if action != .Nothing {
+        if text != NONE { return (action, collapse_space(rs_quoted(node_text(src, t.nodes[text.to_u64()])), 80)) }
+        return (action, if first == NONE { "" } else { collapse_space(node_text(src, t.nodes[first.to_u64()]), 80) })
+    }
+    if text != NONE {
+        let sql = rs_quoted(node_text(src, t.nodes[text.to_u64()]))
+        if rs_sql_like(sql) || rs_one_of(name, ["query", "exec", "execute", "prepare"]) { return sql_action(sql) }
+    }
+    (.Nothing, "")
+}
+
+fn bl_call(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let n = t.nodes[at.to_u64()]
+    let count: u32 = 0
+    let c = n.child
+    while c != NONE {
+        if bl_tag_at(l, t, c) == .Argument { count += 1 }
+        c = t.nodes[c.to_u64()].next
+    }
+    if bl_tag_at(l, t, n.parent) == .CallBlock || bl_tail(l, t, src, at) != NONE { count += 1 }
+    let args: u16 = if count > 60000 { ANY_ARGS } else { count.to_u16() }
+    bl_emit_call(mut b, l, t, src, field_child(t, at, l.f_function), at, args, owner)
+}
+
+fn bl_emit_call(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], f: u32, at: u32, args: u16, owner: u32) {
+    let inside = rs_in_pattern(b, t.nodes[at.to_u64()].start)
+    if bl_tag_at(l, t, f) == .Member {
+        let word = field_child(t, f, l.f_property)
+        if word == NONE { return }
+        let name = rs_bare(rs_text_at(t, src, word))
+        let receiver = rs_path_at(t, src, field_child(t, f, l.f_object))
+        let line = t.nodes[word.to_u64()].line
+        if inside {
+            rs_refer(mut b, .ValueUse, name, receiver, owner, line, ANY_ARGS)
+            return
+        }
+        rs_refer(mut b, if rs_upper(name) { .Construct } else { .Call }, name, receiver, owner, line, args)
+        let (action, operand) = bl_call_action(l, t, src, name, receiver, at)
+        rs_act(mut b, action, operand)
+        return
+    }
+    let name = rs_bare(bl_word(l, t, src, f))
+    if name.len() == 0 || name == "?" || rs_one_of(name, ["Some", "Ok", "Err", "None"]) { return }
+    let line = t.nodes[f.to_u64()].line
+    if inside {
+        rs_refer(mut b, .ValueUse, name, "", owner, line, ANY_ARGS)
+        return
+    }
+    if rs_covered(b.locals, name, t.nodes[at.to_u64()].start) { return }
+    rs_refer(mut b, if rs_upper(name) { .Construct } else { .Call }, name, "", owner, line, args)
+    let (action, operand) = bl_call_action(l, t, src, name, "", at)
+    rs_act(mut b, action, operand)
+}
+
+fn bl_tail(l: BlLang, t: SyntaxTree, src: [u8], at: u32) -> u32 {
+    let i = t.nodes[at.to_u64()].end.to_u64()
+    while i < src.len() && src[i] == ' ' { i += 1 }
+    if i >= src.len() || src[i] != '{' { return NONE }
+    let k = rs_after(t, at)
+    for _ in 0..3 {
+        if k >= t.nodes.len() || t.nodes[k].start.to_u64() != i { return NONE }
+        if bl_tag(l, t.nodes[k].kind) == .Block { break }
+        k += 1
+    }
+    if k >= t.nodes.len() || bl_tag(l, t.nodes[k].kind) != .Block { return NONE }
+    let c = t.nodes[k].child
+    while c != NONE {
+        if bl_tag_at(l, t, c) == .ClosureHead { return k.to_u32() }
+        if t.nodes[c.to_u64()].named { return NONE }
+        c = t.nodes[c.to_u64()].next
+    }
+    NONE
+}
+
+fn bl_constant(mut b: RsBook, path: str, owner: u32, line: u32, at: u32, only_shouting: bool) {
+    if path == "?" || path.len() == 0 { return }
+    let first = rs_bare(bl_first(path))
+    if first == "self" || first == "_" || rs_covered(b.locals, first, at) { return }
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let from = i
+        while i < path.len() && path.byte(i) != '.' { i += 1 }
+        let word: str = path[from..i].clone()
+        if rs_shouts(word) || (!only_shouting && rs_upper(word)) { end = i }
+        i += 1
+    }
+    if only_shouting && end == 0 { return }
+    if end == 0 { end = path.len() }
+    let kept: str = path[..end].clone()
+    let (receiver, name) = bl_split(kept)
+    if name.len() == 0 || rs_one_of(name, ["Some", "None", "Ok", "Err"]) || (name.byte(0) >= '0' && name.byte(0) <= '9') { return }
+    let typed = rs_upper(name) && !rs_shouts(name) && !rs_upper(rs_last(receiver))
+    rs_refer(mut b, if typed { .TypeUse } else { .ValueUse }, name, receiver, owner, line, ANY_ARGS)
+}
+
+fn bl_path(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let top = at
+    let below = at
+    while t.nodes[top.to_u64()].parent != NONE {
+        let p = t.nodes[top.to_u64()].parent
+        let tag = bl_tag_at(l, t, p)
+        if tag == .Member && t.nodes[top.to_u64()].field == l.f_object {
+            below = top
+        } else if tag != .Primary || t.nodes[p.to_u64()].start != t.nodes[top.to_u64()].start {
+            break
+        }
+        top = p
+    }
+    let head = t.nodes[top.to_u64()]
+    let up = bl_tag_at(l, t, head.parent)
+    let line = t.nodes[at.to_u64()].line
+    if up == .Build { return }
+    let called = head.field == l.f_function && (up == .Call || up == .CallBlock)
+    if called || bl_tail(l, t, src, top) != NONE {
+        if below != top && bl_tag(l, head.kind) == .Member {
+            bl_constant(mut b, rs_path_at(t, src, below), owner, line, head.start, true)
+        }
+        return
+    }
+    let path = rs_path_text(node_text(src, head))
+    if path == "?" {
+        bl_constant(mut b, rs_path_at(t, src, at), owner, line, head.start, false)
+        return
+    }
+    if rs_in_pattern(b, head.start) && std.bytes.find_byte(path, 0, path.len(), '.') == path.len() && !rs_upper(path) {
+        if path != "_" {
+            rs_cover(mut b.locals, rs_bare(path), b.pattern_from, b.limit[at.to_u64()])
+            rs_forget(mut b, owner, rs_bare(path), line, head.start)
+        }
+        return
+    }
+    bl_constant(mut b, path, owner, line, head.start, false)
+}
+
+fn bl_head_names(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], at: u32, owner: u32, limit: u32) {
+    let c = t.nodes[at.to_u64()].child
+    let last: str = ""
+    let line: u32 = 0
+    let start: u32 = 0
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && n.field == l.f_name {
+            rs_forget(mut b, owner, last, line, start)
+            last = rs_bare(node_str(src, n))
+            line = n.line
+            start = n.start
+            rs_cover(mut b.locals, last, n.start, limit)
+        } else if n.named && n.field == l.f_type && last.len() > 0 {
+            bl_bind_type(mut b, l, t, src, last, c, owner, n.line, start)
+        }
+        c = n.next
+    }
+    rs_forget(mut b, owner, last, line, start)
+}
+
+fn bl_bind_type(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], name: str, kind: u32, owner: u32, line: u32, start: u32) {
+    let known = bl_type_name(l, t, src, kind, rs_self_name(b, owner))
+    rs_settle(mut b, owner, name, rs_typed(known), line, start)
+}
+
+fn bl_plain(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8], at: u32, kind: SymbolKind, owner: u32) -> u32 {
+    let inherits = b.out.symbols[owner.to_u64()].kind == .Enum && b.out.symbols[owner.to_u64()].exported
+    rs_add(mut b, t, src, at, RsItem {
+        kind: kind
+        name: rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+        owner: owner
+        body: NONE
+        exported: inherits || bl_shown(l, t, src, at)
+    })
+}
+
+fn bl_namespace(mut b: RsBook, t: SyntaxTree, src: [u8], at: u32, previous: u32) -> u32 {
+    let n = t.nodes[at.to_u64()]
+    let raw = node_text(src, n)
+    let from: u64 = 0
+    while from < raw.len() && raw[from] != ' ' && raw[from] != '\t' && raw[from] != '\n' { from += 1 }
+    if previous != 0 {
+        b.out.symbols[previous.to_u64()].end_byte = n.start
+        b.out.symbols[previous.to_u64()].end_line = n.line
+    }
+    let id = rs_add(mut b, t, src, at, RsItem {
+        kind: .Module
+        name: rs_path_text(raw[from..])
+        owner: 0
+        body: NONE
+        exported: true
+    })
+    b.out.symbols[id.to_u64()].end_byte = src.len().to_u32()
+    b.out.symbols[id.to_u64()].end_line = b.out.symbols[0].end_line
+    id
+}
+
+fn bl_type_keys(mut b: RsBook, l: BlLang, t: SyntaxTree, src: [u8]) {
+    let home: u32 = 0
+    let c = if t.nodes.len() == 0 { NONE } else { t.nodes[0].child }
+    let order: Vec<u32> = []
+    let homes: Vec<u32> = []
+    while c != NONE {
+        let tag = bl_tag_at(l, t, c)
+        if tag == .Namespace { home += 1 }
+        if tag is .Struct | .Enum | .Trait | .Service | .Layer | .TypeItem | .Bundle {
+            order.push(c)
+            homes.push(home)
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    for i in 0..order.len() {
+        let names = bl_names(l, t, src, order[i])
+        let path = std.text.join(names, ".")
+        let key: str = "${homes[i]}:$path"
+        if !b.types.contains(key) { b.types.insert(key, order[i]) }
+    }
+}
+
+fn bl_package(l: BlLang, t: SyntaxTree, src: [u8], at: u32) -> str {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        if bl_tag_at(l, t, c) == .FieldInit {
+            let key = field_child(t, c, l.f_name)
+            let value = field_child(t, c, l.f_value)
+            if key != NONE && rs_text_at(t, src, key) == "name" && value != NONE {
+                let raw = node_text(src, t.nodes[value.to_u64()])
+                if raw.len() < 3 || raw[0] != '"' || raw[raw.len() - 1] != '"' { return "" }
+                for ch in raw[1..raw.len() - 1] {
+                    if !is_word_byte(ch) && ch != '-' && ch != '.' { return "" }
+                }
+                return rs_quoted(raw)
+            }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    ""
+}
+
+pub fn extract_blood(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let l = bl_lang(g)
+    let b = rs_book(.Blood, t, src)
+    bl_type_keys(mut b, l, t, src)
+    let home: u32 = 0
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        let (owner, limit) = rs_enter(mut b, n, at, home)
+        i += 1
+        match bl_tag(l, n.kind) {
+            .Other => ()
+            .Namespace => {
+                home = bl_namespace(mut b, t, src, at, home)
+                b.section += 1
+                i = rs_after(t, at)
+            }
+            .Manifest => {
+                let name = bl_package(l, t, src, at)
+                if name.len() > 0 {
+                    let id = rs_add(mut b, t, src, at, RsItem {
+                        kind: .Module
+                        name: name.clone()
+                        owner: 0
+                        body: NONE
+                        exported: true
+                    })
+                    b.out.symbols[id.to_u64()].signature = "Package $name"
+                }
+                i = rs_after(t, at)
+            }
+            .Struct | .Enum | .Trait | .Service | .Layer | .TypeItem | .Bundle => {
+                let names = bl_names(l, t, src, at)
+                let holder = owner
+                if names.len() > 1 { holder = bl_holder(mut b, l, t, src, names.view_of()[..names.len() - 1], owner, at) }
+                let id = bl_type_symbol(mut b, l, t, src, at, holder)
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+                if bl_tag(l, n.kind) == .Bundle {
+                    let c = first_named_child(t, at)
+                    while c != NONE {
+                        if t.nodes[c.to_u64()].next == NONE { bl_row(mut b, src, t.nodes[c.to_u64()], id) }
+                        c = t.nodes[c.to_u64()].next
+                    }
+                }
+            }
+            .Variant => { b.scope[at.to_u64()] = bl_plain(mut b, l, t, src, at, .Field, owner) }
+            .Field => {
+                if b.out.symbols[owner.to_u64()].kind == .Struct {
+                    let id = bl_plain(mut b, l, t, src, at, .Field, owner)
+                    bl_bind_type(mut b, l, t, src, b.out.symbols[id.to_u64()].name.clone(), field_child(t, at, l.f_type), owner, n.line, n.start)
+                    b.scope[at.to_u64()] = id
+                }
+            }
+            .Const | .State => {
+                let kind: SymbolKind = if bl_tag(l, n.kind) == .Const { .Constant } else { .Field }
+                let id = bl_plain(mut b, l, t, src, at, kind, owner)
+                let typed = field_child(t, at, l.f_type)
+                let name = b.out.symbols[id.to_u64()].name.clone()
+                if typed != NONE { bl_bind_type(mut b, l, t, src, name, typed, owner, n.line, n.start) }
+                rs_forget(mut b, owner, name, n.line, n.start)
+                b.scope[at.to_u64()] = id
+            }
+            .Fn => {
+                b.scope[at.to_u64()] = bl_callable(mut b, l, t, src, at, owner)
+                b.limit[at.to_u64()] = n.end
+            }
+            .Titled => {
+                let body = field_child(t, at, l.f_body)
+                let id = rs_add(mut b, t, src, at, RsItem {
+                    kind: .Function
+                    name: rs_quoted(node_text(src, t.nodes[at.to_u64()]))
+                    owner: owner
+                    body: body
+                    exported: false
+                })
+                let title = field_child(t, at, l.f_name)
+                if title != NONE { b.out.symbols[id.to_u64()].name = rs_quoted(node_text(src, t.nodes[title.to_u64()])) }
+                b.out.symbols[id.to_u64()].max_args = 0
+                rs_print(mut b, t, src, id, body, l.names)
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+            }
+            .Impl => {
+                let of = field_child(t, at, l.f_type)
+                let path = rs_path_at(t, src, of)
+                if path == "?" || path.len() == 0 { path = if of == NONE { "impl" } else { collapse_space(node_text(src, t.nodes[of.to_u64()]), 80) } }
+                b.scope[at.to_u64()] = bl_holder(mut b, l, t, src, path.split("."), owner, at)
+                b.limit[at.to_u64()] = n.end
+            }
+            .TypeParam => { rs_generic(mut b, rs_text_at(t, src, field_child(t, at, l.f_name)), n.start, limit, owner) }
+            .Param | .LoopState => {
+                let name = rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+                rs_cover(mut b.locals, name, n.start, limit)
+                let typed = field_child(t, at, l.f_type)
+                if typed != NONE { bl_bind_type(mut b, l, t, src, name, typed, owner, n.line, n.start) }
+                rs_forget(mut b, owner, name, n.line, n.start)
+            }
+            .Row => {
+                bl_row(mut b, src, n, owner)
+                i = rs_after(t, at)
+            }
+            .Attribute => {
+                bl_attribute(mut b, l, t, src, at, owner)
+                i = rs_after(t, at)
+            }
+            .TypePath => {
+                let up = if n.parent == NONE { n } else { t.nodes[n.parent.to_u64()] }
+                let tag = bl_tag(l, up.kind)
+                let (receiver, name) = bl_split(rs_path_text(node_text(src, n)))
+                let quiet = receiver.len() == 0 && (rs_one_of(name, ["Vec", "Option", "Result", "Map", "Set", "Box", "?"]) || rs_covered(b.generics, name, n.start))
+                let traits = (tag == .Impl && n.field == l.f_trait) || (tag == .Layer && n.field == l.f_service)
+                if traits || !(quiet || (tag == .Impl && n.field == l.f_type)) {
+                    rs_refer(mut b, if traits { .Inherit } else { .TypeUse }, name, receiver, owner, n.line, ANY_ARGS)
+                }
+            }
+            .Block | .Closure | .For | .Comprehension => {
+                b.limit[at.to_u64()] = n.end
+                let pattern = field_child(t, at, l.f_pattern)
+                if pattern != NONE { rs_open_pattern(mut b, t, pattern, n.start, 0) }
+            }
+            .Arm => {
+                b.limit[at.to_u64()] = n.end
+                let pattern = field_child(t, at, l.f_pattern)
+                rs_open_pattern(mut b, t, pattern, n.start, 0)
+                if bl_tag_at(l, t, n.parent) == .Match && bl_tag_at(l, t, pattern) == .Call {
+                    bl_bind_pattern(mut b, l, t, src, pattern, field_child(t, n.parent, l.f_value), owner)
+                }
+            }
+            .ClosureHead | .ClosureParam => { bl_head_names(mut b, l, t, src, at, owner, limit) }
+            .Let => {
+                let pattern = field_child(t, at, l.f_pattern)
+                rs_open_pattern(mut b, t, pattern, n.end, 0)
+                let typed = field_child(t, at, l.f_type)
+                if typed != NONE {
+                    bl_bind_type(mut b, l, t, src, bl_word(l, t, src, pattern), typed, owner, n.line, if pattern == NONE { n.start } else { t.nodes[pattern.to_u64()].start })
+                } else {
+                    bl_bind_pattern(mut b, l, t, src, pattern, field_child(t, at, l.f_value), owner)
+                }
+            }
+            .Binary => {
+                let left = field_child(t, at, l.f_left)
+                let right = field_child(t, at, l.f_right)
+                if left != NONE && right != NONE && t.nodes[left.to_u64()].next != NONE {
+                    if rs_is_text(src, t.nodes[t.nodes[left.to_u64()].next.to_u64()], "is") {
+                        let r = t.nodes[right.to_u64()]
+                        bl_is(mut b, r)
+                        bl_bind_pattern(mut b, l, t, src, right, left, owner)
+                    }
+                }
+            }
+            .Fail => {
+                rs_refer(mut b, .Call, "fail", "", owner, n.line, ANY_ARGS)
+                rs_act(mut b, .Raises, bl_error(l, t, src, at))
+            }
+            .Call => { bl_call(mut b, l, t, src, at, owner) }
+            .CallBlock => {
+                let f = field_child(t, at, l.f_function)
+                if bl_tag_at(l, t, f) != .Call { bl_emit_call(mut b, l, t, src, f, at, 1, owner) }
+            }
+            .Member => {
+                if n.field != l.f_function && n.field != l.f_object && bl_tail(l, t, src, at) != NONE {
+                    bl_emit_call(mut b, l, t, src, at, at, 1, owner)
+                }
+            }
+            .Path => { bl_path(mut b, l, t, src, at, owner) }
+            .Implicit => {
+                let name = rs_bare(rs_text_at(t, src, first_named_child(t, at)))
+                if name.len() > 0 && !rs_one_of(name, ["Some", "None", "Ok", "Err"]) {
+                    rs_refer(mut b, .ValueUse, name, "?", owner, n.line, ANY_ARGS)
+                }
+            }
+            .Build => {
+                let head = first_named_child(t, at)
+                if bl_tag_at(l, t, head) != .Implicit && bl_implied(l, t, src, head).len() == 0 {
+                    let (receiver, name) = bl_split(rs_path_at(t, src, head))
+                    if name == "Self" { name = rs_self_name(b, owner) }
+                    let kind: RefKind = if !rs_in_pattern(b, n.start) { .Construct } else if rs_upper(rs_last(receiver)) { .ValueUse } else { .TypeUse }
+                    if name.len() > 0 && name != "?" { rs_refer(mut b, kind, name, receiver, owner, n.line, ANY_ARGS) }
+                }
+            }
+            .FieldInit => {
+                if rs_in_pattern(b, n.start) && field_child(t, at, l.f_value) == NONE {
+                    let name = field_child(t, at, l.f_name)
+                    if name != NONE {
+                        let word = rs_bare(rs_text_at(t, src, name))
+                        rs_cover(mut b.locals, word, b.pattern_from, limit)
+                        rs_forget(mut b, owner, word, n.line, n.start)
+                    }
+                }
+            }
+            .Inserted => {
+                let raw = node_text(src, n)
+                if raw.len() > 1 {
+                    let name = std.text.from_utf8_lossy(raw[1..])
+                    if !rs_covered(b.locals, name, n.start) { rs_refer(mut b, .ValueUse, name, "", owner, n.line, ANY_ARGS) }
+                }
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}
+
+fn bl_is(mut b: RsBook, r: SyntaxNode) {
+    b.pattern_end = r.end
+    b.pattern_start = r.start
+    b.pattern_from = r.start
+}
+
+fn bl_error(l: BlLang, t: SyntaxTree, src: [u8], at: u32) -> str {
+    let c = first_named_child(t, at)
+    if c == NONE { return "" }
+    if bl_tag_at(l, t, c) == .Build { c = first_named_child(t, c) }
+    if bl_tag_at(l, t, c) == .Call { c = field_child(t, c, l.f_function) }
+    let implied = bl_implied(l, t, src, c)
+    if implied.len() > 0 { return implied }
+    if c == NONE { "" } else { collapse_space(node_text(src, t.nodes[c.to_u64()]), 80) }
+}

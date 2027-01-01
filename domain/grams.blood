@@ -1,0 +1,594 @@
+namespace veins
+
+const GM_EXACT_KEPT: u64 = 16
+const GM_EDGES_KEPT: u64 = 32
+const GM_PRODUCT: u64 = 256
+const GM_CLASS_SCALARS: u64 = 32
+const GM_COPIES: u64 = 8
+const GM_FRAMES: u64 = 40
+const GM_QUERY_ROOM: u64 = 16384
+const GM_ENDLESS: u64 = 1000000000
+
+pub enum GramQuery {
+    All
+    Gram(u32)
+    Each(Vec<GramQuery>)
+    Any(Vec<GramQuery>)
+}
+
+pub struct GramText {
+    text: str
+    literal: bool
+    folded: bool
+}
+
+struct GmShape {
+    empty: bool
+    whole: bool
+    exact: Vec<Vec<u8>>
+    heads: Vec<Vec<u8>>
+    tails: Vec<Vec<u8>>
+    needs: GramQuery
+}
+
+struct GmFrame {
+    arms: Vec<GmShape>
+    run: GmShape
+}
+
+struct GmReader {
+    text: str
+    at: u64
+    folded: bool
+    room: u64
+    folds: Vec<regex.ucd.Fold>
+}
+
+struct GmClass {
+    scalars: Vec<u32>
+    wide: bool
+}
+
+fn gm_nothing_yet() -> GmShape {
+    GmShape { empty: true, whole: true, exact: [[]], heads: [], tails: [], needs: .All }
+}
+
+fn gm_anything(empty: bool) -> GmShape {
+    GmShape { empty: empty, whole: false, exact: [], heads: [[]], tails: [[]], needs: .All }
+}
+
+fn gm_each(move a: GramQuery, move b: GramQuery) -> GramQuery {
+    match move a {
+        .All => move b
+        .Each(list) => {
+            match move b {
+                .All => ()
+                .Each(more) => list.append_move(move more)
+                other => list.push(move other)
+            }
+            .Each(move list)
+        }
+        first => {
+            match move b {
+                .All => move first
+                .Each(more) => {
+                    more.push(move first)
+                    .Each(move more)
+                }
+                other => .Each([move first, move other])
+            }
+        }
+    }
+}
+
+fn gm_any(move arms: Vec<GramQuery>) -> GramQuery {
+    for a in arms { if a is .All { return .All } }
+    if arms.len() == 1 && arms.try_pop() is .Some(only) { return only }
+    .Any(move arms)
+}
+
+fn gm_pack(text: [u8], at: u64) -> u32 {
+    (text[at].to_u32() << 16) | (text[at + 1].to_u32() << 8) | text[at + 2].to_u32()
+}
+
+fn gm_shortest(set: [Vec<u8>]) -> u64 {
+    if set.len() == 0 { return 0 }
+    let least = set[0].len()
+    for s in set { least = std.num.min(least, s.len()) }
+    least
+}
+
+fn gm_needs_of(set: [Vec<u8>], mut room: u64) -> GramQuery {
+    if gm_shortest(set) < 3 { return .All }
+    let cost: u64 = 0
+    for s in set { cost += s.len() - 2 }
+    if cost > room { return .All }
+    room -= cost
+    let arms: Vec<GramQuery> = []
+    for s in set {
+        let grams: Vec<GramQuery> = [GramQuery.Gram(gm_pack(s, i)) for i in 0..s.len() - 2]
+        arms.push(if grams.len() == 1 { grams.pop() ?? .All } else { .Each(move grams) })
+    }
+    gm_any(move arms)
+}
+
+fn gm_put_once(mut set: Vec<Vec<u8>>, move s: Vec<u8>) {
+    for old in set { if std.bytes.eq(old, s) { return } }
+    set.push(move s)
+}
+
+fn gm_joined(a: [Vec<u8>], b: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for x in a {
+        for y in b {
+            let s: Vec<u8> = Vec.with_capacity(x.len() + y.len())
+            s.push_bytes(x)
+            s.push_bytes(y)
+            gm_put_once(mut out, move s)
+        }
+    }
+    out
+}
+
+fn gm_both(move a: Vec<Vec<u8>>, b: [Vec<u8>]) -> Vec<Vec<u8>> {
+    for s in b { gm_put_once(mut a, s.clone()) }
+    a
+}
+
+fn gm_trimmed(set: [Vec<u8>], tail: bool) -> Vec<Vec<u8>> {
+    let keep: u64 = 3
+    loop {
+        let out: Vec<Vec<u8>> = []
+        for s in set {
+            let n = std.num.min(s.len(), keep)
+            let part: Vec<u8> = Vec.with_capacity(n)
+            part.push_bytes(if tail { s[s.len() - n..] } else { s[..n] })
+            gm_put_once(mut out, move part)
+        }
+        if out.len() <= GM_EDGES_KEPT || keep == 0 { return out }
+        keep -= 1
+    }
+}
+
+fn gm_open_up(mut s: GmShape, mut room: u64) {
+    if !s.whole { return }
+    let needs = gm_needs_of(s.exact, mut room)
+    s.needs = gm_each(std.mem.replace(mut s.needs, .All), move needs)
+    s.heads = gm_trimmed(s.exact, false)
+    s.tails = gm_trimmed(s.exact, true)
+    s.exact.clear()
+    s.whole = false
+}
+
+fn gm_settle(mut s: GmShape, mut room: u64) {
+    if s.whole && (s.exact.len() > GM_EXACT_KEPT || gm_shortest(s.exact) >= 4) { gm_open_up(mut s, mut room) }
+}
+
+fn gm_then(move a: GmShape, move b: GmShape, mut room: u64) -> GmShape {
+    if a.whole && b.whole && a.exact.len() * b.exact.len() > GM_PRODUCT { gm_open_up(mut a, mut room) }
+    let out = gm_anything(a.empty && b.empty)
+    if a.whole && b.whole {
+        out.whole = true
+        out.exact = gm_joined(a.exact, b.exact)
+        out.heads.clear()
+        out.tails.clear()
+    } else {
+        if a.whole || a.empty {
+            let heads = if a.whole {
+                gm_joined(a.exact, b.heads)
+            } else {
+                gm_both(a.heads.clone(), if b.whole { b.exact } else { b.heads })
+            }
+            out.needs = gm_needs_of(heads, mut room)
+            out.heads = gm_trimmed(heads, false)
+        } else {
+            out.heads = a.heads.clone()
+        }
+        if b.whole || b.empty {
+            let tails = if b.whole {
+                gm_joined(a.tails, b.exact)
+            } else {
+                gm_both(b.tails.clone(), if a.whole { a.exact } else { a.tails })
+            }
+            out.needs = gm_each(move out.needs, gm_needs_of(tails, mut room))
+            out.tails = gm_trimmed(tails, true)
+        } else {
+            out.tails = b.tails.clone()
+        }
+        if !a.whole && !b.whole {
+            let across = gm_joined(a.tails, b.heads)
+            out.needs = gm_each(move out.needs, gm_needs_of(across, mut room))
+        }
+    }
+    out.needs = gm_each(gm_each(move a.needs, move b.needs), move out.needs)
+    gm_settle(mut out, mut room)
+    out
+}
+
+fn gm_choice(move arms: Vec<GmShape>, mut room: u64) -> GmShape {
+    if arms.len() == 1 && arms.try_pop() is .Some(only) { return only }
+    let whole = true
+    let empty = false
+    let count: u64 = 0
+    for a in arms {
+        whole = whole && a.whole
+        empty = empty || a.empty
+        count += a.exact.len()
+    }
+    let out = gm_anything(empty)
+    out.heads.clear()
+    out.tails.clear()
+    if whole && count <= GM_PRODUCT {
+        out.whole = true
+        for a in arms { out.exact = gm_both(move out.exact, a.exact) }
+        gm_settle(mut out, mut room)
+        return out
+    }
+    let needs: Vec<GramQuery> = []
+    for a in mut arms {
+        gm_open_up(mut a, mut room)
+        needs.push(std.mem.replace(mut a.needs, .All))
+        out.heads = gm_trimmed(gm_both(move out.heads, a.heads), false)
+        out.tails = gm_trimmed(gm_both(move out.tails, a.tails), true)
+    }
+    out.needs = gm_any(move needs)
+    out
+}
+
+fn gm_repeat(move s: GmShape, least: u64, most: u64, mut room: u64) -> GmShape {
+    if most == 0 { return gm_nothing_yet() }
+    if least == 0 {
+        if most > 1 { return gm_anything(true) }
+        return gm_choice([move s, gm_nothing_yet()], mut room)
+    }
+    if least == 1 && most == 1 { return s }
+    let copies = std.num.min(least, GM_COPIES)
+    let out = gm_nothing_yet()
+    let more = s.clone()
+    more.needs = .All
+    out = gm_then(move out, move s, mut room)
+    for _ in 1..copies { out = gm_then(move out, more.clone(), mut room) }
+    if copies != most { gm_open_up(mut out, mut room) }
+    out
+}
+
+fn gm_put_scalar(mut out: Vec<u8>, c: u32) {
+    if c == 383 {
+        out.push('s')
+    } else if c == 8490 {
+        out.push('k')
+    } else if c >= 65 && c <= 90 {
+        out.push((c + 32).to_u8())
+    } else {
+        let _ = out.push_scalar(c)
+    }
+}
+
+fn gm_twins(mut r: GmReader, mut scalars: Vec<u32>) {
+    let wide = false
+    for c in scalars { if c >= 128 { wide = true } }
+    if !r.folded || !wide { return }
+    if r.folds.len() == 0 {
+        for f in regex.ucd.simple_folds().view_of() { r.folds.push(f) }
+    }
+    let known = scalars.len() + 1
+    while known != scalars.len() && scalars.len() <= GM_CLASS_SCALARS {
+        known = scalars.len()
+        for f in r.folds {
+            let plain = scalars.contains(f.plain.to_u32())
+            let folded = scalars.contains(f.folded.to_u32())
+            if plain && !folded { scalars.push(f.folded.to_u32()) }
+            if folded && !plain { scalars.push(f.plain.to_u32()) }
+        }
+    }
+}
+
+fn gm_scalar_shape(mut r: GmReader, move scalars: Vec<u32>) -> GmShape {
+    if scalars.len() == 0 || scalars.contains(10) { return gm_anything(false) }
+    gm_twins(mut r, mut scalars)
+    if scalars.len() > GM_CLASS_SCALARS { return gm_anything(false) }
+    let out = gm_nothing_yet()
+    out.empty = false
+    out.exact.clear()
+    for c in scalars {
+        let bytes: Vec<u8> = []
+        gm_put_scalar(mut bytes, c)
+        gm_put_once(mut out.exact, move bytes)
+    }
+    out
+}
+
+fn gm_peek(r: GmReader, ahead: u64) -> u8 {
+    if r.at + ahead < r.text.len() { r.text.byte(r.at + ahead) } else { 0 }
+}
+
+fn gm_scalar(mut r: GmReader) -> u32 {
+    let c = r.text.scalar_at(r.at)
+    r.at += std.text.scalar_len(r.text.byte(r.at))
+    c
+}
+
+fn gm_hex(mut r: GmReader, width: u64) -> Option<u32> {
+    let braced = gm_peek(r, 0) == '{'
+    if braced { r.at += 1 }
+    let value: u32 = 0
+    let n: u64 = 0
+    while braced || n < width {
+        let .Some(d) = std.enc.hex_nibble(gm_peek(r, 0)) else { break }
+        value = value * 16 + d.to_u32()
+        if value > 1114111 { return .None }
+        r.at += 1
+        n += 1
+    }
+    if n == 0 || (!braced && n != width) { return .None }
+    if braced {
+        if gm_peek(r, 0) != '}' { return .None }
+        r.at += 1
+    }
+    .Some(value)
+}
+
+fn gm_escaped(mut r: GmReader) -> Option<u32> {
+    let b = gm_peek(r, 0)
+    if r.at >= r.text.len() || b >= 128 { return .None }
+    r.at += 1
+    match b {
+        'a' => .Some(7)
+        'n' => .Some(10)
+        'r' => .Some(13)
+        't' => .Some(9)
+        'f' => .Some(12)
+        'v' => .Some(11)
+        '0' => .Some(0)
+        'x' => gm_hex(mut r, 2)
+        'u' => gm_hex(mut r, 4)
+        'U' => gm_hex(mut r, 8)
+        _ => if is_word_byte(b) && b != '_' { .None } else { .Some(b.to_u32()) }
+    }
+}
+
+fn gm_is_shorthand(b: u8) -> bool { b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S' }
+
+fn gm_class_item(mut r: GmReader, mut c: GmClass) -> Option<u32> {
+    let b = gm_peek(r, 0)
+    if b == '[' || r.at >= r.text.len() { return .None }
+    if (b == '&' || b == '~' || b == '-') && gm_peek(r, 1) == b { return .None }
+    if b != '\\' { return .Some(gm_scalar(mut r)) }
+    r.at += 1
+    if gm_is_shorthand(gm_peek(r, 0)) {
+        r.at += 1
+        c.wide = true
+        return .Some(NONE)
+    }
+    gm_escaped(mut r)
+}
+
+fn gm_class(mut r: GmReader) -> Option<GmShape> {
+    r.at += 1
+    let c = GmClass { scalars: [], wide: false }
+    if gm_peek(r, 0) == '^' {
+        r.at += 1
+        c.wide = true
+    }
+    if gm_peek(r, 0) == ']' { return .None }
+    while gm_peek(r, 0) != ']' {
+        let first = gm_class_item(mut r, mut c)?
+        let last = first
+        if gm_peek(r, 0) == '-' && gm_peek(r, 1) != ']' {
+            if gm_peek(r, 1) == '-' { return .None }
+            r.at += 1
+            last = gm_class_item(mut r, mut c)?
+            if first == NONE || last == NONE || last < first { return .None }
+        }
+        if first == NONE { continue }
+        if last - first >= GM_CLASS_SCALARS.to_u32() || c.scalars.len() > GM_CLASS_SCALARS {
+            c.wide = true
+            continue
+        }
+        for x in first..=last { if !c.scalars.contains(x) { c.scalars.push(x) } }
+    }
+    r.at += 1
+    if c.wide { return .Some(gm_anything(false)) }
+    .Some(gm_scalar_shape(mut r, move c.scalars))
+}
+
+fn gm_number(mut r: GmReader) -> Option<u64> {
+    let from = r.at
+    let n: u64 = 0
+    while gm_peek(r, 0) >= '0' && gm_peek(r, 0) <= '9' {
+        n = std.num.min(n * 10 + (gm_peek(r, 0) - '0').to_u64(), GM_ENDLESS)
+        r.at += 1
+    }
+    if r.at == from { .None } else { .Some(n) }
+}
+
+fn gm_bounds(mut r: GmReader) -> Option<(u64, u64)> {
+    let b = gm_peek(r, 0)
+    r.at += 1
+    if b == '*' { return .Some((0, GM_ENDLESS)) }
+    if b == '+' { return .Some((1, GM_ENDLESS)) }
+    if b == '?' { return .Some((0, 1)) }
+    let least = gm_number(mut r)?
+    let most = least
+    if gm_peek(r, 0) == ',' {
+        r.at += 1
+        most = if gm_peek(r, 0) == '}' { GM_ENDLESS } else { gm_number(mut r)? }
+    }
+    if gm_peek(r, 0) != '}' || most < least { return .None }
+    r.at += 1
+    .Some((least, most))
+}
+
+fn gm_counted(mut r: GmReader, move s: GmShape) -> Option<GmShape> {
+    let out = move s
+    while r.at < r.text.len() && (gm_peek(r, 0) == '*' || gm_peek(r, 0) == '+' || gm_peek(r, 0) == '?' || gm_peek(r, 0) == '{') {
+        let (least, most) = gm_bounds(mut r)?
+        if gm_peek(r, 0) == '?' { r.at += 1 }
+        out = gm_repeat(move out, least, most, mut r.room)
+    }
+    .Some(move out)
+}
+
+fn gm_after_backslash(mut r: GmReader) -> Option<GmShape> {
+    r.at += 1
+    let b = gm_peek(r, 0)
+    if gm_is_shorthand(b) {
+        r.at += 1
+        return .Some(gm_anything(false))
+    }
+    if b == 'b' || b == 'B' || b == 'A' || b == 'z' || b == '<' || b == '>' {
+        r.at += 1
+        if gm_peek(r, 0) == '{' { return .None }
+        return .Some(gm_nothing_yet())
+    }
+    let c = gm_escaped(mut r)?
+    .Some(gm_scalar_shape(mut r, [c]))
+}
+
+fn gm_enter(mut r: GmReader) -> bool {
+    r.at += 1
+    if gm_peek(r, 0) != '?' { return true }
+    r.at += 1
+    if gm_peek(r, 0) == ':' {
+        r.at += 1
+        return true
+    }
+    if gm_peek(r, 0) == 'P' { r.at += 1 }
+    if gm_peek(r, 0) != '<' || gm_peek(r, 1) == '=' || gm_peek(r, 1) == '!' { return false }
+    let end = std.bytes.find_byte(r.text, r.at, r.text.len(), '>')
+    r.at = std.num.min(end + 1, r.text.len())
+    true
+}
+
+fn gm_read(mut r: GmReader) -> Option<GmShape> {
+    let stack: Vec<GmFrame> = []
+    let now = GmFrame { arms: [], run: gm_nothing_yet() }
+    while r.at < r.text.len() {
+        let b = gm_peek(r, 0)
+        if b == '(' {
+            if stack.len() >= GM_FRAMES || !gm_enter(mut r) { return .None }
+            stack.push(std.mem.replace(mut now, GmFrame { arms: [], run: gm_nothing_yet() }))
+            continue
+        }
+        if b == '|' {
+            r.at += 1
+            now.arms.push(std.mem.replace(mut now.run, gm_nothing_yet()))
+            continue
+        }
+        let part = if b == ')' {
+            r.at += 1
+            let .Some(outer) = stack.try_pop() else { return .None }
+            let inner = std.mem.replace(mut now, move outer)
+            inner.arms.push(move inner.run)
+            gm_choice(move inner.arms, mut r.room)
+        } else if b == '^' || b == '$' {
+            r.at += 1
+            gm_nothing_yet()
+        } else if b == '.' {
+            r.at += 1
+            gm_anything(false)
+        } else if b == '[' {
+            gm_class(mut r)?
+        } else if b == '\\' {
+            gm_after_backslash(mut r)?
+        } else if b == '*' || b == '+' || b == '?' || b == '{' {
+            return .None
+        } else {
+            let c = gm_scalar(mut r)
+            gm_scalar_shape(mut r, [c])
+        }
+        let counted = gm_counted(mut r, move part)?
+        let before = std.mem.replace(mut now.run, gm_nothing_yet())
+        now.run = gm_then(move before, move counted, mut r.room)
+    }
+    if stack.len() > 0 { return .None }
+    now.arms.push(move now.run)
+    .Some(gm_choice(move now.arms, mut r.room))
+}
+
+fn gm_lowered(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < s.len() {
+        gm_put_scalar(mut out, s.scalar_at(at))
+        at += std.text.scalar_len(s.byte(at))
+    }
+    out
+}
+
+fn gm_from_facts(pattern: str, folded: bool) -> GramQuery {
+    let parsed = regex.parse_runtime(if folded { "(?im:$pattern)" } else { "(?m:$pattern)" }) catch {
+        regex.Refused { .. } => return .All
+    }
+    let room = GM_QUERY_ROOM
+    let first: Vec<Vec<u8>> = [gm_lowered(l.text) for l in parsed.info().required_literals]
+    let out = gm_needs_of(first, mut room)
+    for arms in parsed.required_literal_sets() {
+        let set: Vec<Vec<u8>> = [gm_lowered(x) for x in arms]
+        out = gm_each(move out, gm_needs_of(set, mut room))
+    }
+    out
+}
+
+pub fn gram_query(p: GramText) -> GramQuery {
+    let r = GmReader { text: p.text.clone(), at: 0, folded: p.folded, room: GM_QUERY_ROOM, folds: [] }
+    let shape = gm_nothing_yet()
+    if p.literal {
+        while r.at < r.text.len() {
+            let c = gm_scalar(mut r)
+            let next = gm_scalar_shape(mut r, [c])
+            shape = gm_then(move shape, move next, mut r.room)
+        }
+    } else if gm_read(mut r) is .Some(read) {
+        shape = read
+    } else {
+        return gm_from_facts(p.text, p.folded)
+    }
+    gm_open_up(mut shape, mut r.room)
+    move shape.needs
+}
+
+pub struct GramSeen {
+    words: Vec<u64>
+    grams: Vec<u32>
+}
+
+pub fn gram_seen_new() -> GramSeen { GramSeen { words: Vec.filled(262144, 0), grams: [] } }
+
+pub fn collect_grams(text: [u8], mut seen: GramSeen) {
+    let gram: u32 = 0
+    let length: u32 = 0
+    let at: u64 = 0
+    let end = text.len()
+    while at < end {
+        let b = text[at]
+        at += 1
+        if b == '\n' {
+            length = 0
+            continue
+        }
+        if b >= 'A' && b <= 'Z' {
+            b += 32
+        } else if b == 197 && at < end && text[at] == 191 {
+            b = 's'
+            at += 1
+        } else if b == 226 && at + 1 < end && text[at] == 132 && text[at + 1] == 170 {
+            b = 'k'
+            at += 2
+        }
+        gram = ((gram & 65535) << 8) | b.to_u32()
+        length += 1
+        if length < 3 { continue }
+        let word = (gram >> 6).to_u64()
+        let bit: u64 = 1 << (gram & 63).to_u64()
+        if seen.words[word] & bit == 0 {
+            seen.words[word] |= bit
+            seen.grams.push(gram)
+        }
+    }
+}
+
+pub fn forget_grams(mut seen: GramSeen) {
+    for g in seen.grams { seen.words[(g >> 6).to_u64()] = 0 }
+    seen.grams.clear()
+}

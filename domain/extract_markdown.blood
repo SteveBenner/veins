@@ -1,0 +1,522 @@
+namespace veins
+
+const DOC_TITLE_LIMIT: u64 = 240
+const DOC_MENTION_LIMIT: u64 = 256
+const DOC_TARGET_LIMIT: u64 = 1024
+
+const DOC_EXTENSIONS: str = " astro bash bat blood c cc cfg cjs conf cpp cs csx css csv dart docx env erb ex exs fish gemspec go gql gradle graphql h haml hpp html htm hs ini ipynb java jpg js json jsonl jsx kt kts less lock log lua md mdx mjs mts nix php php8 phtml pdf pl png pptx proto ps1 py pyi rake rb rs ru scala scss service sh slim sql svelte svg swift tf timer toml ts tsv tsx txt vue xlsx xml yaml yml zig zsh "
+
+@derive(Copy)
+struct DocOpen {
+    level: u8
+    symbol: u32
+}
+
+@derive(Copy)
+struct DocChunk {
+    from: u64
+    to: u64
+    line: u32
+}
+
+@derive(Copy)
+struct DocFence {
+    mark: u8
+    count: u64
+}
+
+@derive(Copy, Eq)
+enum DocPara {
+    Nothing
+    Plain
+    Nested
+}
+
+fn doc_open_section(mut f: Facts, mut open: Vec<DocOpen>, level: u8, name: str, signature: str, at: u64, line: u32) -> u32 {
+    doc_close_sections(mut f, mut open, level, at, line - 1)
+    let owner: u32 = if open.len() > 0 { open[open.len() - 1].symbol } else { 0 }
+    let id = f.symbols.len().to_u32()
+    f.symbols.push(SymbolFact {
+        kind: .Section
+        name: name.clone()
+        owner: owner
+        start_byte: at.to_u32()
+        end_byte: at.to_u32()
+        start_line: line
+        end_line: line
+        signature: signature.clone()
+        returns: ""
+        min_args: 0
+        max_args: ANY_ARGS
+        exported: true
+        body_hash: 0
+        body_tokens: 0
+    })
+    open.push(DocOpen { level: level, symbol: id })
+    id
+}
+
+fn doc_close_sections(mut f: Facts, mut open: Vec<DocOpen>, level: u8, at: u64, line: u32) {
+    while open.len() > 0 && open[open.len() - 1].level >= level {
+        let id = open[open.len() - 1].symbol.to_u64()
+        f.symbols[id].end_byte = at.to_u32()
+        f.symbols[id].end_line = std.num.max(f.symbols[id].start_line, line)
+        open.truncate(open.len() - 1)
+    }
+}
+
+fn doc_finish(mut f: Facts, size: u64, lines: u32) {
+    f.lines = lines
+    f.symbols[0].end_byte = size.to_u32()
+    f.symbols[0].end_line = std.num.max(1u32, lines)
+}
+
+fn doc_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+fn doc_is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+fn doc_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn doc_after_bom(src: [u8]) -> u64 { if src.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 } }
+
+fn doc_front_matter(src: [u8], start: u64) -> (u64, u32) {
+    if start >= src.len() { return (start, 0) }
+    let at = start
+    let first = std.bytes.next_line(src, mut at)
+    if !std.bytes.eq(src[start..first].trim_ascii_end(), b"---") { return (start, 0) }
+    let line: u32 = 1
+    while at < src.len() {
+        let from = at
+        let end = std.bytes.next_line(src, mut at)
+        line += 1
+        let text = src[from..end].trim_ascii_end()
+        if std.bytes.eq(text, b"---") || std.bytes.eq(text, b"...") { return (at, line) }
+    }
+    (start, 0)
+}
+
+fn doc_indent(text: [u8]) -> (u64, u64) {
+    let i: u64 = 0
+    let width: u64 = 0
+    while i < text.len() && doc_is_space(text[i]) {
+        width += if text[i] == '\t' { 4 - width % 4 } else { 1 }
+        i += 1
+    }
+    (i, width)
+}
+
+fn doc_item_end(text: [u8], from: u64) -> u64 {
+    let i = from
+    if i >= text.len() { return from }
+    if text[i] == '-' || text[i] == '*' || text[i] == '+' {
+        i += 1
+    } else {
+        while i < text.len() && i - from < 9 && doc_is_digit(text[i]) { i += 1 }
+        if i == from || i >= text.len() || (text[i] != '.' && text[i] != ')') { return from }
+        i += 1
+    }
+    if i < text.len() && !doc_is_space(text[i]) { return from }
+    while i < text.len() && doc_is_space(text[i]) { i += 1 }
+    i
+}
+
+fn doc_run(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text[i] == text[from] { i += 1 }
+    i - from
+}
+
+fn doc_fence_start(text: [u8], from: u64) -> Option<DocFence> {
+    let i = doc_item_end(text, from)
+    if i >= text.len() || (text[i] != '`' && text[i] != '~') { return .None }
+    let count = doc_run(text, i)
+    if count < 3 { return .None }
+    if text[i] == '`' && std.bytes.find_byte(text, i + count, text.len(), '`') < text.len() { return .None }
+    .Some(DocFence { mark: text[i], count: count })
+}
+
+fn doc_fence_ends(text: [u8], fence: DocFence) -> bool {
+    let body = text.trim_ascii()
+    body.len() >= fence.count && body[0] == fence.mark && doc_run(body, 0) == body.len()
+}
+
+fn doc_is_break(text: [u8]) -> bool {
+    let mark: u8 = 0
+    let count: u64 = 0
+    for b in text {
+        if doc_is_space(b) { continue }
+        if b != '-' && b != '*' && b != '_' { return false }
+        if count > 0 && b != mark { return false }
+        mark = b
+        count += 1
+    }
+    count >= 3
+}
+
+fn doc_underline(text: [u8]) -> u8 {
+    let body = text.trim_ascii()
+    if body.len() == 0 || doc_run(body, 0) != body.len() { return 0 }
+    if body[0] == '=' { return 1 }
+    if body[0] == '-' { 2 } else { 0 }
+}
+
+fn doc_heading_level(text: [u8], from: u64) -> u8 {
+    if text[from] != '#' { return 0 }
+    let count = doc_run(text, from)
+    if count > 6 { return 0 }
+    if from + count < text.len() && !doc_is_space(text[from + count]) { return 0 }
+    count.to_u8()
+}
+
+fn doc_heading_name(text: [u8], from: u64) -> str {
+    let body = text[from..].trim_ascii()
+    let end = body.len()
+    while end > 0 && body[end - 1] == '#' { end -= 1 }
+    if end == 0 { return "" }
+    if end < body.len() && !doc_is_space(body[end - 1]) { end = body.len() }
+    collapse_space(body[..end], DOC_TITLE_LIMIT)
+}
+
+fn doc_flush(src: [u8], mut chunk: DocChunk, owner: u32, mut f: Facts) {
+    if chunk.to > chunk.from {
+        mentions_in(src[chunk.from..chunk.to], chunk.line, owner, mut f)
+    }
+    chunk.from = 0
+    chunk.to = 0
+}
+
+pub fn extract_markdown(src: [u8]) -> Facts {
+    let f = facts_new(.Markdown)
+    let open: Vec<DocOpen> = []
+    let owner: u32 = 0
+    let (at, line) = doc_front_matter(src, doc_after_bom(src))
+    let fence: Option<DocFence> = .None
+    let comment = false
+    let listed = false
+    let para = DocPara.Nothing
+    let chunk = DocChunk { from: 0, to: 0, line: 0 }
+    while at < src.len() {
+        let from = at
+        let end = std.bytes.next_line(src, mut at)
+        line += 1
+        let text = src[from..end]
+        if fence is .Some(f0) {
+            if doc_fence_ends(text, f0) { fence = .None }
+            continue
+        }
+        if comment {
+            comment = std.bytes.find(text, 0, text.len(), b"-->") == text.len()
+            continue
+        }
+        let (i, width) = doc_indent(text)
+        if i == text.len() {
+            doc_flush(src, mut chunk, owner, mut f)
+            para = .Nothing
+            continue
+        }
+        if doc_item_end(text, i) > i {
+            listed = true
+        } else if width == 0 && para == .Nothing {
+            listed = false
+        }
+        let shallow = width < 4
+        if shallow || listed { fence = doc_fence_start(text, i) }
+        if fence is .Some(_) {
+            doc_flush(src, mut chunk, owner, mut f)
+            para = .Nothing
+            continue
+        }
+        if shallow && text[i..].starts_with(b"<!--") {
+            doc_flush(src, mut chunk, owner, mut f)
+            para = .Nothing
+            comment = std.bytes.find(text, i + 4, text.len(), b"-->") == text.len()
+            continue
+        }
+        let level: u8 = if shallow { doc_heading_level(text, i) } else { 0 }
+        if level > 0 {
+            doc_flush(src, mut chunk, owner, mut f)
+            para = .Nothing
+            let name = doc_heading_name(text, i + level.to_u64())
+            if name.len() > 0 {
+                owner = doc_open_section(mut f, mut open, level, name, collapse_space(text, DOC_TITLE_LIMIT), from, line)
+                mentions_in(text, line, owner, mut f)
+            }
+            continue
+        }
+        let under: u8 = if shallow && para == .Plain { doc_underline(text) } else { 0 }
+        if under > 0 {
+            let name = collapse_space(src[chunk.from..chunk.to], DOC_TITLE_LIMIT)
+            owner = doc_open_section(mut f, mut open, under, name, name, chunk.from, chunk.line)
+            doc_flush(src, mut chunk, owner, mut f)
+            para = .Nothing
+            continue
+        }
+        if shallow && doc_is_break(text) {
+            doc_flush(src, mut chunk, owner, mut f)
+            para = .Nothing
+            continue
+        }
+        if text[i] == '|' || text[i] == '>' || text[i] == '<' || doc_item_end(text, i) > i {
+            doc_flush(src, mut chunk, owner, mut f)
+            para = .Nested
+        } else if para == .Nothing {
+            para = if shallow { .Plain } else { .Nested }
+        }
+        if chunk.to == chunk.from {
+            chunk.from = from
+            chunk.line = line
+        }
+        chunk.to = end
+    }
+    doc_flush(src, mut chunk, owner, mut f)
+    doc_close_sections(mut f, mut open, 0, src.len(), line)
+    doc_finish(mut f, src.len(), line)
+    f
+}
+
+pub fn extract_text(src: [u8]) -> Facts {
+    let f = facts_new(.Text)
+    let line: u32 = 0
+    let at: u64 = 0
+    while at < src.len() {
+        let _ = std.bytes.next_line(src, mut at)
+        line += 1
+    }
+    doc_scan_mentions(src, 1, 0, false, mut f)
+    doc_finish(mut f, src.len(), line)
+    f
+}
+
+pub fn mentions_in(text: [u8], line: u32, owner: u32, mut out: Facts) {
+    doc_scan_mentions(text, line, owner, true, mut out)
+}
+
+fn doc_block_end(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() {
+        i = std.bytes.find_byte(text, i, text.len(), '\n')
+        if i == text.len() { return i }
+        let j = i + 1
+        while j < text.len() && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r') { j += 1 }
+        if j >= text.len() || text[j] == '\n' { return i }
+        i = j
+    }
+    text.len()
+}
+
+fn doc_closing_run(text: [u8], from: u64, to: u64, count: u64) -> u64 {
+    let i = from
+    while i < to {
+        i = std.bytes.find_byte(text, i, to, '`')
+        if i == to { return to }
+        let found = doc_run(text[..to], i)
+        if found == count { return i }
+        i += found
+    }
+    to
+}
+
+fn doc_scan_mentions(text: [u8], first: u32, owner: u32, links: bool, mut out: Facts) {
+    let line = first
+    let block: u64 = 0
+    let unclosed: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if i >= block {
+            block = std.num.max(doc_block_end(text, i), i + 1)
+            unclosed = 0
+        }
+        let b = text[i]
+        if b == '\n' {
+            line += 1
+            i += 1
+        } else if b == '\\' && i + 1 < block && text[i + 1] != '\n' {
+            i += 2
+        } else if b == '`' {
+            let count = doc_run(text[..block], i)
+            let from = i + count
+            i = from
+            if count > 32 || (unclosed >> (count - 1)) & 1 == 1 { continue }
+            let to = doc_closing_run(text, from, block, count)
+            if to == block {
+                unclosed |= 1u64 << (count - 1)
+                continue
+            }
+            if count == 1 { doc_push_mention(doc_mention(text[from..to]), line, owner, mut out) }
+            for c in text[from..to] { if c == '\n' { line += 1 } }
+            i = to + count
+        } else if links && b == ']' && i + 1 < block && (text[i + 1] == '(' || text[i + 1] == ':') {
+            let (from, to) = doc_target(text[..block], i + 2, text[i + 1] == '(')
+            if to > from { doc_push_mention(doc_link_mention(text[from..to]), line, owner, mut out) }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn doc_target(text: [u8], start: u64, inline: bool) -> (u64, u64) {
+    let i = start
+    while i < text.len() && (text[i] == ' ' || text[i] == '\t') { i += 1 }
+    let limit = std.num.min(text.len(), i + DOC_TARGET_LIMIT)
+    if i < limit && text[i] == '<' {
+        let end = std.bytes.find_byte2(text, i, limit, '>', '\n')
+        return if end < limit && text[end] == '>' { (i + 1, end) } else { (i, i) }
+    }
+    let from = i
+    let depth: u64 = 0
+    while i < limit && !doc_is_space(text[i]) {
+        if inline && text[i] == '(' { depth += 1 }
+        if inline && text[i] == ')' {
+            if depth == 0 { return (from, i) }
+            depth -= 1
+        }
+        i += 1
+    }
+    if i == limit && limit < text.len() { return (from, from) }
+    (from, i)
+}
+
+fn doc_push_mention(found: Option<str>, line: u32, owner: u32, mut out: Facts) {
+    let .Some(name) = found else { return }
+    out.refs.push(RefFact {
+        kind: .Mention
+        name: name.clone()
+        receiver: ""
+        owner: owner
+        line: line
+        args: ANY_ARGS
+        action: .Nothing
+        operand: ""
+    })
+}
+
+fn doc_link_mention(raw: [u8]) -> Option<str> {
+    if raw[0] == '#' || raw.starts_with(b"//") { return .None }
+    if std.bytes.find(raw, 0, raw.len(), b"://") < raw.len() { return .None }
+    if raw.starts_with(b"mailto:") || raw.starts_with(b"tel:") || raw.starts_with(b"data:") { return .None }
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let end = std.bytes.find_byte2(raw, 0, raw.len(), '#', '?')
+    let i: u64 = 0
+    while i < end {
+        if raw[i] == '%' && i + 2 < end {
+            let high = doc_hex(raw[i + 1])
+            let low = doc_hex(raw[i + 2])
+            if high < 16 && low < 16 {
+                plain.push_byte(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        plain.push_byte(raw[i])
+        i += 1
+    }
+    let text = doc_without_line(plain.view_of())
+    if text.len() == 0 || text.len() > DOC_MENTION_LIMIT || doc_is_placeholder(text) { return .None }
+    if doc_is_path(text, true) || doc_is_qualified(text) { return .Some(std.text.from_utf8_lossy(text)) }
+    .None
+}
+
+fn doc_hex(b: u8) -> u8 {
+    if doc_is_digit(b) { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 255 }
+}
+
+fn doc_mention(raw: [u8]) -> Option<str> {
+    let text = doc_without_line(raw.trim_ascii())
+    if text.len() == 0 || text.len() > DOC_MENTION_LIMIT { return .None }
+    if text[0] == '-' || doc_is_placeholder(text) { return .None }
+    for b in text { if doc_is_space(b) { return .None } }
+    if text[text.len() - 1] == ')' {
+        let open = std.bytes.find_byte(text, 0, text.len(), '(')
+        let name = text[..open]
+        if doc_is_identifier(name) || doc_is_qualified(name) { return .Some(std.text.from_utf8_lossy(name)) }
+    }
+    if doc_is_path(text, false) || doc_is_qualified(text) || doc_is_telling(text) {
+        return .Some(std.text.from_utf8_lossy(text))
+    }
+    .None
+}
+
+fn doc_is_placeholder(text: [u8]) -> bool {
+    for b in text { if b == '<' || b == '>' || b == '{' || b == '}' || b == '*' { return true } }
+    false
+}
+
+fn doc_without_line(text: [u8]) -> [u8] {
+    let end = text.len()
+    while end > 0 {
+        let i = end
+        while i > 0 && (doc_is_digit(text[i - 1]) || text[i - 1] == '-') { i -= 1 }
+        if i == end || i < 2 || text[i - 1] != ':' || text[i - 2] == ':' || !doc_is_digit(text[i]) { break }
+        end = i - 1
+    }
+    text[..end]
+}
+
+fn doc_is_path(text: [u8], spaces: bool) -> bool {
+    let slash = false
+    let letter = false
+    for b in text {
+        if b == '/' { slash = true }
+        if doc_is_letter(b) || b >= 128 { letter = true }
+        let mark = b == '/' || b == '.' || b == '-' || b == '@' || b == '+' || b == '~' || b == '%' || b == ','
+            || b == '#' || b == '(' || b == ')' || b == '[' || b == ']' || b == '$'
+        if !(is_word_byte(b) || mark || b >= 128 || (spaces && b == ' ')) { return false }
+    }
+    letter && (slash || doc_has_extension(text))
+}
+
+fn doc_has_extension(text: [u8]) -> bool {
+    let i = text.len()
+    while i > 0 && is_word_byte(text[i - 1]) { i -= 1 }
+    if i < 2 || i == text.len() || text[i - 1] != '.' { return false }
+    let needle = std.bytes.Bytes.new()
+    needle.push_byte(' ')
+    for b in text[i..] { needle.push_byte(lower_byte(b)) }
+    needle.push_byte(' ')
+    let known: [u8] = DOC_EXTENSIONS
+    std.bytes.find(known, 0, known.len(), needle) < known.len()
+}
+
+fn doc_is_identifier(text: [u8]) -> bool {
+    if text.len() == 0 || doc_is_digit(text[0]) { return false }
+    let letter = false
+    for i in 0..text.len() {
+        if doc_is_letter(text[i]) { letter = true }
+        let suffix = i > 0 && i + 1 == text.len() && (text[i] == '?' || text[i] == '!' || text[i] == '=')
+        if !is_word_byte(text[i]) && !suffix { return false }
+    }
+    letter
+}
+
+fn doc_is_qualified(text: [u8]) -> bool {
+    let from: u64 = if text.starts_with(b"::") { 2 } else { 0 }
+    let parts: u64 = 0
+    let i = from
+    while i <= text.len() {
+        if i < text.len() && text[i] != ':' && text[i] != '.' && text[i] != '#' {
+            i += 1
+            continue
+        }
+        if !doc_is_identifier(text[from..i]) { return false }
+        parts += 1
+        if i == text.len() { break }
+        if text[i] == ':' {
+            i += 1
+            if i >= text.len() || text[i] != ':' { return false }
+        }
+        i += 1
+        from = i
+    }
+    parts > 1
+}
+
+fn doc_is_telling(text: [u8]) -> bool {
+    if text.len() < 4 || !doc_is_identifier(text) { return false }
+    for i in 0..text.len() {
+        if text[i] == '_' || (i > 0 && text[i] >= 'A' && text[i] <= 'Z') { return true }
+    }
+    false
+}

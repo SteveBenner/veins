@@ -1,0 +1,118 @@
+namespace veins
+
+const GR_DEPTH: u64 = 6
+
+struct GrPart {
+    name: str
+    files: u64
+    lines: u64
+    users: u64
+    used: u64
+}
+
+@derive(Copy)
+struct GrTie {
+    from: u64
+    to: u64
+    links: u64
+    calls: u64
+    imports: u64
+}
+
+struct GrMap {
+    parts: Vec<GrPart>
+    of: Map<u32, u64>
+    ties: Vec<GrTie>
+    left_out: u64
+}
+
+fn gr_name(path: str, lead: str, depth: u64) -> str {
+    let end = path.len()
+    let cut = lead.len()
+    for _ in 0..depth {
+        let next = std.bytes.find_byte(path, cut, end, '/')
+        if next == end { break }
+        cut = next + 1
+    }
+    if cut == 0 { "./" } else { path[0..cut].clone() }
+}
+
+fn gr_map(g: Graph, found: LiFound, lead: str, depth: u64) -> GrMap {
+    let out = GrMap { parts: [], of: Map.new(), ties: [], left_out: 0 }
+    let at: Map<str, u64> = Map.new()
+    for i in found.files {
+        let f = file_row(g, i)
+        if !pa_is_code(f.language) || pa_left_out(f.path) {
+            out.left_out += 1
+            continue
+        }
+        let name = gr_name(f.path, lead, depth)
+        let k = at.get(name) ?? out.parts.len()
+        if k == out.parts.len() {
+            at.insert(name.clone(), k)
+            out.parts.push(GrPart { name: name, files: 0, lines: 0, users: 0, used: 0 })
+        }
+        out.parts[k].files += 1
+        out.parts[k].lines += f.lines.to_u64()
+        out.of.insert(i, k)
+    }
+    let pairs: Map<u64, u64> = Map.new()
+    for l in found.links {
+        let .Some(a) = out.of.get_cloned(l.from) else { continue }
+        let .Some(b) = out.of.get_cloned(l.to) else { continue }
+        if a == b { continue }
+        let key = a * out.parts.len() + b
+        let k = pairs.get_cloned(key) ?? out.ties.len()
+        if k == out.ties.len() {
+            pairs.insert(key, k)
+            out.ties.push(GrTie { from: a, to: b, links: 0, calls: 0, imports: 0 })
+            out.parts[a].used += 1
+            out.parts[b].users += 1
+        }
+        out.ties[k].links += 1
+        out.ties[k].calls += l.calls
+        out.ties[k].imports += l.imports
+    }
+    out
+}
+
+fn gr_answer(s: Session, folder: str, limit: u64, root: str) -> Answer needs { std.sys.Stdio, std.sys.Fs } {
+    let g = s.graph
+    let lead = if folder.len() == 0 { "" } else { "$folder/" }
+    let found = li_find_cached(s, lead, root)
+    let map = gr_map(g, found, lead, 1)
+    for depth in 2..=GR_DEPTH {
+        if map.ties.len() > 0 { break }
+        let deeper = gr_map(g, found, lead, depth)
+        if deeper.parts.len() > map.parts.len() { map = deeper }
+    }
+    let where = if folder.len() == 0 { s.checkout.name.clone() } else { lead.clone() }
+    if map.parts.len() == 0 { return nothing("no code files in $where") }
+    let order: Vec<u64> = []
+    for i in 0..map.parts.len() { order.push(i) }
+    order.sort_by { x, y => if map.parts[x].lines != map.parts[y].lines { map.parts[y].lines.cmp(map.parts[x].lines) } else { map.parts[x].name.cmp(map.parts[y].name) } }
+    map.ties.sort_by { x, y => if x.calls + x.imports != y.calls + y.imports { (y.calls + y.imports).cmp(x.calls + x.imports) } else if x.from != y.from { x.from.cmp(y.from) } else { x.to.cmp(y.to) } }
+    let both: Set<u64> = Set.new()
+    for t in map.ties { let _ = both.insert(t.from * map.parts.len() + t.to) }
+    let a = answer_new()
+    a.lines.push("$where ${lk_count(map.parts.len(), "part")} by folder, ${lk_count(map.ties.len(), "dependency").replace("dependencys", "dependencies")} between them")
+    let rows: Vec<str> = []
+    for i in order {
+        let p = map.parts[i]
+        rows.push("  ${p.name} ${lk_count(p.files, "code file")}, ${re_many(p.lines, "line")}, used by ${lk_count(p.users, "part")}, uses ${p.used}")
+    }
+    put_cut(mut a, rows, limit)
+    if map.ties.len() > 0 {
+        a.lines.push("dependencies, strongest first")
+        let lines: Vec<str> = []
+        for t in map.ties {
+            let back = if both.contains(t.to * map.parts.len() + t.from) { ", and back" } else { "" }
+            lines.push("  ${map.parts[t.from].name} -> ${map.parts[t.to].name} ${lk_count(t.calls, "call")}, ${lk_count(t.imports, "import")} between ${lk_count(t.links, "file pair")}$back")
+        }
+        put_cut(mut a, lines, limit)
+    }
+    if map.left_out > 0 { a.lines.push("left out: ${lk_count(map.left_out, "file")} that are documents, settings, vendored, or generated") }
+    let top = map.parts[order[0]].name.clone()
+    if top.len() > lead.len() && top != "./" { a.next = "veins links ${shell_word(top[0..top.len() - 1].clone())} --groups" }
+    a
+}

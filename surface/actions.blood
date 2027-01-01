@@ -1,0 +1,109 @@
+namespace veins
+
+struct LkActed {
+    path: str
+    row: ActionRow
+    vague: bool
+    count: u64
+}
+
+fn lk_action_word(action: Action) -> str {
+    match action {
+        .Nothing => "does"
+        .Reads => "reads"
+        .Writes => "writes"
+        .Sends => "sends"
+        .Deletes => "deletes"
+        .Spawns => "spawns"
+        .Raises => "raises"
+    }
+}
+
+fn lk_is_vague(r: ActionRow) -> bool {
+    if r.action == .Raises { return false }
+    for word in ["execute", "query", "prepare", "query_row", "query_map"] { if r.name == word { return false } }
+    for i in 0..r.operand.len() {
+        let b = r.operand.byte(i)
+        if !(is_word_byte(b) || b == '.' || b == '@' || b == '&' || b == '$' || b == '*' || b == '(' || b == ')' || b == ':' || b == '?') { return false }
+    }
+    true
+}
+
+fn lk_through(r: ActionRow) -> str {
+    if r.name.len() == 0 || r.name == r.operand || (r.action == .Raises && (r.name is "raise" | "throw" | "fail")) { "" } else { " (through ${r.name})" }
+}
+
+fn lk_acted_order(a: LkActed, b: LkActed) -> Ordering {
+    if a.vague != b.vague { return if b.vague { .Less } else { .Greater } }
+    if a.count != b.count { return b.count.cmp(a.count) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    a.row.line.cmp(b.row.line)
+}
+
+fn lk_acted_line(g: Graph, x: LkActed, word: str) -> str {
+    let what = if x.row.operand.len() == 0 { "" } else { " ${lk_short(x.row.operand, 100)}" }
+    let more = if x.count > 1 { ", and ${lk_count(x.count - 1, "more place")}" } else { "" }
+    "${x.path}:${x.row.line} ${lk_owner_name(g, x.row.source)} $word$what${lk_through(x.row)}$more"
+}
+
+fn lk_count(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+fn lk_acted(g: Graph, action: Action, what: str, every: bool) -> Vec<LkActed> {
+    let out: Vec<LkActed> = []
+    let slots: Map<str, u64> = Map.new()
+    let rows: Vec<LkActed> = []
+    for r in move action_rows(g, action, what) {
+        let vague = what.len() == 0 && lk_is_vague(r)
+        rows.push(LkActed { path: file_row(g, symbol_file(g, r.source)).path, row: r, vague, count: 1 })
+    }
+    rows.sort_by { a, b => lk_acted_order(a, b) }
+    if every || what.len() > 0 { return rows }
+    for x in move rows {
+        if slots.get_cloned(x.row.operand) is .Some(i) {
+            out[i].count += 1
+            continue
+        }
+        slots.insert(x.row.operand.clone(), out.len())
+        out.push(x)
+    }
+    out.sort_by { a, b => lk_acted_order(a, b) }
+    out
+}
+
+fn lk_action(s: Session, action: Action, what: str, every: bool, limit: u64) -> Answer {
+    let g = s.graph
+    let word = lk_action_word(action)
+    let rows = lk_acted(g, action, what, every)
+    if rows.len() == 0 {
+        let of = if what.len() == 0 { "anything" } else { what.clone() }
+        let a = nothing("nothing $word $of in ${s.checkout.name}, ${symbol_count(g)} symbols searched")
+        if what.len() > 0 { a.next = "veins search ${shell_word(what)}" }
+        lk_put_gaps(mut a, s)
+        return a
+    }
+    let a = answer_new()
+    let total: u64 = 0
+    for x in rows { total += x.count }
+    let order = if action == .Raises { "most common first" } else { "named ones first, then variables" }
+    a.lines.push(if what.len() == 0 && !every { "${lk_count(total, "place")}, ${lk_count(rows.len(), "different operand")}, $order" } else { lk_count(total, "place") })
+    put_cut(mut a, [lk_acted_line(g, x, word) for x in rows], limit)
+    lk_put_gaps(mut a, s)
+    for x in rows {
+        let r = symbol_row(g, x.row.source)
+        if r.kind == .File { continue }
+        a.next = "veins find ${shell_word(shown_name(r))}"
+        break
+    }
+    a
+}
+
+pub fn cmd_action(action: Action, args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let a = read_args(args, ["places"], ["limit"])
+    if a.wrong.len() > 0 || a.words.len() > 1 { return usage("${lk_action_word(action)} [WHAT] [--places] [--limit N]") }
+    let what = if a.words.len() == 0 { "" } else { a.words[0].clone() }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    let out = lk_action(s, action, what, has_switch(a, "places"), list_limit(a))
+    close_session(move s)
+    out
+}

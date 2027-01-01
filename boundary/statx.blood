@@ -1,0 +1,173 @@
+namespace veins
+
+@repr(C)
+pub struct TreeFs {
+    kind: i64
+    rest: [i64; 19]
+}
+
+pub shareable extern service TreeKernel {
+    fn fstatfs(fd: i32, mut out: TreeFs) -> i32 fails { std.os.Errno } = "fstatfs"
+    fn openat(dir: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "openat"
+    fn statx(dir: i32, @ptr name: [u8], flags: i32, mask: u32, mut out: std.os.StatxBuf) -> i32 fails { std.os.Errno } = "statx"
+    fn getdents(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "getdents64"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+pub bundle TreeSitter = { Parsers, TreeKernel }
+
+const TREE_NOTHING: u8 = 0
+const TREE_FILE: u8 = 1
+const TREE_LINK: u8 = 2
+const TREE_FOLDER: u8 = 3
+const TREE_OTHER: u8 = 4
+
+const TR_O_PATH: i32 = 2097152
+const TR_FIELDS: u32 = 961
+const TR_ENTRY: i32 = 16640
+const TR_ITSELF: i32 = 20480
+const TR_FOLLOWED: i32 = 16384
+const TR_LIST_BYTES: u64 = 131072
+
+@derive(Copy, Eq)
+pub struct TreeStat {
+    kind: u8
+    size: u64
+    mtime_ns: i64
+    ctime_ns: i64
+    inode: u64
+}
+
+@derive(Copy)
+pub enum TreeLook {
+    Seen(TreeStat)
+    Missing
+    Denied
+}
+
+@derive(Copy)
+struct TrName {
+    from: u32
+    len: u32
+    kind: u8
+}
+
+struct TrListing {
+    slab: std.bytes.Bytes
+    names: Vec<TrName>
+    sum: u64
+    git: u8
+    rules: bool
+}
+
+pub fn tree_no_stat() -> TreeStat { TreeStat { kind: TREE_NOTHING, size: 0, mtime_ns: 0, ctime_ns: 0, inode: 0 } }
+
+fn tr_cstr(path: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 1)
+    out.push_str(path)
+    out.push_byte(0)
+    out
+}
+
+fn tr_kind_of(mode: u16) -> u8 {
+    match mode & 0xF000 {
+        0x8000 => TREE_FILE
+        0xA000 => TREE_LINK
+        0x4000 => TREE_FOLDER
+        _ => TREE_OTHER
+    }
+}
+
+@inline
+fn tr_nanos(sec: i64, nsec: u32) -> i64 { sec.wrapping_mul(1000000000).wrapping_add(nsec.to_i64()) }
+
+fn tr_stat_of(x: std.os.StatxBuf) -> TreeStat {
+    TreeStat {
+        kind: tr_kind_of(x.mode)
+        size: x.size
+        mtime_ns: tr_nanos(x.mtime_sec, x.mtime_nsec)
+        ctime_ns: tr_nanos(x.ctime_sec, x.ctime_nsec)
+        inode: x.ino
+    }
+}
+
+fn tr_lost(code: i32) -> TreeLook { if code == std.os.ENOENT || code == std.os.ENOTDIR { .Missing } else { .Denied } }
+
+fn tr_look_at(dir: i32, name: [u8], how: i32) -> TreeLook needs { TreeKernel } {
+    let x = std.os.zero_statx()
+    let _ = TreeKernel.statx(dir, name, how, TR_FIELDS, mut x) catch { std.os.Errno { code } => return tr_lost(code) }
+    .Seen(tr_stat_of(x))
+}
+
+fn tr_look(dir: i32, path: str) -> TreeLook needs { TreeKernel } { tr_look_at(dir, tr_cstr(path), TR_ENTRY) }
+
+fn tr_look_itself(fd: i32) -> TreeLook needs { TreeKernel } { tr_look_at(fd, b"\0", TR_ITSELF) }
+
+fn tr_open_root(path: str) -> i32 needs { TreeKernel } fails { std.os.Errno } {
+    TreeKernel.openat(std.os.AT_FDCWD, tr_cstr(path), TR_O_PATH | std.os.o_directory() | std.os.O_CLOEXEC)?
+}
+
+fn tr_open_list(root: i32, rel: str) -> i32 needs { TreeKernel } fails { std.os.Errno } {
+    let name = if rel.len() == 0 { tr_cstr(".") } else { tr_cstr(rel) }
+    TreeKernel.openat(root, name, std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC)?
+}
+
+fn tr_shut(fd: i32) needs { TreeKernel } { let _ = TreeKernel.close(fd) }
+
+fn watch_local(path: str) -> bool needs { TreeKernel } {
+    let fd = tr_open_root(path) catch { std.os.Errno { .. } => return false }
+    defer tr_shut(fd)
+    let info = TreeFs { kind: 0, rest: [0i64; 19] }
+    let _ = TreeKernel.fstatfs(fd, mut info) catch { std.os.Errno { .. } => return false }
+    match info.kind {
+        0xEF53 | 0x58465342 | 0x9123683E | 0x01021994 | 0xF2F52010 => true
+        _ => false
+    }
+}
+
+fn tr_entry_kind(fd: i32, name: [u8], given: u8) -> u8 needs { TreeKernel } {
+    match given {
+        8 => TREE_FILE
+        10 => TREE_LINK
+        4 => TREE_FOLDER
+        0 => match tr_look_at(fd, name, TR_ENTRY) {
+            .Seen(st) => st.kind
+            .Missing | .Denied => TREE_OTHER
+        }
+        _ => TREE_OTHER
+    }
+}
+
+fn tr_list(fd: i32, mut room: Vec<u8>) -> TrListing needs { TreeKernel } fails { std.os.Errno } {
+    let out = TrListing { slab: std.bytes.Bytes.new(), names: [], sum: 0, git: TREE_NOTHING, rules: false }
+    if room.len() == 0 { room = Vec.filled(TR_LIST_BYTES, 0) }
+    loop {
+        let got = TreeKernel.getdents(fd, mut room.view_of_mut())?.to_u64()
+        if got == 0 { break }
+        let raw = room.view_of()[0..got]
+        let at: u64 = 0
+        while at + 19 < got {
+            let next = at + std.bytes.load_u16_le(raw, at + 16).to_u64()
+            if next <= at + 19 || next > got { fail std.os.Errno { code: std.os.EINVAL } }
+            let end = std.bytes.find_byte(raw, at + 19, next, 0)
+            if end == next { fail std.os.Errno { code: std.os.EINVAL } }
+            tr_list_one(fd, raw[at + 19..end + 1], raw[at + 18], mut out)
+            at = next
+        }
+    }
+    out
+}
+
+fn tr_list_one(fd: i32, ended: [u8], given: u8, mut out: TrListing) needs { TreeKernel } {
+    let name = ended[0..ended.len() - 1]
+    if std.bytes.eq(name, b".") || std.bytes.eq(name, b"..") { return }
+    let kind = tr_entry_kind(fd, ended, given)
+    out.sum = out.sum.wrapping_add(std.hash.xxh64(name, kind.to_u64()))
+    if std.bytes.eq(name, b".git") {
+        out.git = kind
+        return
+    }
+    if std.bytes.eq(name, b".gitignore") { out.rules = true }
+    out.names.push(TrName { from: out.slab.len().to_u32(), len: name.len().to_u32(), kind: kind })
+    out.slab.push_bytes(name)
+}

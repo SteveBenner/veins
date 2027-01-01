@@ -1,0 +1,323 @@
+namespace veins
+
+fn ts_number(s: str) -> u64 {
+    if s.len() == 0 || s.len() > 9 { return 0 }
+    let value: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return 0 }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    value
+}
+
+fn ts_binary(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    if !std.path.is_abs(path) { fail Refusal.NotReadable }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, TS_COMPILER_MAX) catch { std.sys.IoError { .. } => fail Refusal.NotReadable }
+    bytes.into_vec()
+}
+
+struct TsInput {
+    bytes: Vec<u8>
+    paths: Vec<str>
+    oids: Vec<str>
+}
+
+fn ts_regular(root: str, relative: str) -> bool needs { std.sys.Fs } {
+    let parts = relative.split("/")
+    let at = root.clone()
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 || parts[i] == "." || parts[i] == ".." { return false }
+        at = "$at/${parts[i]}"
+        let st = std.sys.Fs.lstat(at) catch { std.sys.IoError { .. } => return false }
+        if i + 1 == parts.len() {
+            if !(st.kind is .File) { return false }
+        } else if !(st.kind is .Dir) { return false }
+    }
+    true
+}
+
+fn ts_in_scope(row: SourceFile) -> bool {
+    row.language is .TypeScript | .Tsx | .JavaScript || row.path.ends_with("tsconfig.json") || row.path.ends_with("package.json")
+}
+
+fn ts_route(g: Graph, file: u32, name: str) -> Vec<u32> {
+    let depth: Vec<u8> = Vec.filled(file_count(g).to_u64(), 255)
+    depth[file] = 0
+    let wanted: Set<u32> = Set.new()
+    for id in symbols_named(g, name) {
+        if id != NONE { let _ = wanted.insert(symbol_file(g, id)) }
+    }
+    let forward: Vec<(u32, u32)> = []
+    let work: Vec<u32> = [file]
+    let pos: u64 = 0
+    for step in 0..5 {
+        let stop = work.len()
+        while pos < stop {
+            let from = work[pos]
+            pos += 1
+            let row = file_row(g, from)
+            for id in row.first_symbol..row.first_symbol + row.symbol_count {
+                for e in edges_from(g, id) {
+                    if e.kind != .Import || e.target == NONE { continue }
+                    let to = symbol_file(g, e.target)
+                    if to == NONE || to == from { continue }
+                    if forward.len() >= 65536 || work.len() >= 4096 { return [file] }
+                    if depth[to] == 255 {
+                        depth[to] = depth[from] + 1
+                        work.push(to)
+                    }
+                    if depth[to] == depth[from] + 1 { forward.push((from, to)) }
+                }
+            }
+        }
+        if work.len() == stop { break }
+    }
+    for _ in 0..5 {
+        let grew = false
+        for (from, to) in forward {
+            if wanted.contains(to) && wanted.insert(from) { grew = true }
+        }
+        if !grew { break }
+    }
+    let scope: Vec<u32> = [file]
+    let bytes = file_row(g, file).size
+    for id in work {
+        if id == file || !wanted.contains(id) { continue }
+        let row = file_row(g, id)
+        if !ts_in_scope(row) { continue }
+        bytes += row.size
+        if bytes > TS_INPUT_MAX || scope.len() >= 256 { return [file] }
+        scope.push(id)
+    }
+    scope
+}
+
+fn ts_inputs(s: Session, selected: u32, name: str) -> TsInput needs { std.sys.Fs } fails { Refusal } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let paths: Vec<str> = []
+    let oids: Vec<str> = []
+    let size: u64 = 0
+    let count: u64 = 0
+    for i in 0..file_count(s.graph) {
+        let row = file_row(s.graph, i)
+        if !ts_in_scope(row) { continue }
+        count += 1
+        size += row.size
+        if count > 256 || size > TS_INPUT_MAX { break }
+    }
+    let ids = if count > 256 || size > TS_INPUT_MAX {
+        ts_route(s.graph, selected, name)
+    } else {
+        [i for i in 0..file_count(s.graph) if ts_in_scope(file_row(s.graph, i))]
+    }
+    size = 0
+    out.push_byte('[')
+    for i in ids {
+        let file = file_row(s.graph, i)
+        if paths.len() >= 256 || !ts_regular(s.checkout.root, file.path) { fail Refusal.TooLarge }
+        size += file.size
+        if size > TS_INPUT_MAX { fail Refusal.TooLarge }
+        let bytes = read_file(s.checkout, file.path)?
+        if blob_id(bytes) != file.oid { fail Refusal.Corrupt }
+        let text = std.text.from_utf8_lossy(bytes)
+        if std.bytes.of_str(text) != bytes { fail Refusal.Corrupt }
+        if paths.len() > 0 { out.push_byte(',') }
+        out.push_bytes("[${std.json.encode(file.path)},${std.json.encode(text)}]")
+        paths.push(file.path.clone())
+        oids.push(file.oid.clone())
+    }
+    out.push_byte(']')
+    TsInput { bytes: out.into_vec(), paths, oids }
+}
+
+fn ts_unchanged(c: Checkout, input: TsInput) -> bool needs { std.sys.Fs } {
+    for i in 0..input.paths.len() {
+        if !ts_regular(c.root, input.paths[i]) { return false }
+        let result = try read_file(c, input.paths[i])
+        let .Ok(bytes) = move result else { return false }
+        if blob_id(bytes) != input.oids[i] { return false }
+    }
+    true
+}
+
+fn ts_version_safe(s: str) -> bool {
+    if s.len() == 0 || s.len() > 40 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '.' && c != '-' { return false }
+    }
+    true
+}
+
+fn ts_valid_output(g: Graph, output: str, name: str) -> bool {
+    let parts = output.split("|")
+    if parts.len() != 6 || parts[0] != "resolved" || !ts_version_safe(parts[1]) || parts[2] != name { return false }
+    let id = file_named(g, parts[3])
+    let line = ts_number(parts[4])
+    if id == NONE || line == 0 || line > file_row(g, id).lines.to_u64() || ts_number(parts[5]) == 0 { return false }
+    for text in [parts[2].clone(), parts[3].clone()] {
+        for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    }
+    true
+}
+
+fn ts_locked(s: Session, input: TsInput, node: str, compiler: str, file: str, line: u64, column: u64, owner: SymbolRow, name: str, refresh: bool, dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Refusal } {
+    let node_bytes = ts_binary(node)?
+    let compiler_bytes = ts_binary(compiler)?
+    let owner_name = if owner.kind == .File { "" } else { owner.name.clone() }
+    let checkout_id = graph_id(s.graph)
+    let edit_id = overlay_id(s.graph)
+    let source_id = blob_id(input.bytes)
+    let runtime_id = blob_id(node_bytes)
+    let compiler_id = blob_id(compiler_bytes)
+    let location = "${std.json.encode(file)}:$line:$column"
+    let target = "${std.json.encode(owner_name)}:${owner.start_line}:${owner.end_line}"
+    let tools = "$runtime_id:$compiler_id"
+    let key = "ts6:$checkout_id:$edit_id:$source_id:$tools:$location:$target:${std.json.encode(name)}"
+    let cache = "$dir/result"
+    let output = ""
+    if !refresh {
+        let prior = try std.sys.Fs.read_regular_bounded_nofollow(cache, TS_OUTPUT_MAX + 1024)
+        if prior is .Ok(data) {
+            let text = std.text.from_utf8_lossy(data.view_of())
+            let parts = text.split("\n")
+            if parts.len() == 2 && parts[0] == key && ts_valid_output(s.graph, parts[1], name) { output = parts[1].clone() }
+        }
+    }
+    let data_path = "$dir/input"
+    let ran = output.len() == 0
+    if ran {
+        write_atomic(data_path, input.bytes)?
+        let site = TsSite { data: data_path.clone(), file: file.clone(), line, column, owner: owner_name.clone(), first: owner.start_line, last: owner.end_line }
+        output = ts_evidence(node, compiler, site)
+        let held = try std.sys.Fs.read_regular_bounded_nofollow(data_path, TS_INPUT_MAX * 6)
+        write_atomic(data_path, [])?
+        let .Ok(verified) = move held else { return "stale" }
+        if verified.view_of() != input.bytes { return "stale" }
+    }
+    if !ts_valid_output(s.graph, output, name) {
+        if output.ends_with(": owner-mismatch") { return "owner-mismatch" }
+        return "unavailable"
+    }
+    let node_after = ts_binary(node)?
+    let compiler_after = ts_binary(compiler)?
+    if !ts_unchanged(s.checkout, input) || node_after != node_bytes || compiler_after != compiler_bytes { return "stale" }
+    if ran { write_atomic(cache, std.bytes.of_str("$key\n$output"))? }
+    output
+}
+
+fn ts_under_cursor(text: str, name: str, column: u64) -> bool {
+    if name.len() == 0 { return false }
+    let at: u64 = 0
+    let current: u64 = 1
+    while at < text.len() && current < column {
+        let lead = text.byte(at)
+        if lead >= 240 { at += 4; current += 2 }
+        else {
+            at += if lead >= 224 { 3 } else if lead >= 192 { 2 } else { 1 }
+            current += 1
+        }
+    }
+    if current != column || at >= text.len() { return false }
+    let low = at - std.num.min(at, name.len() - 1)
+    if text.len() < name.len() { return false }
+    let high = std.num.min(text.len() - name.len(), at)
+    for i in low..=high {
+        if std.bytes.eq(std.bytes.of_str(text)[i..i + name.len()], name) { return true }
+    }
+    false
+}
+
+fn ts_resolve_session(s: Session, parsed: Args, line: u64, column: u64) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Refusal } {
+    let g = s.graph
+    let id = file_named(g, parsed.words[0])
+    if id == NONE {
+        return nothing("file is not in the checked graph")
+    }
+    let file = file_row(g, id)
+    if !(file.language is .TypeScript | .Tsx) {
+        return nothing("compiler evidence requires a TypeScript file")
+    }
+    if s.unread.len() > 0 {
+        return nothing("compiler evidence unavailable: incomplete graph")
+    }
+    if line > file.lines.to_u64() { return nothing("compiler evidence unavailable: line outside the selected file") }
+    let text = source_lines(s, id, line.to_u32(), line.to_u32())?
+    let matches: u64 = 0
+    let proven: Set<str> = Set.new()
+    let name = ""
+    let owner: u32 = NONE
+    for index in file.first_symbol..file.first_symbol + file.symbol_count {
+        for edge in edges_from(g, index) {
+            if edge.kind != .Call || edge.target == NONE || edge.line.to_u64() != line { continue }
+            let target_name = symbol_row(g, edge.target).name.clone()
+            if !ts_under_cursor(text, target_name, column) { continue }
+            if edge.certainty == .Proven {
+                let _ = proven.insert(target_name.clone())
+            } else {
+                if owner != edge.source || name != target_name { matches += 1 }
+                owner = edge.source
+                name = target_name
+            }
+        }
+        for item in move loose_from(g, index) {
+            if item.kind == .Call && item.line.to_u64() == line && ts_under_cursor(text, item.name, column) {
+                if owner != item.source || name != item.name { matches += 1 }
+                owner = item.source
+                name = item.name.clone()
+            }
+        }
+    }
+    if proven.contains(name) || matches != 1 || owner == NONE || name.len() == 0 {
+        return nothing("compiler evidence unavailable: no unique uncertain call at this position")
+    }
+    let owner_row = symbol_row(g, owner)
+    if line < owner_row.start_line.to_u64() || line > owner_row.end_line.to_u64() { return nothing("compiler evidence unavailable: graph owner does not contain the site") }
+    let node = std.sys.Env.var("VEINS_TS_NODE") ?? ""
+    let compiler = std.sys.Env.var("VEINS_TYPESCRIPT") ?? ""
+    if !std.path.is_abs(node) || !std.path.is_abs(compiler) {
+        return nothing("compiler evidence unavailable: set absolute VEINS_TS_NODE and VEINS_TYPESCRIPT")
+    }
+    let supplied = try ts_inputs(s, id, name)
+    let .Ok(input) = move supplied else { return nothing("compiler evidence unavailable: selected inputs exceed a limit, changed, or cannot be read") }
+    let root = store_root()?
+    let dir = "${graph_path(root, s.checkout)}.tsquery"
+    co_make_folders(dir)?
+    if !re_real_folder(dir) { return nothing("compiler evidence unavailable: invalid evidence folder") }
+    let locked = std.sys.Fs.with_lock("$dir/lock", .ExclusiveNonBlocking, { => try ts_locked(s, input, node, compiler, file.path, line, column, owner_row, name, has_switch(parsed, "refresh"), dir) }) catch { std.sys.IoError { .. } => fail Refusal.NotWritable }
+    let .Ok(output) = move locked else { return nothing("compiler evidence unavailable: trusted tools or cache could not be read or written") }
+    if output == "stale" { return nothing("compiler evidence unavailable: inputs changed during query") }
+    if output == "owner-mismatch" { return nothing("compiler evidence unavailable: enclosing functions disagree") }
+    if output == "unavailable" { return nothing("compiler evidence unavailable for this site") }
+    let answer = answer_new()
+    let fields = output.split("|")
+    let original = if owner_row.kind == .File { "top level" } else { owner_row.qualified.clone() }
+    let destination = file_named(g, fields[3])
+    let graph_line = ts_number(fields[4]).to_u32()
+    let points_here = false
+    for edge in edges_from(g, owner) {
+        if edge.kind != .Call || edge.line.to_u64() != line || edge.target == NONE { continue }
+        let target = symbol_row(g, edge.target)
+        if target.file == destination && target.start_line == graph_line && target.name == name { points_here = true }
+    }
+    let relation = if points_here { "matches a graph candidate" } else { "differs from the graph candidates" }
+    answer.lines.push("graph site: $original $name at ${file.path}:$line:$column, uncertain")
+    answer.lines.push("partial TypeScript ${fields[1]} evidence: ${fields[3]}:${fields[4]}:${fields[5]} ${fields[2]} ($relation)")
+    let scope = if input.paths.len() == 1 { "selected file only" } else { "${input.paths.len()} indexed files and selected tsconfig options" }
+    answer.lines.push("compiler context: $scope, no standard library, checkout-scoped result cache")
+    answer.next = "veins outline ${shell_word(fields[3])}"
+    answer
+}
+
+pub fn cmd_resolve(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.sys.Process, TreeSitter } fails { Refusal } {
+    let parsed = read_args(args, ["refresh"], [])
+    if parsed.wrong.len() > 0 || parsed.words.len() != 3 { return usage("resolve FILE LINE COLUMN [--refresh]") }
+    let line = ts_number(parsed.words[1])
+    let column = ts_number(parsed.words[2])
+    if line == 0 || column == 0 { return usage("resolve FILE LINE COLUMN [--refresh]") }
+    let s = open_session(find_checkout(start)?)?
+    let result = try ts_resolve_session(s, parsed, line, column)
+    close_session(move s)
+    result?
+}

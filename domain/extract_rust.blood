@@ -1,0 +1,1581 @@
+namespace veins
+
+@derive(Copy, Eq)
+struct RsSpan {
+    from: u32
+    until: u32
+}
+
+struct RsMark {
+    name: str
+    line: u32
+}
+
+struct RsOrigin {
+    type_name: str
+    from_call: str
+    from_receiver: str
+}
+
+struct RsBook {
+    out: Facts
+    scope: Vec<u32>
+    limit: Vec<u32>
+    locals: Map<str, RsSpan>
+    generics: Map<str, RsSpan>
+    bound: Map<str, u32>
+    outside: Map<str, str>
+    types: Map<str, u32>
+    made: Map<u32, u32>
+    settled: Map<u32, bool>
+    heads: Map<str, bool>
+    foreign: Map<str, u32>
+    derives: Vec<RsMark>
+    pattern_end: u32
+    pattern_from: u32
+    pattern_start: u32
+    dropped: bool
+    section: u32
+    reached: u32
+}
+
+struct RsItem {
+    kind: SymbolKind
+    name: str
+    owner: u32
+    body: u32
+    exported: bool
+}
+
+@derive(Copy, Eq)
+enum RsTag {
+    Other
+    Root
+    Mod
+    Foreign
+    Members
+    Struct
+    Union
+    Enum
+    Variant
+    Field
+    TupleFields
+    Const
+    Static
+    TypeItem
+    Associated
+    Fn
+    FnSign
+    Impl
+    Trait
+    Bounds
+    MacroRules
+    Use
+    ExternCrate
+    Attribute
+    TypeParam
+    ConstParam
+    Param
+    SelfParam
+    Closure
+    ClosureParams
+    Let
+    LetIf
+    For
+    Arm
+    ArmPattern
+    Match
+    Block
+    Call
+    Turbofish
+    MacroCall
+    Tokens
+    Dot
+    Path
+    TypePath
+    TypeName
+    Generic
+    Name
+    Build
+    Return
+    TuplePattern
+    Lifetime
+    Shorthand
+    SelfWord
+    Wrapped
+    Reference
+    AnyTrait
+    Primitive
+    Text
+    Comment
+    Cast
+    PathWord
+    UseList
+    UseTree
+    UseAs
+    UseAll
+}
+
+const RS_KINDS: [(str, RsTag); 79] = [
+    ("source_file", RsTag.Root)
+    ("mod_item", RsTag.Mod)
+    ("foreign_mod_item", RsTag.Foreign)
+    ("declaration_list", RsTag.Members)
+    ("struct_item", RsTag.Struct)
+    ("union_item", RsTag.Union)
+    ("enum_item", RsTag.Enum)
+    ("enum_variant", RsTag.Variant)
+    ("field_declaration", RsTag.Field)
+    ("ordered_field_declaration_list", RsTag.TupleFields)
+    ("const_item", RsTag.Const)
+    ("static_item", RsTag.Static)
+    ("type_item", RsTag.TypeItem)
+    ("associated_type", RsTag.Associated)
+    ("function_item", RsTag.Fn)
+    ("function_signature_item", RsTag.FnSign)
+    ("impl_item", RsTag.Impl)
+    ("trait_item", RsTag.Trait)
+    ("trait_bounds", RsTag.Bounds)
+    ("macro_definition", RsTag.MacroRules)
+    ("use_declaration", RsTag.Use)
+    ("extern_crate_declaration", RsTag.ExternCrate)
+    ("attribute_item", RsTag.Attribute)
+    ("inner_attribute_item", RsTag.Attribute)
+    ("type_parameter", RsTag.TypeParam)
+    ("const_parameter", RsTag.ConstParam)
+    ("parameter", RsTag.Param)
+    ("self_parameter", RsTag.SelfParam)
+    ("closure_expression", RsTag.Closure)
+    ("closure_parameters", RsTag.ClosureParams)
+    ("let_declaration", RsTag.Let)
+    ("let_condition", RsTag.LetIf)
+    ("for_expression", RsTag.For)
+    ("match_arm", RsTag.Arm)
+    ("match_pattern", RsTag.ArmPattern)
+    ("match_expression", RsTag.Match)
+    ("block", RsTag.Block)
+    ("call_expression", RsTag.Call)
+    ("generic_function", RsTag.Turbofish)
+    ("macro_invocation", RsTag.MacroCall)
+    ("token_tree", RsTag.Tokens)
+    ("token_repetition", RsTag.Tokens)
+    ("field_expression", RsTag.Dot)
+    ("scoped_identifier", RsTag.Path)
+    ("scoped_type_identifier", RsTag.TypePath)
+    ("type_identifier", RsTag.TypeName)
+    ("generic_type", RsTag.Generic)
+    ("generic_type_with_turbofish", RsTag.Generic)
+    ("identifier", RsTag.Name)
+    ("struct_expression", RsTag.Build)
+    ("return_expression", RsTag.Return)
+    ("tuple_struct_pattern", RsTag.TuplePattern)
+    ("lifetime", RsTag.Lifetime)
+    ("label", RsTag.Lifetime)
+    ("shorthand_field_identifier", RsTag.Shorthand)
+    ("self", RsTag.SelfWord)
+    ("try_expression", RsTag.Wrapped)
+    ("await_expression", RsTag.Wrapped)
+    ("reference_expression", RsTag.Wrapped)
+    ("parenthesized_expression", RsTag.Wrapped)
+    ("reference_type", RsTag.Reference)
+    ("pointer_type", RsTag.Reference)
+    ("dynamic_type", RsTag.AnyTrait)
+    ("abstract_type", RsTag.AnyTrait)
+    ("bounded_type", RsTag.AnyTrait)
+    ("primitive_type", RsTag.Primitive)
+    ("string_literal", RsTag.Text)
+    ("raw_string_literal", RsTag.Text)
+    ("line_comment", RsTag.Comment)
+    ("block_comment", RsTag.Comment)
+    ("type_cast_expression", RsTag.Cast)
+    ("super", RsTag.PathWord)
+    ("crate", RsTag.PathWord)
+    ("metavariable", RsTag.PathWord)
+    ("use_list", RsTag.UseList)
+    ("scoped_use_list", RsTag.UseTree)
+    ("use_as_clause", RsTag.UseAs)
+    ("use_wildcard", RsTag.UseAll)
+    ("higher_ranked_trait_bound", RsTag.AnyTrait)
+]
+
+struct RsLang {
+    tags: Vec<RsTag>
+    names: Vec<u16>
+    f_name: u16
+    f_type: u16
+    f_trait: u16
+    f_body: u16
+    f_value: u16
+    f_field: u16
+    f_path: u16
+    f_list: u16
+    f_alias: u16
+    f_pattern: u16
+    f_condition: u16
+    f_function: u16
+    f_arguments: u16
+    f_macro: u16
+    f_parameters: u16
+    f_return: u16
+    visibility: u16
+    variadic: u16
+}
+
+fn rs_tag_table<T: Copy>(g: Grammar, pairs: [(str, T)], other: T) -> Vec<T> {
+    let top: u64 = 0
+    for p in pairs {
+        let id = kind_of(g, p.0)
+        if id != 65535 && id.to_u64() >= top { top = id.to_u64() + 1 }
+    }
+    let out = Vec.filled<T>(top, other.clone())
+    for p in pairs {
+        let id = kind_of(g, p.0)
+        if id != 65535 { out[id.to_u64()] = p.1 }
+    }
+    out
+}
+
+fn rs_book(language: Language, t: SyntaxTree, src: [u8]) -> RsBook {
+    let out = facts_new(language)
+    let lines: u32 = 0
+    for c in src { if c == '\n' { lines += 1 } }
+    if src.len() > 0 && src[src.len() - 1] != '\n' { lines += 1 }
+    out.lines = lines
+    out.parse_errors = t.errors
+    out.symbols[0].end_byte = src.len().to_u32()
+    out.symbols[0].end_line = if lines == 0 { 1 } else { lines }
+    RsBook {
+        out: move out
+        scope: Vec.filled<u32>(t.nodes.len(), 0)
+        limit: Vec.filled<u32>(t.nodes.len(), src.len().to_u32())
+        locals: Map.new()
+        generics: Map.new()
+        bound: Map.new()
+        outside: Map.new()
+        types: Map.new()
+        made: Map.new()
+        settled: Map.new()
+        heads: Map.new()
+        foreign: Map.new()
+        derives: []
+        pattern_end: 0
+        pattern_from: 0
+        pattern_start: 0
+        dropped: false
+        section: 0
+        reached: 0
+    }
+}
+
+fn rs_after(t: SyntaxTree, start: u32) -> u64 {
+    let at = start
+    while at != NONE {
+        let n = t.nodes[at.to_u64()]
+        if n.next != NONE { return n.next.to_u64() }
+        at = n.parent
+    }
+    t.nodes.len()
+}
+
+fn rs_cover(mut m: Map<str, RsSpan>, name: str, from: u32, until: u32) {
+    if m.get_view_str(name) is .Some(old) {
+        if old.until >= until && old.from <= from { return }
+        if old.until > from {
+            m.insert(name.clone(), RsSpan { from: if old.from < from { old.from } else { from }, until: if old.until > until { old.until } else { until } })
+            return
+        }
+    }
+    m.insert(name.clone(), RsSpan { from: from, until: until })
+}
+
+fn rs_covered(m: Map<str, RsSpan>, name: str, at: u32) -> bool {
+    if m.get_view_str(name) is .Some(s) { return at >= s.from && at < s.until }
+    false
+}
+
+fn rs_upper(s: str) -> bool { s.len() > 0 && s.byte(0) >= 'A' && s.byte(0) <= 'Z' }
+
+fn rs_shouts(s: str) -> bool {
+    if s.len() < 2 || !rs_upper(s) { return false }
+    for c in std.bytes.of_str(s) { if c >= 'a' && c <= 'z' { return false } }
+    true
+}
+
+fn rs_one_of(s: str, words: [str]) -> bool {
+    for w in words { if s == w { return true } }
+    false
+}
+
+fn rs_bare(s: str) -> str { if s.starts_with("r#") { s[2..].clone() } else { s.clone() } }
+
+fn rs_path_text(raw: [u8]) -> str {
+    if raw.len() == 0 || raw.len() > 400 { return "?" }
+    if raw[0] >= '0' && raw[0] <= '9' { return "?" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '<' {
+            if out.len() == 0 { return "?" }
+            if out.len() > 2 && out.view_of()[out.len() - 1] == ':' { out.truncate(out.len() - 2) }
+            let depth: u64 = 0
+            while i < raw.len() {
+                if raw[i] == '<' { depth += 1 }
+                if raw[i] == '>' && raw[i - 1] != '-' {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                i += 1
+            }
+        } else if c == '-' && i + 1 < raw.len() && raw[i + 1] == '>' {
+            out.push_byte('.')
+            i += 1
+        } else if is_word_byte(c) || c == '.' || c == ':' || c == '#' || c >= 128 {
+            out.push_byte(c)
+        } else if c != ' ' && c != '\n' && c != '\t' && c != '\r' {
+            return "?"
+        }
+        i += 1
+    }
+    if out.len() == 0 || out.len() > 80 { return "?" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn rs_split(path: str) -> (str, str) {
+    let i = path.len()
+    while i > 1 {
+        if path.byte(i - 1) == ':' && path.byte(i - 2) == ':' {
+            let head: str = path[..i - 2].clone()
+            let tail: str = path[i..].clone()
+            return (move head, rs_bare(tail))
+        }
+        i -= 1
+    }
+    ("", rs_bare(path))
+}
+
+fn rs_last(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        let c = path.byte(i - 1)
+        if c == ':' || c == '.' { return path[i..].clone() }
+        i -= 1
+    }
+    path.clone()
+}
+
+fn rs_quoted(raw: [u8]) -> str {
+    let from: u64 = 0
+    while from < raw.len() && raw[from] != '"' { from += 1 }
+    if from == raw.len() { return "" }
+    from += 1
+    let to = raw.len()
+    while to > from && raw[to - 1] != '"' { to -= 1 }
+    if to > from { to -= 1 }
+    std.text.from_utf8_lossy(raw[from..to])
+}
+
+fn rs_refer(mut b: RsBook, kind: RefKind, name: str, receiver: str, owner: u32, line: u32, args: u16) {
+    b.dropped = name.len() == 0
+    if b.dropped { return }
+    b.out.refs.push(RefFact {
+        kind: kind
+        name: name.clone()
+        receiver: receiver.clone()
+        owner: owner
+        line: line
+        args: args
+        action: .Nothing
+        operand: ""
+    })
+}
+
+fn rs_act(mut b: RsBook, action: Action, operand: str) {
+    let last = b.out.refs.len()
+    if last == 0 || b.dropped || action == .Nothing { return }
+    b.out.refs[last - 1].action = action
+    b.out.refs[last - 1].operand = collapse_space(operand, 120)
+}
+
+fn rs_add(mut b: RsBook, t: SyntaxTree, src: [u8], at: u32, item: RsItem) -> u32 {
+    let n = t.nodes[at.to_u64()]
+    let stop = if item.body == NONE { n.end } else { t.nodes[item.body.to_u64()].start }
+    if stop < n.start { stop = n.end }
+    while stop > n.start {
+        let c = src[stop.to_u64() - 1]
+        if c != ';' && c != ',' && c != ' ' && c != '\n' && c != '=' { break }
+        stop -= 1
+    }
+    let id = b.out.symbols.len().to_u32()
+    b.out.symbols.push(SymbolFact {
+        kind: item.kind
+        name: item.name.clone()
+        owner: item.owner
+        start_byte: n.start
+        end_byte: n.end
+        start_line: n.line
+        end_line: n.end_line
+        signature: collapse_space(src[n.start.to_u64()..stop.to_u64()], 240)
+        returns: ""
+        min_args: 0
+        max_args: ANY_ARGS
+        exported: item.exported
+        body_hash: 0
+        body_tokens: 0
+    })
+    id
+}
+
+fn rs_bind(mut b: RsBook, owner: u32, name: str, move from: RsOrigin, line: u32) {
+    if name.len() == 0 || name == "_" { return }
+    if from.type_name.len() == 0 && from.from_call.len() == 0 { return }
+    if b.generics.contains(from.type_name) && rs_covered(b.generics, from.type_name, b.reached) { return }
+    b.bound.insert(name.clone(), b.out.bindings.len().to_u32())
+    b.out.bindings.push(BindingFact {
+        owner: owner
+        name: name.clone()
+        type_name: from.type_name.clone()
+        from_call: from.from_call.clone()
+        from_receiver: from.from_receiver.clone()
+        line: line
+    })
+}
+
+fn rs_settle(mut b: RsBook, owner: u32, name: str, move from: RsOrigin, line: u32, start: u32) {
+    let before = b.out.bindings.len()
+    rs_bind(mut b, owner, name, move from, line)
+    if b.out.bindings.len() > before { b.settled.insert(start, true) }
+}
+
+fn rs_forget(mut b: RsBook, owner: u32, name: str, line: u32, start: u32) {
+    if name.len() == 0 || name == "_" || b.settled.contains(start) { return }
+    if b.bound.get_view_str(name) is .Some(i) {
+        let old = b.out.bindings[i.to_u64()]
+        if old.owner == owner && old.line == line && old.type_name.len() == 0 && old.from_call.len() == 0 { return }
+        if old.owner != owner && b.heads.contains(name) { return }
+    } else if b.heads.contains(name) {
+        return
+    }
+    b.bound.insert(name.clone(), b.out.bindings.len().to_u32())
+    b.out.bindings.push(BindingFact {
+        owner: owner
+        name: name.clone()
+        type_name: ""
+        from_call: ""
+        from_receiver: ""
+        line: line
+    })
+}
+
+fn rs_heads(mut b: RsBook, src: [u8]) {
+    let i: u64 = 0
+    while i < src.len() {
+        if !is_word_byte(src[i]) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < src.len() && is_word_byte(src[i]) { i += 1 }
+        if i + 1 >= src.len() || src[i] != ':' || src[i + 1] != ':' { continue }
+        if from > 0 && src[from - 1] == ':' { continue }
+        let word = std.text.from_utf8_lossy(src[from..i])
+        if !rs_upper(word) && !b.heads.contains(word) { b.heads.insert(move word, true) }
+    }
+}
+
+fn rs_unknown() -> RsOrigin { RsOrigin { type_name: "", from_call: "", from_receiver: "" } }
+
+fn rs_typed(name: str) -> RsOrigin { RsOrigin { type_name: name.clone(), from_call: "", from_receiver: "" } }
+
+fn rs_called(call: str, receiver: str) -> RsOrigin {
+    RsOrigin { type_name: "", from_call: call.clone(), from_receiver: receiver.clone() }
+}
+
+fn rs_nested(t: SyntaxTree, b: RsBook, symbol: u32) -> bool {
+    let at = symbol
+    for _ in 0..48 {
+        if at == NONE || at == 0 { return false }
+        at = b.out.symbols[at.to_u64()].owner
+    }
+    t.nodes.len() > 0
+}
+
+fn rs_print(mut b: RsBook, t: SyntaxTree, src: [u8], symbol: u32, body: u32, names: [u16]) {
+    if body == NONE || rs_nested(t, b, symbol) { return }
+    let (hash, tokens) = body_fingerprint(t, src, body, names)
+    b.out.symbols[symbol.to_u64()].body_hash = hash
+    b.out.symbols[symbol.to_u64()].body_tokens = tokens
+}
+
+fn rs_lang(g: Grammar) -> RsLang {
+    RsLang {
+        tags: rs_tag_table(g, RS_KINDS, RsTag.Other)
+        names: [
+            kind_of(g, "identifier")
+            kind_of(g, "field_identifier")
+            kind_of(g, "type_identifier")
+            kind_of(g, "shorthand_field_identifier")
+        ]
+        f_name: field_of(g, "name")
+        f_type: field_of(g, "type")
+        f_trait: field_of(g, "trait")
+        f_body: field_of(g, "body")
+        f_value: field_of(g, "value")
+        f_field: field_of(g, "field")
+        f_path: field_of(g, "path")
+        f_list: field_of(g, "list")
+        f_alias: field_of(g, "alias")
+        f_pattern: field_of(g, "pattern")
+        f_condition: field_of(g, "condition")
+        f_function: field_of(g, "function")
+        f_arguments: field_of(g, "arguments")
+        f_macro: field_of(g, "macro")
+        f_parameters: field_of(g, "parameters")
+        f_return: field_of(g, "return_type")
+        visibility: kind_of(g, "visibility_modifier")
+        variadic: kind_of(g, "variadic_parameter")
+    }
+}
+
+fn rs_tag(l: RsLang, kind: u16) -> RsTag { if kind.to_u64() < l.tags.len() { l.tags[kind.to_u64()] } else { .Other } }
+
+fn rs_tag_at(l: RsLang, t: SyntaxTree, at: u32) -> RsTag {
+    if at == NONE { .Other } else { rs_tag(l, t.nodes[at.to_u64()].kind) }
+}
+
+fn rs_text_at(t: SyntaxTree, src: [u8], at: u32) -> str {
+    if at == NONE { "" } else { node_str(src, t.nodes[at.to_u64()]) }
+}
+
+fn rs_path_at(t: SyntaxTree, src: [u8], at: u32) -> str {
+    if at == NONE { return "" }
+    rs_path_text(node_text(src, t.nodes[at.to_u64()]))
+}
+
+fn rs_self_name(b: RsBook, symbol: u32) -> str {
+    let at = symbol
+    for _ in 0..16 {
+        if at == NONE || at == 0 { break }
+        let s = b.out.symbols[at.to_u64()]
+        if s.kind is .Struct | .Enum | .Trait | .Module | .Alias { return s.name.clone() }
+        at = s.owner
+    }
+    "Self"
+}
+
+fn rs_type_name(l: RsLang, t: SyntaxTree, src: [u8], start: u32, own: str, strip: bool) -> str {
+    let at = start
+    for _ in 0..64 {
+        if at == NONE { return "" }
+        let n = t.nodes[at.to_u64()]
+        match rs_tag(l, n.kind) {
+            .Reference => { at = field_child(t, at, l.f_type) }
+            .AnyTrait => {
+                let c = first_named_child(t, at)
+                while c != NONE && !(rs_tag_at(l, t, c) is .TypeName | .TypePath | .Generic | .AnyTrait) {
+                    c = t.nodes[c.to_u64()].next
+                }
+                at = c
+            }
+            .Generic => {
+                let base = field_child(t, at, l.f_type)
+                let name = rs_path_at(t, src, base)
+                let last = rs_last(name)
+                if !strip || !rs_one_of(last, ["Box", "Arc", "Rc", "Option", "Result"]) {
+                    return if name == "?" { "" } else { name }
+                }
+                let args = t.nodes[base.to_u64()].next
+                while args != NONE && !t.nodes[args.to_u64()].named { args = t.nodes[args.to_u64()].next }
+                if args == NONE { return "" }
+                let c = first_named_child(t, args)
+                while c != NONE && (rs_tag_at(l, t, c) == .Lifetime || !t.nodes[c.to_u64()].named) {
+                    c = t.nodes[c.to_u64()].next
+                }
+                at = c
+            }
+            .TypeName | .TypePath | .Primitive => {
+                let name = rs_path_text(node_text(src, n))
+                if name == "Self" { return own.clone() }
+                return if name == "?" { "" } else { name }
+            }
+            _ => { return "" }
+        }
+    }
+    ""
+}
+
+fn rs_generic(mut b: RsBook, name: str, from: u32, until: u32, owner: u32) {
+    rs_cover(mut b.generics, name, from, until)
+    if b.out.symbols[owner.to_u64()].returns == name { b.out.symbols[owner.to_u64()].returns = "" }
+}
+
+fn rs_origin(b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], start: u32, owner: u32) -> RsOrigin {
+    let at = start
+    for _ in 0..32 {
+        if at == NONE { return rs_unknown() }
+        let n = t.nodes[at.to_u64()]
+        match rs_tag(l, n.kind) {
+            .Wrapped => {
+                let v = field_child(t, at, l.f_value)
+                at = if v == NONE { first_named_child(t, at) } else { v }
+            }
+            .Text => { return rs_typed("str") }
+            .SelfWord => { return rs_typed(rs_self_name(b, owner)) }
+            .Cast => { return rs_typed(rs_type_name(l, t, src, field_child(t, at, l.f_type), rs_self_name(b, owner), true)) }
+            .Build => {
+                let name = rs_path_at(t, src, field_child(t, at, l.f_name))
+                let (receiver, last) = rs_split(name)
+                if name == "?" { return rs_unknown() }
+                if last == "Self" { return rs_typed(rs_self_name(b, owner)) }
+                return rs_typed(if rs_upper(rs_last(receiver)) { receiver } else { name })
+            }
+            .Name => {
+                let name = rs_bare(node_str(src, n))
+                if b.bound.get_view_str(name) is .Some(i) {
+                    let old = b.out.bindings[i.to_u64()]
+                    if old.owner == owner {
+                        return rs_again(b, i)
+                    }
+                }
+                return rs_unknown()
+            }
+            .Path => {
+                let (receiver, name) = rs_split(rs_path_text(node_text(src, n)))
+                if rs_upper(rs_last(receiver)) && rs_upper(name) && !rs_shouts(name) {
+                    return rs_typed(if receiver == "Self" { rs_self_name(b, owner) } else { receiver })
+                }
+                return rs_unknown()
+            }
+            .MacroCall => {
+                let name = rs_last(rs_path_at(t, src, field_child(t, at, l.f_macro)))
+                if name == "format" { return rs_typed("String") }
+                if name == "vec" { return rs_typed("Vec") }
+                return rs_unknown()
+            }
+            .Call => {
+                let f = field_child(t, at, l.f_function)
+                if rs_tag_at(l, t, f) == .Turbofish { f = field_child(t, f, l.f_function) }
+                let args = field_child(t, at, l.f_arguments)
+                let first = if args == NONE { NONE } else { first_named_child(t, args) }
+                match rs_tag_at(l, t, f) {
+                    .Dot => {
+                        let name = rs_bare(rs_text_at(t, src, field_child(t, f, l.f_field)))
+                        let on = field_child(t, f, l.f_value)
+                        if !rs_one_of(name, ["unwrap", "expect", "clone", "unwrap_or_default", "context", "with_context", "map_err", "ok_or", "ok_or_else", "ok", "as_ref", "as_mut", "as_deref"]) {
+                            return rs_called(name, rs_path_at(t, src, on))
+                        }
+                        if rs_tag_at(l, t, on) == .Dot { return rs_unknown() }
+                        at = on
+                    }
+                    .Name => {
+                        let name = rs_bare(rs_text_at(t, src, f))
+                        if name == "Some" || name == "Ok" {
+                            at = first
+                        } else if name == "Self" {
+                            return rs_typed(rs_self_name(b, owner))
+                        } else if rs_upper(name) {
+                            return rs_typed(name)
+                        } else {
+                            return rs_called(name, "")
+                        }
+                    }
+                    .Path => {
+                        let path = rs_path_at(t, src, f)
+                        if path == "?" { return rs_unknown() }
+                        let (receiver, name) = rs_split(path)
+                        let holder = rs_last(receiver)
+                        if rs_one_of(name, ["new", "from", "clone"]) && rs_one_of(holder, ["Box", "Arc", "Rc", "Some"]) {
+                            at = first
+                        } else if rs_upper(name) {
+                            if !rs_upper(holder) { return rs_typed(path) }
+                            return rs_typed(if receiver == "Self" { rs_self_name(b, owner) } else { receiver })
+                        } else if rs_upper(holder) && rs_one_of(name, ["new", "default", "from"]) {
+                            return rs_typed(if receiver == "Self" { rs_self_name(b, owner) } else { receiver })
+                        } else {
+                            return rs_called(name, receiver)
+                        }
+                    }
+                    _ => { return rs_unknown() }
+                }
+            }
+            _ => { return rs_unknown() }
+        }
+    }
+    rs_unknown()
+}
+
+fn rs_payload(l: RsLang, t: SyntaxTree, src: [u8], pattern: u32) -> u32 {
+    match rs_tag_at(l, t, pattern) {
+        .Name => pattern
+        .TuplePattern => {
+            let head = rs_text_at(t, src, field_child(t, pattern, l.f_type))
+            if head != "Some" && head != "Ok" { return NONE }
+            let c = t.nodes[pattern.to_u64()].child
+            while c != NONE {
+                let n = t.nodes[c.to_u64()]
+                if n.named && n.field != l.f_type { return if rs_tag(l, n.kind) == .Name { c } else { NONE } }
+                c = n.next
+            }
+            NONE
+        }
+        _ => NONE
+    }
+}
+
+fn rs_reborrows(t: SyntaxTree, src: [u8], value: u32, name: str) -> bool {
+    if value == NONE || t.nodes[value.to_u64()].end - t.nodes[value.to_u64()].start > 200 { return false }
+    let raw = node_str(src, t.nodes[value.to_u64()])
+    let lead: u64 = if raw.starts_with("&*") { 2 } else if raw.starts_with("&mut *") { 6 } else { return false }
+    raw[lead..] == name
+}
+
+fn rs_bind_pattern(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], pattern: u32, value: u32, owner: u32) {
+    let name = rs_payload(l, t, src, pattern)
+    if name == NONE || rs_upper(rs_text_at(t, src, name)) { return }
+    let word = rs_bare(rs_text_at(t, src, name))
+    let from = if rs_reborrows(t, src, value, word) {
+        match b.bound.get_view_str(word) {
+            .Some(i) => if b.out.bindings[i.to_u64()].owner == owner { rs_again(b, i) } else { rs_unknown() }
+            .None => rs_unknown()
+        }
+    } else {
+        rs_origin(b, l, t, src, value, owner)
+    }
+    let n = t.nodes[name.to_u64()]
+    rs_settle(mut b, owner, word, move from, n.line, n.start)
+}
+
+fn rs_type_symbol(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) -> u32 {
+    if b.made.get_view(at) is .Some(id) { return id }
+    let kind: SymbolKind = match rs_tag_at(l, t, at) {
+        .Enum => .Enum
+        .Trait => .Trait
+        .TypeItem => .Alias
+        _ => .Struct
+    }
+    let body = field_child(t, at, l.f_body)
+    if rs_tag_at(l, t, body) == .TupleFields { body = NONE }
+    let id = rs_add(mut b, t, src, at, RsItem {
+        kind: kind
+        name: rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+        owner: owner
+        body: body
+        exported: kind_child(t, at, l.visibility) != NONE
+    })
+    b.made.insert(at, id)
+    id
+}
+
+fn rs_impl_symbol(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) -> u32 {
+    let of = field_child(t, at, l.f_type)
+    let name = rs_split(rs_type_name(l, t, src, of, "Self", false)).1
+    if name.len() == 0 {
+        if of == NONE { return owner }
+        name = collapse_space(node_text(src, t.nodes[of.to_u64()]), 80)
+    }
+    let c = t.nodes[at.to_u64()].parent
+    for _ in 0..32 {
+        if c == NONE { break }
+        if rs_tag_at(l, t, c) is .Root | .Members | .Block {
+            if b.types.get_view_str("$c:$name") is .Some(node) {
+                let holder = b.scope[c.to_u64()]
+                return rs_type_symbol(mut b, l, t, src, node, holder)
+            }
+        }
+        c = t.nodes[c.to_u64()].parent
+    }
+    if b.foreign.get_view_str(name) is .Some(id) { return id }
+    let id = rs_add(mut b, t, src, at, RsItem {
+        kind: .Module
+        name: name.clone()
+        owner: owner
+        body: field_child(t, at, l.f_body)
+        exported: true
+    })
+    b.foreign.insert(name, id)
+    id
+}
+
+fn rs_typed_self(l: RsLang, t: SyntaxTree, at: u32) -> bool {
+    let c = t.nodes[at.to_u64()].child
+    for _ in 0..2 {
+        if c == NONE { return false }
+        if rs_tag(l, t.nodes[c.to_u64()].kind) is .SelfWord { return true }
+        c = t.nodes[c.to_u64()].next
+    }
+    false
+}
+
+fn rs_count_params(l: RsLang, t: SyntaxTree, list: u32) -> (u16, u16) {
+    if list == NONE { return (0, 0) }
+    let count: u32 = 0
+    let open = false
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.kind == l.variadic {
+            open = true
+        } else if n.named && !(rs_tag(l, n.kind) is .SelfParam | .Attribute | .Comment) && !rs_typed_self(l, t, c) {
+            count += 1
+        }
+        c = n.next
+    }
+    let least = if count > 60000 { 60000 } else { count.to_u16() }
+    (least, if open { ANY_ARGS } else { least })
+}
+
+fn rs_count_args(l: RsLang, t: SyntaxTree, list: u32) -> u16 {
+    if list == NONE { return ANY_ARGS }
+    let count: u32 = 0
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && !(rs_tag(l, n.kind) is .Attribute | .Comment) { count += 1 }
+        c = n.next
+    }
+    if count > 60000 { ANY_ARGS } else { count.to_u16() }
+}
+
+fn rs_callable(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) -> u32 {
+    let list = t.nodes[at.to_u64()].parent
+    let holder = if rs_tag_at(l, t, list) == .Members { t.nodes[list.to_u64()].parent } else { NONE }
+    let inside = rs_tag_at(l, t, holder)
+    let member = inside is .Impl | .Trait
+    let shown = inside == .Trait || (inside == .Impl && field_child(t, holder, l.f_trait) != NONE)
+    let body = field_child(t, at, l.f_body)
+    let id = rs_add(mut b, t, src, at, RsItem {
+        kind: if member { .Method } else { .Function }
+        name: rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+        owner: owner
+        body: body
+        exported: shown || kind_child(t, at, l.visibility) != NONE
+    })
+    let (least, most) = rs_count_params(l, t, field_child(t, at, l.f_parameters))
+    let returns = rs_type_name(l, t, src, field_child(t, at, l.f_return), rs_self_name(b, owner), true)
+    b.out.symbols[id.to_u64()].min_args = least
+    b.out.symbols[id.to_u64()].max_args = most
+    if !rs_covered(b.generics, returns, b.reached) { b.out.symbols[id.to_u64()].returns = returns }
+    rs_print(mut b, t, src, id, body, l.names)
+    id
+}
+
+fn rs_plain(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, kind: SymbolKind, owner: u32, body: u32) -> u32 {
+    let inside = owner != NONE && owner != 0 && b.out.symbols[owner.to_u64()].kind is .Trait | .Enum
+    let shown = kind_child(t, at, l.visibility) != NONE || (inside && b.out.symbols[owner.to_u64()].exported)
+    rs_add(mut b, t, src, at, RsItem {
+        kind: kind
+        name: rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+        owner: owner
+        body: body
+        exported: shown
+    })
+}
+
+fn rs_import(mut b: RsBook, path: str, name: str, alias: str, line: u32) {
+    if path.len() == 0 { return }
+    let known = if alias.len() > 0 { alias.clone() } else if name.len() > 0 { name.clone() } else { rs_last(path) }
+    if name != "*" { b.outside.insert(known, if name.len() > 0 { "$path::$name" } else { path.clone() }) }
+    b.out.imports.push(ImportFact { path: path.clone(), name: name.clone(), alias: alias.clone(), line: line })
+}
+
+fn rs_joined(prefix: str, rest: str) -> str {
+    if prefix.len() == 0 { rest.clone() } else if rest.len() == 0 { prefix.clone() } else { "$prefix::$rest" }
+}
+
+fn rs_use(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32) {
+    let nodes: Vec<u32> = []
+    let prefixes: Vec<str> = []
+    let first = field_child(t, at, rs_use_field(l, t, at))
+    if first == NONE { return }
+    nodes.push(first)
+    prefixes.push("")
+    while nodes.len() > 0 {
+        let node = nodes[nodes.len() - 1]
+        let prefix = prefixes[prefixes.len() - 1].clone()
+        nodes.truncate(nodes.len() - 1)
+        prefixes.truncate(prefixes.len() - 1)
+        let n = t.nodes[node.to_u64()]
+        match rs_tag(l, n.kind) {
+            .UseTree | .UseList => {
+                let list = node
+                let next = prefix.clone()
+                if rs_tag(l, n.kind) == .UseTree {
+                    next = rs_joined(prefix, rs_path_at(t, src, field_child(t, node, l.f_path)))
+                    list = field_child(t, node, l.f_list)
+                }
+                if list == NONE || next.len() > 400 {
+                    b.out.parse_errors += 1
+                    continue
+                }
+                let kids: Vec<u32> = []
+                let c = t.nodes[list.to_u64()].child
+                while c != NONE {
+                    let k = t.nodes[c.to_u64()]
+                    if k.named && rs_tag(l, k.kind) != .Comment { kids.push(c) }
+                    c = k.next
+                }
+                let i = kids.len()
+                while i > 0 {
+                    i -= 1
+                    nodes.push(kids[i])
+                    prefixes.push(next.clone())
+                }
+            }
+            .UseAll => {
+                let inner = first_named_child(t, node)
+                rs_import(mut b, rs_joined(prefix, rs_path_at(t, src, inner)), "*", "", n.line)
+            }
+            .UseAs => {
+                let path = rs_path_at(t, src, field_child(t, node, l.f_path))
+                rs_leaf(mut b, prefix, path, rs_text_at(t, src, field_child(t, node, l.f_alias)), n.line)
+            }
+            _ => { rs_leaf(mut b, prefix, rs_path_text(node_text(src, n)), "", n.line) }
+        }
+    }
+}
+
+fn rs_use_field(l: RsLang, t: SyntaxTree, at: u32) -> u16 {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && n.field != 0 && n.kind != l.visibility { return n.field }
+        c = n.next
+    }
+    65535
+}
+
+fn rs_leaf(mut b: RsBook, prefix: str, text: str, alias: str, line: u32) {
+    if text == "self" && prefix.len() > 0 {
+        rs_import(mut b, prefix, "", alias, line)
+        return
+    }
+    let (path, name) = rs_split(rs_joined(prefix, text))
+    if path.len() == 0 { rs_import(mut b, name, "", alias, line) } else { rs_import(mut b, path, name, alias, line) }
+}
+
+fn rs_attribute(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let inner = first_named_child(t, at)
+    if inner == NONE { return }
+    let head = rs_text_at(t, src, first_named_child(t, inner))
+    let tokens = field_child(t, inner, l.f_arguments)
+    if tokens == NONE { return }
+    if head == "derive" {
+        let c = t.nodes[tokens.to_u64()].child
+        while c != NONE {
+            let n = t.nodes[c.to_u64()]
+            let last = n.next == NONE || !rs_is_text(src, t.nodes[n.next.to_u64()], "::")
+            if rs_tag(l, n.kind) == .Name && last {
+                b.derives.push(RsMark { name: node_str(src, n), line: n.line })
+            }
+            c = n.next
+        }
+        return
+    }
+    let stop = rs_after(t, tokens)
+    let i = tokens.to_u64() + 1
+    let key: str = ""
+    let given = false
+    while i < stop {
+        let n = t.nodes[i]
+        let tag = rs_tag(l, n.kind)
+        if tag == .Name {
+            if given && !rs_one_of(key, ["feature", "target_os"]) && n.next != NONE {
+                rs_refer(mut b, .ValueUse, rs_bare(node_str(src, n)), "", owner, n.line, ANY_ARGS)
+            }
+            key = node_str(src, n)
+            given = false
+        } else if tag == .Text {
+            if given && rs_one_of(key, ["default", "with", "serialize_with", "deserialize_with", "skip_serializing_if", "try_from", "from", "into", "remote"]) {
+                let (receiver, name) = rs_split(rs_quoted(node_text(src, n)))
+                if name.len() > 0 { rs_refer(mut b, .ValueUse, name, receiver, owner, n.line, ANY_ARGS) }
+            }
+            given = false
+        } else if n.child == NONE {
+            let text = node_text(src, n)
+            given = text.len() == 1 && text[0] == '='
+        }
+        i += 1
+    }
+}
+
+fn rs_first_text(l: RsLang, t: SyntaxTree, list: u32) -> u32 {
+    if list == NONE { return NONE }
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if rs_tag(l, n.kind) == .Text { return c }
+        c = n.next
+    }
+    NONE
+}
+
+fn rs_operand(l: RsLang, t: SyntaxTree, src: [u8], args: u32) -> str {
+    if args == NONE { return "" }
+    let text = rs_first_text(l, t, args)
+    if text != NONE { return collapse_space(std.bytes.of_str(rs_quoted(node_text(src, t.nodes[text.to_u64()]))), 80) }
+    let first = first_named_child(t, args)
+    if first == NONE { "" } else { collapse_space(node_text(src, t.nodes[first.to_u64()]), 80) }
+}
+
+fn rs_token_operand(l: RsLang, t: SyntaxTree, src: [u8], tokens: u32) -> str {
+    if tokens == NONE { return "" }
+    let text = rs_first_text(l, t, tokens)
+    if text != NONE { return collapse_space(std.bytes.of_str(rs_quoted(node_text(src, t.nodes[text.to_u64()]))), 80) }
+    let first = first_named_child(t, tokens)
+    if first == NONE { return "" }
+    let from = t.nodes[first.to_u64()].start.to_u64()
+    let to = from
+    let end = t.nodes[tokens.to_u64()].end.to_u64()
+    while to < end && src[to] != ',' && src[to] != '(' && src[to] != ')' { to += 1 }
+    collapse_space(src[from..to], 80)
+}
+
+fn rs_holds(raw: [u8], word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    raw.len() >= w.len() && std.bytes.find(raw, 0, raw.len(), w) < raw.len()
+}
+
+fn rs_file_action(name: str) -> Action {
+    if rs_one_of(name, ["read", "read_to_string", "read_dir", "metadata", "symlink_metadata", "read_link", "canonicalize", "exists", "try_exists"]) { return .Reads }
+    if rs_one_of(name, ["write", "create_dir", "create_dir_all", "copy", "rename", "hard_link", "soft_link", "symlink", "set_permissions"]) { return .Writes }
+    if rs_one_of(name, ["remove_file", "remove_dir", "remove_dir_all"]) { return .Deletes }
+    .Nothing
+}
+
+fn rs_call_action(b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], name: str, receiver: str, on: u32, args: u32) -> (Action, str) {
+    let holder = rs_last(receiver)
+    let path: str = b.outside.lookup(if receiver.len() == 0 { name } else { holder }) ?? ""
+    if holder == "fs" || (receiver.len() == 0 && (path.starts_with("std::fs::") || path.starts_with("tokio::fs::"))) {
+        let action = rs_file_action(name)
+        if action != .Nothing { return (action, rs_operand(l, t, src, args)) }
+    }
+    if holder == "File" && name == "open" { return (.Reads, rs_operand(l, t, src, args)) }
+    if holder == "File" && (name == "create" || name == "create_new") { return (.Writes, rs_operand(l, t, src, args)) }
+    if holder == "Command" && name == "new" && !path.starts_with("clap") {
+        return (.Spawns, rs_operand(l, t, src, args))
+    }
+    if rs_one_of(holder, ["TcpStream", "UnixStream", "UnixDatagram", "UdpSocket"]) && name.starts_with("connect") {
+        return (.Sends, rs_operand(l, t, src, args))
+    }
+    if name == "connect_async" || (holder == "reqwest" && name == "get") { return (.Sends, rs_operand(l, t, src, args)) }
+    if name == "open" && on != NONE {
+        let raw = node_text(src, t.nodes[on.to_u64()])
+        if raw.len() > 600 { raw = raw[..600] }
+        if rs_holds(raw, "OpenOptions") || rs_holds(raw, "File::options") {
+            let writes = rs_holds(raw, ".write(true)") || rs_holds(raw, ".append(true)") || rs_holds(raw, ".create")
+            return (if writes { .Writes } else { .Reads }, rs_operand(l, t, src, args))
+        }
+        if b.bound.get_view_str(receiver) is .Some(i) {
+            if rs_last(b.out.bindings[i.to_u64()].type_name) == "OpenOptions" { return (.Writes, rs_operand(l, t, src, args)) }
+        }
+    }
+    if on != NONE && rs_one_of(name, ["get", "post", "put", "patch", "delete", "head", "request", "uri"]) {
+        let first = if args == NONE { NONE } else { first_named_child(t, args) }
+        if first != NONE {
+            let raw = node_text(src, t.nodes[first.to_u64()])
+            if raw.len() > 400 { raw = raw[..400] }
+            let target = rs_holds(raw, "url") || rs_holds(raw, "://") || (rs_holds(raw, "format!") && rs_holds(raw, "}/"))
+            let web = holder == "client" || holder == "http" || holder == "http_client"
+            let chain = node_text(src, t.nodes[on.to_u64()])
+            if name == "uri" { web = chain.len() < 300 && rs_holds(chain, "Request::builder") }
+            if web || (target && name != "uri") { return (.Sends, rs_operand(l, t, src, args)) }
+        }
+    }
+    let text = rs_first_text(l, t, args)
+    if text != NONE {
+        let known = rs_one_of(name, ["query", "query_as", "query_scalar", "query_row", "query_map", "query_as_unchecked", "execute", "execute_batch", "prepare", "prepare_cached", "sql"])
+        let sql = rs_quoted(node_text(src, t.nodes[text.to_u64()]))
+        if known || rs_sql_like(sql) { return sql_action(sql) }
+    }
+    (.Nothing, "")
+}
+
+fn rs_sql_like(text: str) -> bool {
+    let s = text.trim()
+    s.starts_with("SELECT ") || s.starts_with("INSERT ") || s.starts_with("UPDATE ") || s.starts_with("DELETE FROM ") || s.starts_with("REPLACE INTO ")
+}
+
+fn rs_error_name(l: RsLang, t: SyntaxTree, src: [u8], start: u32) -> str {
+    let at = start
+    for _ in 0..16 {
+        if at == NONE { return "" }
+        let n = t.nodes[at.to_u64()]
+        match rs_tag(l, n.kind) {
+            .Call => {
+                let f = field_child(t, at, l.f_function)
+                if rs_tag_at(l, t, f) == .Dot { at = field_child(t, f, l.f_value) } else { at = f }
+            }
+            .Build => { at = field_child(t, at, l.f_name) }
+            .MacroCall => { return rs_token_operand(l, t, src, kind_child(t, at, t.nodes[rs_tokens_of(l, t, at).to_u64()].kind)) }
+            .Path | .TypePath | .TypeName | .Name => { return rs_path_text(node_text(src, n)) }
+            _ => { return collapse_space(node_text(src, n), 80) }
+        }
+    }
+    ""
+}
+
+fn rs_tokens_of(l: RsLang, t: SyntaxTree, at: u32) -> u32 {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        if rs_tag_at(l, t, c) == .Tokens { return c }
+        c = t.nodes[c.to_u64()].next
+    }
+    at
+}
+
+fn rs_call(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let n = t.nodes[at.to_u64()]
+    let f = field_child(t, at, l.f_function)
+    let args = field_child(t, at, l.f_arguments)
+    let written = rs_count_args(l, t, args)
+    for _ in 0..8 {
+        if rs_tag_at(l, t, f) == .Turbofish { f = field_child(t, f, l.f_function) } else if rs_tag_at(l, t, f) == .Wrapped { f = first_named_child(t, f) } else { break }
+    }
+    match rs_tag_at(l, t, f) {
+        .Name => {
+            let name = rs_bare(rs_text_at(t, src, f))
+            if name == "Err" {
+                let first = if args == NONE { NONE } else { first_named_child(t, args) }
+                let error = rs_error_name(l, t, src, first)
+                if rs_tag_at(l, t, n.parent) == .Return || rs_upper(rs_split(error).1) || rs_tag_at(l, t, first) == .MacroCall {
+                    rs_refer(mut b, .Call, name, "", owner, n.line, written)
+                    rs_act(mut b, .Raises, error)
+                }
+                return
+            }
+            if name == "Some" || name == "Ok" || rs_covered(b.locals, name, n.start) { return }
+            if name == "Self" { name = rs_self_name(b, owner) }
+            rs_refer(mut b, if rs_upper(name) { .Construct } else { .Call }, name, "", owner, t.nodes[f.to_u64()].line, written)
+            let (action, operand) = rs_call_action(b, l, t, src, name, "", NONE, args)
+            rs_act(mut b, action, operand)
+        }
+        .Path => {
+            let path = rs_path_at(t, src, f)
+            let (receiver, name) = rs_split(path)
+            if path == "?" {
+                name = rs_bare(rs_text_at(t, src, field_child(t, f, l.f_name)))
+                receiver = "?"
+            }
+            rs_refer(mut b, if rs_upper(name) { .Construct } else { .Call }, name, receiver, owner, t.nodes[f.to_u64()].line, written)
+            let (action, operand) = rs_call_action(b, l, t, src, name, receiver, NONE, args)
+            rs_act(mut b, action, operand)
+        }
+        .Dot => {
+            let word = field_child(t, f, l.f_field)
+            if word == NONE { return }
+            let name = rs_bare(rs_text_at(t, src, word))
+            let on = field_child(t, f, l.f_value)
+            let receiver = rs_path_at(t, src, on)
+            rs_refer(mut b, .Call, name, receiver, owner, t.nodes[word.to_u64()].line, written)
+            let (action, operand) = rs_call_action(b, l, t, src, name, receiver, on, args)
+            rs_act(mut b, action, operand)
+        }
+        _ => ()
+    }
+}
+
+fn rs_macro(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let (receiver, name) = rs_split(rs_path_at(t, src, field_child(t, at, l.f_macro)))
+    rs_refer(mut b, .Call, name, receiver, owner, t.nodes[at.to_u64()].line, ANY_ARGS)
+    let tokens = rs_tokens_of(l, t, at)
+    if tokens == at { return }
+    if rs_one_of(name, ["panic", "bail", "unreachable", "todo", "unimplemented", "ensure"]) {
+        rs_act(mut b, .Raises, rs_token_operand(l, t, src, tokens))
+    } else if name.starts_with("query") {
+        let text = rs_first_text(l, t, tokens)
+        if text != NONE {
+            let (action, operand) = sql_action(rs_quoted(node_text(src, t.nodes[text.to_u64()])))
+            rs_act(mut b, action, operand)
+        }
+    }
+}
+
+fn rs_is_text(src: [u8], n: SyntaxNode, word: str) -> bool {
+    (n.end - n.start).to_u64() == word.len() && std.bytes.cmp(node_text(src, n), word) == .Equal
+}
+
+fn rs_past_generics(l: RsLang, t: SyntaxTree, src: [u8], start: u32) -> u32 {
+    let c = start
+    let depth: i64 = 0
+    for _ in 0..32 {
+        if c == NONE { return NONE }
+        let n = t.nodes[c.to_u64()]
+        if depth == 0 && rs_tag(l, n.kind) == .Tokens { return c }
+        if n.child == NONE {
+            for x in node_text(src, n) {
+                if x == '<' { depth += 1 }
+                if x == '>' { depth -= 1 }
+            }
+        }
+        if depth == 0 && !rs_is_text(src, n, "::") && !rs_holds(node_text(src, n), ">") { return NONE }
+        c = n.next
+    }
+    NONE
+}
+
+fn rs_token_item(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, word: str, owner: u32) {
+    let n = t.nodes[at.to_u64()]
+    let group = NONE
+    let last = at
+    let c = n.next
+    for _ in 0..256 {
+        if c == NONE { break }
+        let k = t.nodes[c.to_u64()]
+        last = c
+        if rs_is_text(src, k, ";") { break }
+        if rs_tag(l, k.kind) == .Tokens && src[k.start.to_u64()] == '{' && word != "static" && word != "const" {
+            group = c
+            break
+        }
+        c = k.next
+    }
+    let kind: SymbolKind = match word {
+        "fn" => .Function
+        "struct" => .Struct
+        "enum" => .Enum
+        "const" => .Constant
+        _ => .Variable
+    }
+    let id = rs_add(mut b, t, src, at, RsItem { kind: kind, name: rs_bare(node_str(src, n)), owner: owner, body: NONE, exported: true })
+    let from = if n.start > word.len().to_u32() { n.start - word.len().to_u32() - 1 } else { n.start }
+    let end = t.nodes[last.to_u64()]
+    let stop = if group == NONE { end.end } else { end.start }
+    b.out.symbols[id.to_u64()].start_byte = from
+    b.out.symbols[id.to_u64()].end_byte = end.end
+    b.out.symbols[id.to_u64()].end_line = end.end_line
+    b.out.symbols[id.to_u64()].signature = collapse_space(src[from.to_u64()..stop.to_u64()], 240)
+    if group != NONE { b.made.insert(group, id) }
+}
+
+fn rs_tokens(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let c = t.nodes[at.to_u64()].child
+    let from: u32 = 0
+    let open = false
+    let joined = false
+    let lost = false
+    let word: str = ""
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        let tag = rs_tag(l, n.kind)
+        let usual = tag == .Other && rs_is_text(src, n, "default")
+        if tag == .Name && rs_one_of(word, ["fn", "struct", "enum", "static", "const"]) {
+            rs_token_item(mut b, l, t, src, c, word, owner)
+            open = false
+            joined = false
+        } else if usual || tag is .Name | .SelfWord | .PathWord | .Primitive {
+            if !joined {
+                from = n.start
+                lost = false
+            }
+            joined = false
+            open = true
+            let next = if n.next == NONE { n } else { t.nodes[n.next.to_u64()] }
+            let further = if next.next == NONE { next } else { t.nodes[next.next.to_u64()] }
+            let group = if rs_is_text(src, next, "::") || rs_is_text(src, next, "::<") { rs_past_generics(l, t, src, n.next) } else { n.next }
+            let begins: u8 = if group == NONE || rs_tag_at(l, t, group) != .Tokens { ' ' } else { src[t.nodes[group.to_u64()].start.to_u64()] }
+            let name = rs_bare(node_str(src, n))
+            let raw = src[from.to_u64()..n.start.to_u64()]
+            let field = raw.len() > 0 && raw[raw.len() - 1] == '.'
+            let cut = if field { raw.len() - 1 } else if raw.len() > 1 { raw.len() - 2 } else { raw.len() }
+            let receiver: str = if lost { "?" } else if cut == 0 { "" } else { rs_path_text(raw[..cut]) }
+            if tag != .Name && !usual {
+                ()
+            } else if rs_is_text(src, next, "!") && rs_tag(l, further.kind) == .Tokens && next.next != NONE {
+                rs_refer(mut b, .Call, name, receiver, owner, n.line, ANY_ARGS)
+            } else if begins == '(' {
+                let known = receiver.len() == 0 && (rs_one_of(name, ["Some", "Ok", "Err"]) || rs_covered(b.locals, name, n.start))
+                if !known { rs_refer(mut b, if rs_upper(name) && !field { .Construct } else { .Call }, name, receiver, owner, n.line, ANY_ARGS) }
+            } else if begins == '{' && rs_upper(name) && !field && !rs_shouts(name) {
+                rs_refer(mut b, if rs_one_of(word, ["impl", "for", "->", ">", "trait", "union"]) { .TypeUse } else { .Construct }, name, receiver, owner, n.line, ANY_ARGS)
+            } else if !field && !rs_is_text(src, next, "::") && !rs_is_text(src, next, "::<") && (receiver.len() > 0 || rs_shouts(name)) {
+                rs_refer(mut b, .ValueUse, name, receiver, owner, n.line, ANY_ARGS)
+            }
+        } else if rs_is_text(src, n, ".") || rs_is_text(src, n, "::") {
+            if !open {
+                from = n.end
+                lost = true
+            }
+            joined = true
+            open = false
+        } else {
+            let raw = node_text(src, n)
+            joined = tag == .Other && raw.len() == 2 && raw[1] == '.' && raw[0] != '.'
+            if joined {
+                from = n.end
+                lost = true
+            }
+            open = false
+        }
+        if n.child == NONE && !(tag == .PathWord) { word = if n.end - n.start < 8 { node_str(src, n) } else { "" } }
+        c = n.next
+    }
+}
+
+fn rs_type_use(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let j = at
+    let n = t.nodes[j.to_u64()]
+    for _ in 0..4 {
+        if n.field != l.f_type || rs_tag_at(l, t, n.parent) != .Generic { break }
+        j = n.parent
+        n = t.nodes[j.to_u64()]
+    }
+    let up = rs_tag_at(l, t, n.parent)
+    if up == .TypePath || up == .Path { return }
+    if n.field == l.f_name { return }
+    let kind: RefKind = .TypeUse
+    if up == .Impl {
+        if n.field == l.f_type { return }
+        if n.field == l.f_trait { kind = .Inherit }
+    }
+    if up == .Bounds && rs_tag_at(l, t, t.nodes[n.parent.to_u64()].parent) == .Trait { kind = .Inherit }
+    let here = t.nodes[at.to_u64()]
+    let path = rs_path_text(node_text(src, here))
+    let (receiver, name) = rs_split(path)
+    if path == "?" {
+        name = rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+        receiver = "?"
+    }
+    if kind == .TypeUse && rs_in_pattern(b, here.start) && rs_upper(rs_last(receiver)) { kind = .ValueUse }
+    if receiver.len() == 0 {
+        if rs_one_of(name, ["Self", "String", "Vec", "Option", "Box", "_"]) { return }
+        if rs_covered(b.generics, name, here.start) { return }
+    }
+    rs_refer(mut b, kind, name, receiver, owner, here.line, ANY_ARGS)
+}
+
+fn rs_name(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let n = t.nodes[at.to_u64()]
+    if n.field == l.f_name || n.field == l.f_function || n.field == l.f_macro || n.field == l.f_alias { return }
+    let up = rs_tag_at(l, t, n.parent)
+    if up is .Path | .TypePath | .Tokens | .Lifetime { return }
+    let name = rs_bare(node_str(src, n))
+    if rs_one_of(name, ["Some", "None", "Ok", "Err", "_", "Self"]) { return }
+    if rs_in_pattern(b, n.start) {
+        if up == .TuplePattern && n.field == l.f_type {
+            rs_refer(mut b, .TypeUse, name, "", owner, n.line, ANY_ARGS)
+        } else if rs_upper(name) {
+            rs_refer(mut b, .ValueUse, name, "", owner, n.line, ANY_ARGS)
+        } else {
+            rs_cover(mut b.locals, name, b.pattern_from, b.limit[at.to_u64()])
+            rs_forget(mut b, owner, name, n.line, n.start)
+        }
+        return
+    }
+    if rs_covered(b.locals, name, n.start) { return }
+    rs_refer(mut b, .ValueUse, name, "", owner, n.line, ANY_ARGS)
+}
+
+fn rs_path_use(mut b: RsBook, l: RsLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let n = t.nodes[at.to_u64()]
+    let up = rs_tag_at(l, t, n.parent)
+    if up is .Path | .TypePath | .MacroCall { return }
+    if n.field == l.f_function {
+        if up == .Call { return }
+        let turbo = t.nodes[n.parent.to_u64()]
+        if up == .Turbofish && turbo.field == l.f_function { return }
+    }
+    let path = rs_path_text(node_text(src, n))
+    if path == "?" {
+        rs_refer(mut b, .ValueUse, rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name))), "?", owner, n.line, ANY_ARGS)
+        return
+    }
+    let (receiver, name) = rs_split(path)
+    rs_refer(mut b, .ValueUse, name, receiver, owner, n.line, ANY_ARGS)
+}
+
+fn rs_open_pattern(mut b: RsBook, t: SyntaxTree, pattern: u32, from: u32, until: u32) {
+    if pattern == NONE { return }
+    let end = if until == 0 { t.nodes[pattern.to_u64()].end } else { until }
+    b.pattern_end = end
+    b.pattern_start = t.nodes[pattern.to_u64()].start
+    b.pattern_from = from
+}
+
+fn rs_in_pattern(b: RsBook, at: u32) -> bool { at >= b.pattern_start && at < b.pattern_end }
+
+fn rs_again(b: RsBook, i: u32) -> RsOrigin {
+    let old = b.out.bindings[i.to_u64()]
+    RsOrigin { type_name: old.type_name.clone(), from_call: old.from_call.clone(), from_receiver: old.from_receiver.clone() }
+}
+
+fn rs_enter(mut b: RsBook, n: SyntaxNode, at: u32, home: u32) -> (u32, u32) {
+    let owner: u32 = if n.parent == NONE { 0 } else if n.parent == 0 { home } else { b.scope[n.parent.to_u64()] }
+    let limit: u32 = if n.parent == NONE { n.end } else { b.limit[n.parent.to_u64()] }
+    b.scope[at.to_u64()] = owner
+    b.limit[at.to_u64()] = limit
+    b.reached = n.start
+    (owner, limit)
+}
+
+pub fn extract_rust(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let l = rs_lang(g)
+    let b = rs_book(.Rust, t, src)
+    rs_heads(mut b, src)
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if rs_tag(l, n.kind) is .Struct | .Union | .Enum | .Trait | .TypeItem {
+            let name = rs_bare(rs_text_at(t, src, field_child(t, i.to_u32(), l.f_name)))
+            let key: str = "${n.parent}:$name"
+            if !b.types.contains(key) { b.types.insert(key, i.to_u32()) }
+        }
+    }
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        let (owner, limit) = rs_enter(mut b, n, at, 0)
+        i += 1
+        match rs_tag(l, n.kind) {
+            .Other => ()
+            .Mod => {
+                let name = rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+                let body = field_child(t, at, l.f_body)
+                if body == NONE { b.out.imports.push(ImportFact { path: "self::$name", name: "", alias: "", line: n.line }) }
+                b.scope[at.to_u64()] = rs_plain(mut b, l, t, src, at, .Module, owner, body)
+            }
+            .Struct | .Union | .Enum | .Trait | .TypeItem => {
+                let id = rs_type_symbol(mut b, l, t, src, at, owner)
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+                let derives = std.mem.take(mut b.derives)
+                for d in derives { rs_refer(mut b, .Inherit, d.name, "", id, d.line, ANY_ARGS) }
+            }
+            .Associated => {
+                b.scope[at.to_u64()] = rs_plain(mut b, l, t, src, at, .Alias, owner, NONE)
+            }
+            .Variant => {
+                b.scope[at.to_u64()] = rs_plain(mut b, l, t, src, at, .Field, owner, NONE)
+            }
+            .Field => {
+                let name = rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+                if b.out.symbols[owner.to_u64()].kind == .Field { continue }
+                let kind = rs_type_name(l, t, src, field_child(t, at, l.f_type), rs_self_name(b, owner), true)
+                rs_bind(mut b, owner, name, rs_typed(kind), n.line)
+                b.scope[at.to_u64()] = rs_plain(mut b, l, t, src, at, .Field, owner, NONE)
+            }
+            .TupleFields => {
+                if b.out.symbols[owner.to_u64()].kind == .Struct {
+                    let index: u32 = 0
+                    let c = n.child
+                    while c != NONE {
+                        let k = t.nodes[c.to_u64()]
+                        if k.field == l.f_type {
+                            let kind = rs_type_name(l, t, src, c, rs_self_name(b, owner), true)
+                            rs_bind(mut b, owner, "$index", rs_typed(kind), k.line)
+                            index += 1
+                        }
+                        c = k.next
+                    }
+                }
+            }
+            .Const | .Static => {
+                b.scope[at.to_u64()] = rs_plain(mut b, l, t, src, at, if rs_tag(l, n.kind) == .Const { .Constant } else { .Variable }, owner, NONE)
+                let kind = rs_type_name(l, t, src, field_child(t, at, l.f_type), rs_self_name(b, owner), true)
+                let name = rs_text_at(t, src, field_child(t, at, l.f_name))
+                rs_settle(mut b, owner, name, rs_typed(kind), n.line, n.start)
+                rs_forget(mut b, owner, name, n.line, n.start)
+            }
+            .Fn | .FnSign => {
+                b.scope[at.to_u64()] = rs_callable(mut b, l, t, src, at, owner)
+                b.limit[at.to_u64()] = n.end
+                b.derives.clear()
+            }
+            .Impl => {
+                b.scope[at.to_u64()] = rs_impl_symbol(mut b, l, t, src, at, owner)
+                b.limit[at.to_u64()] = n.end
+            }
+            .MacroRules => {
+                let id = rs_add(mut b, t, src, at, RsItem {
+                    kind: .Function
+                    name: rs_bare(rs_text_at(t, src, field_child(t, at, l.f_name)))
+                    owner: owner
+                    body: NONE
+                    exported: false
+                })
+                b.scope[at.to_u64()] = id
+                rs_print(mut b, t, src, id, at, l.names)
+            }
+            .Use => {
+                rs_use(mut b, l, t, src, at)
+                i = rs_after(t, at)
+            }
+            .ExternCrate => {
+                let name = rs_text_at(t, src, field_child(t, at, l.f_name))
+                rs_import(mut b, name, "", rs_text_at(t, src, field_child(t, at, l.f_alias)), n.line)
+                i = rs_after(t, at)
+            }
+            .Attribute => {
+                rs_attribute(mut b, l, t, src, at, owner)
+                i = rs_after(t, at)
+            }
+            .TypeParam => {
+                rs_generic(mut b, rs_text_at(t, src, field_child(t, at, l.f_name)), n.start, limit, owner)
+            }
+            .ConstParam => {
+                rs_cover(mut b.locals, rs_text_at(t, src, field_child(t, at, l.f_name)), n.start, limit)
+            }
+            .Param => {
+                let pattern = field_child(t, at, l.f_pattern)
+                rs_open_pattern(mut b, t, pattern, n.start, 0)
+                if rs_tag_at(l, t, pattern) == .Name {
+                    let kind = rs_type_name(l, t, src, field_child(t, at, l.f_type), rs_self_name(b, owner), true)
+                    rs_settle(mut b, owner, rs_bare(rs_text_at(t, src, pattern)), rs_typed(kind), n.line, t.nodes[pattern.to_u64()].start)
+                }
+            }
+            .Closure | .Block => { b.limit[at.to_u64()] = n.end }
+            .ClosureParams => { rs_open_pattern(mut b, t, at, n.start, 0) }
+            .Let | .LetIf => {
+                let pattern = field_child(t, at, l.f_pattern)
+                rs_open_pattern(mut b, t, pattern, n.end, 0)
+                let kind = field_child(t, at, l.f_type)
+                if kind == NONE {
+                    rs_bind_pattern(mut b, l, t, src, pattern, field_child(t, at, l.f_value), owner)
+                } else if rs_tag_at(l, t, pattern) == .Name {
+                    let known = rs_type_name(l, t, src, kind, rs_self_name(b, owner), true)
+                    rs_settle(mut b, owner, rs_bare(rs_text_at(t, src, pattern)), rs_typed(known), n.line, t.nodes[pattern.to_u64()].start)
+                }
+            }
+            .For => {
+                b.limit[at.to_u64()] = n.end
+                rs_open_pattern(mut b, t, field_child(t, at, l.f_pattern), n.start, 0)
+            }
+            .Arm => { b.limit[at.to_u64()] = n.end }
+            .ArmPattern => {
+                let guard = field_child(t, at, l.f_condition)
+                rs_open_pattern(mut b, t, at, n.start, if guard == NONE { 0 } else { t.nodes[guard.to_u64()].start })
+                let arm = t.nodes[n.parent.to_u64()].parent
+                if arm != NONE && rs_tag_at(l, t, t.nodes[arm.to_u64()].parent) == .Match {
+                    let value = field_child(t, t.nodes[arm.to_u64()].parent, l.f_value)
+                    let inner = first_named_child(t, at)
+                    if rs_tag_at(l, t, inner) == .TuplePattern { rs_bind_pattern(mut b, l, t, src, inner, value, owner) }
+                }
+            }
+            .Shorthand => {
+                if rs_in_pattern(b, n.start) {
+                    let name = rs_bare(node_str(src, n))
+                    rs_cover(mut b.locals, name, b.pattern_from, limit)
+                    rs_forget(mut b, owner, name, n.line, n.start)
+                }
+            }
+            .Call => { rs_call(mut b, l, t, src, at, owner) }
+            .MacroCall => { rs_macro(mut b, l, t, src, at, owner) }
+            .Tokens => {
+                let holder = b.made.lookup(at) ?? owner
+                b.scope[at.to_u64()] = holder
+                rs_tokens(mut b, l, t, src, at, holder)
+            }
+            .Build => {
+                let head = field_child(t, at, l.f_name)
+                let (receiver, name) = rs_split(rs_path_at(t, src, head))
+                if name == "Self" { name = rs_self_name(b, owner) }
+                rs_refer(mut b, .Construct, name, receiver, owner, n.line, ANY_ARGS)
+            }
+            .TypeName | .TypePath => { rs_type_use(mut b, l, t, src, at, owner) }
+            .Name => { rs_name(mut b, l, t, src, at, owner) }
+            .Path => { rs_path_use(mut b, l, t, src, at, owner) }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

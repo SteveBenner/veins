@@ -1,0 +1,64 @@
+namespace veins
+
+fn fo_chosen(graphs: [ReGraphFile], text: str, start: str) -> Vec<u64> needs { std.sys.Fs } {
+    let here = std.path.resolve(start) catch { std.sys.IoError { .. } => "/" }
+    let whole = std.path.normalize(if text.starts_with("/") { text.clone() } else { std.path.join(here, text) })
+    let named: Vec<u64> = []
+    for i in 0..graphs.len() {
+        if !(graphs[i].fate is .Live | .Gone) { continue }
+        if graphs[i].root == whole { return [i] }
+        if (std.path.file_name(graphs[i].root) ?? "") == text { named.push(i) }
+    }
+    named
+}
+
+fn fo_clean(root: str, text: str, start: str, limit: u64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeKernel } {
+    let s = re_read_store(root, true)
+    let chosen = fo_chosen(s.graphs, text, start)
+    if chosen.len() == 0 {
+        let a = nothing("no store in $root belongs to a checkout named $text")
+        a.next = "veins repos"
+        return a
+    }
+    if chosen.len() > 1 {
+        let a = nothing("${chosen.len()} checkouts are named $text; give the whole path of one, nothing was deleted")
+        put_cut(mut a, ["  ${s.graphs[i].root} ${re_bytes(s.graphs[i].bytes)}" for i in chosen], limit)
+        a.next = "veins size --clean ${shell_word(s.graphs[chosen[0]].root)}"
+        return a
+    }
+    let g = s.graphs[chosen[0]]
+    let others: Set<str> = Set.new()
+    let unsure = false
+    for i in 0..s.graphs.len() {
+        if i == chosen[0] { continue }
+        if s.graphs[i].fate is .Damaged | .Foreign { unsure = true }
+        for u in s.graphs[i].uses { let _ = others.insert(u.clone()) }
+    }
+    let mine: Set<str> = Set.new()
+    for u in g.uses { let _ = mine.insert(u.clone()) }
+    let graph = ReSum {}
+    let facts = ReSum {}
+    let kept: u64 = 0
+    let failed: Vec<str> = []
+    let whole = re_graph_file(root, std.path.file_name(g.path) ?? "", std.sys.Clock.wall().ns, false)
+    let bytes = if whole is .Some(w) { w.bytes } else { g.bytes }
+    re_drop(g.path, bytes, mut graph, mut failed)
+    re_drop_sides(g.path, mut failed)
+    for tail in [".changes", ".tsquery"] {
+        let dir = "${g.path}$tail"
+        if !re_real_folder(dir) { continue }
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => failed.push(dir.clone()) }
+    }
+    for f in s.facts {
+        if !mine.contains(f.name) || others.contains(f.name) { continue }
+        if unsure || !f.settled { kept += 1 } else { re_drop(f.path, f.bytes, mut facts, mut failed) }
+    }
+    let a = answer_new()
+    a.lines.push("freed ${re_bytes(graph.bytes + facts.bytes)}: the graph and checkpoints of ${g.root}, and ${re_many(facts.files, "facts file")} that no other checkout uses")
+    a.lines.push("no file of the checkout was touched, and the next question there builds the store again")
+    if kept > 0 { a.lines.push("kept ${re_many(kept, "facts file")}: ${if unsure { "an unreadable graph may use them" } else { "written in the last 10 minutes" }}") }
+    for i in 0..std.num.min(failed.len(), 5) { a.lines.push("not deleted: ${failed[i]}") }
+    if failed.len() > 5 { a.lines.push("not deleted: ${failed.len() - 5} more files") }
+    a.next = "veins repos"
+    a
+}

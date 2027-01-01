@@ -1,0 +1,270 @@
+namespace veins
+
+const VW_MIN_BYTES: u64 = 1048576
+const VW_LIMIT: u64 = 64
+const VW_WORKERS: u64 = 8
+const VW_IDLE: u64 = 60000000000
+const VW_MAX_AGE: u64 = 300000000000
+const VW_WAIT: u64 = 6000000
+const VW_DIRECTORY: u32 = 0x03000000
+const VW_CHANGES: u32 = 0x00000FCE
+const VW_LOST: u32 = 0x0000EC00
+
+fn watch_enabled() -> bool needs { std.sys.Env } {
+    if !(std.os.target() is .Linux) { return false }
+    if std.sys.Env.var("VEINS_WATCH") is .Some(v) { return v == "1" }
+    true
+}
+
+fn watch_dir(root: str, c: Checkout) -> str { "${graph_path(root, c)}.watch1" }
+
+fn watch_start() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, TreeKernel } {
+    let .Ok(root) = try store_root() else { return }
+    let .Ok(c) = try find_checkout(".") else { return }
+    if root == c.root || root.starts_with("${c.root}/") { return }
+    let st = std.sys.Fs.stat(tree_path(root, c)) catch { std.sys.IoError { .. } => return }
+    if st.len < VW_MIN_BYTES || !watch_local(c.root) || !watch_local(root) { return }
+    let dir = watch_dir(root, c)
+    let made = try std.sys.Fs.create_dir_mode(dir, 448)
+    if made is .Err(e) && !(e.kind is .Exists) { return }
+    let free = try std.sys.Fs.with_lock("$dir/lock", .ExclusiveNonBlocking, { => true })
+    if !(free is .Ok(true)) { return }
+    if (try std.sys.Fs.stat("$dir/retry")) is .Ok(last) {
+        let age = std.sys.Clock.wall().ns - last.modified.ns
+        if age >= 0 && age < VW_IDLE.to_i64() { return }
+    }
+    let cmd = std.sys.argv_command(["/proc/self/exe", "--watch-local"])
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left)
+    }
+}
+
+fn watch_revision(m: Manifest) -> str {
+    "q${std.bytes.load_u64_le(m.map.view_of(), 16)}-"
+}
+
+fn watch_discard(path: str) -> bool needs { std.sys.Fs } {
+    let gone = try std.sys.Fs.remove(path)
+    gone is .Ok(_) || (gone is .Err(e) && e.kind is .NotFound)
+}
+
+fn watch_busy(dir: str) -> bool needs { std.sys.Fs } {
+    let locked = try std.sys.Fs.with_lock("$dir/ready", .SharedNonBlocking, { => true })
+    locked is .Err(e) && e.kind is .WouldBlock
+}
+
+fn watch_read(path: str, count: u64) -> Option<Vec<u32>> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) || st.len < 8 || st.len > 8 + VW_LIMIT * 4 || st.len % 4 != 0 { return .None }
+    let buf = std.bytes.Bytes.with_capacity(st.len)
+    let got = std.sys.Fs.read_at(fd, 0, st.len, mut buf) catch { std.sys.IoError { .. } => return .None }
+    if got != st.len { return .None }
+    let b = buf.view_of()
+    if std.bytes.load_u64_le(b, 0) != std.hash.xxh64(b[8..], 0) { return .None }
+    let out: Vec<u32> = []
+    for i in 0..((got - 8) / 4) {
+        let id = std.bytes.load_u32_le(b, 8 + i * 4)
+        if id.to_u64() >= count { return .None }
+        out.push(id)
+    }
+    .Some(out)
+}
+
+fn watch_scope(root: str, c: Checkout, m: Manifest) -> Option<Vec<u32>> needs { std.sys.Fs, std.sys.Clock, TreeKernel } {
+    if m.map.view_of().len() < VW_MIN_BYTES { return .None }
+    let dir = watch_dir(root, c)
+    if !watch_local(c.root) || !watch_local(dir) || !watch_busy(dir) { return .None }
+    let at = std.perf.now_ns()
+    let key = "${watch_revision(m)}${std.os.current_pid()}-$at"
+    let ask = "$dir/$key"
+    let ack = "$dir/r$key"
+    let reply = "$dir/a$key"
+    if !((try std.sys.Fs.exists(ack)) is .Ok(false)) { return .None }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ask), .CreateNew, 384) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Fs.close_quiet(move fd)
+    defer { let _ = watch_discard(reply) }
+    defer { let _ = watch_discard(ack) }
+    defer { let _ = watch_discard(ask) }
+    while std.perf.now_ns() - at < VW_WAIT {
+        let ready = std.sys.Fs.exists(ack) catch { std.sys.IoError { .. } => return .None }
+        if ready { return watch_read(reply, m.plan.folders) }
+        std.sys.Clock.sleep(std.time.nanos(75000))
+    }
+    .None
+}
+
+fn watch_reply(dir: str, key: str, dirty: [u32]) -> bool needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(8 + dirty.len() * 4)
+    buf.resize(8, 0)
+    for f in dirty { buf.push_u32_le(f) }
+    let hash = std.hash.xxh64(buf.view_of()[8..], 0)
+    buf.put_u64_le(0, hash)
+    let path = "$dir/a$key"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) catch { std.sys.IoError { .. } => return false }
+    let wrote = try std.sys.Fs.write_all(fd, buf.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Ok(_) && (try std.sys.Fs.rename("$dir/$key", "$dir/r$key")) is .Ok(_) { return true }
+    let _ = watch_discard(path)
+    false
+}
+
+struct WatchState {
+    by_watch: Map<u32, u32>
+    dirty: Vec<u32>
+    inbox: u32
+    revision: str
+    last: u64
+}
+
+fn watch_matches(old: Manifest, next: Manifest, dirty: [u32]) -> bool {
+    let p = old.plan
+    let q = next.plan
+    if p.folders != q.folders || p.files != q.files || q.unread != 0 { return false }
+    let a = old.map.view_of()
+    let b = next.map.view_of()
+    if !std.bytes.eq(a[p.folder_path..p.folder_mtime], b[q.folder_path..q.folder_mtime])
+        || !std.bytes.eq(a[p.name..p.reason], b[q.name..q.reason])
+        || !std.bytes.eq(a[p.names..], b[q.names..]) { return false }
+    let marked: Set<u32> = Set.new()
+    for f in dirty { let _ = marked.insert(f) }
+    for f in 0..p.folders {
+        if marked.contains(f.to_u32()) { continue }
+        for col in [p.folder_mtime, p.folder_ctime, p.folder_inode] {
+            if tr_i64(a, col, f) != tr_i64(b, col, f) { return false }
+        }
+        if a[p.folder_marks + f] != b[p.folder_marks + f] { return false }
+        let lo = tr_u32(a, p.folder_first, f)
+        let hi = tr_u32(a, p.folder_first, f + 1)
+        if !std.bytes.eq(a[p.marks + lo..p.marks + hi], b[p.marks + lo..p.marks + hi]) { return false }
+        for col in [p.size, p.mtime, p.ctime, p.inode] {
+            let first = col + lo * 8
+            let end = col + hi * 8
+            if !std.bytes.eq(a[first..end], b[first..end]) { return false }
+        }
+    }
+    true
+}
+
+fn watch_mark(mut state: WatchState, f: u32) -> bool {
+    if !state.dirty.contains(f) { state.dirty.push(f) }
+    state.dirty.len() <= VW_LIMIT
+}
+
+fn watch_events(raw: [u8], dir: str, path: str, m: Manifest, mut state: WatchState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw.len() - at < 16 { return false }
+        let id = std.bytes.load_u32_le(raw, at)
+        let mask = std.bytes.load_u32_le(raw, at + 4)
+        let len = std.bytes.load_u32_le(raw, at + 12).to_u64()
+        at += 16
+        if (mask & VW_LOST) != 0 || len > raw.len() - at { return false }
+        let name = raw[at..at + len]
+        at += len
+        if id != state.inbox {
+            let .Ok(f) = try state.by_watch.get(id) else { return false }
+            if !watch_mark(mut state, f) { return false }
+            continue
+        }
+        if len == 0 || name[0] != 'q' { continue }
+        let end = std.bytes.find_byte(name, 0, len, 0)
+        if end > 80 || end < 6 { return false }
+        for b in name[1..end] { if b != '-' && (b < '0' || b > '9') { return false } }
+        let key = std.text.from_utf8_lossy(name[0..end])
+        if !key.starts_with(state.revision) {
+            let .Ok(next) = try open_manifest(path) else { return false }
+            let rev = watch_revision(next)
+            let valid = key.starts_with(rev) && watch_matches(m, next, state.dirty)
+            close_manifest(move next)
+            if !valid { return false }
+            state.revision = move rev
+        }
+        if watch_reply(dir, key, state.dirty) { state.last = std.perf.now_ns() }
+    }
+    true
+}
+
+fn watch_arm(c: Checkout, m: Manifest, ifd: i32, dir: str, mut state: WatchState) -> bool needs { std.sys.Fs, std.tasks.Tasks, TreeKernel } {
+    let b = m.map.view_of()
+    if b.len() < VW_MIN_BYTES || m.plan.unread > 0 { return false }
+    let fd = tr_open_root(c.root) catch { std.os.Errno { .. } => return false }
+    defer tr_shut(fd)
+    for f in 0..m.plan.folders {
+        if (b[m.plan.folder_marks + f] & TREE_WALKED) == 0 {
+            if !watch_mark(mut state, f.to_u32()) { return false }
+            continue
+        }
+        let rel = tr_folder_path(b, m.plan, f)
+        let path = std.path.join(c.root, rel)
+        if !watch_local(path) { return false }
+        let wd = std.sys.pal_watch_linux_add_watch(ifd, std.bytes.of_str(path), VW_DIRECTORY | VW_CHANGES)
+        if wd < 0 || state.by_watch.contains(wd.to_u32()) { return false }
+        state.by_watch.insert(wd.to_u32(), f.to_u32())
+    }
+    if state.by_watch.len() + state.dirty.len() != m.plan.folders { return false }
+    let initial = tr_look_spans(b, m.plan, fd, tr_spans(b, m.plan), VW_WORKERS)
+    for x in initial.folders { if !watch_mark(mut state, x.at) { return false } }
+    for x in initial.rows {
+        if !watch_mark(mut state, tr_folder_of_row(b, m.plan, x.at.to_u64()).to_u32()) { return false }
+    }
+    for row in initial.shared {
+        if !watch_mark(mut state, tr_folder_of_row(b, m.plan, row.to_u64()).to_u32()) { return false }
+    }
+    let inbox = std.sys.pal_watch_linux_add_watch(ifd, std.bytes.of_str(dir), VW_DIRECTORY | 0x00000D00)
+    if inbox < 0 || state.by_watch.contains(inbox.to_u32()) { return false }
+    state.inbox = inbox.to_u32()
+    true
+}
+
+fn watch_loop(c: Checkout, m: Manifest, dir: str, tree: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, TreeKernel } {
+    let h = std.sys.pal_watch_linux_open() catch {
+        std.sys.IoError { .. } => {
+            let _ = stored("$dir/retry", [])
+            return false
+        }
+    }
+    defer std.sys.pal_watch_linux_close(h.ifd, h.ep)
+    let start = std.perf.now_ns()
+    let state = WatchState { by_watch: Map.new(), dirty: [], inbox: 0, revision: watch_revision(m), last: start }
+    if !watch_arm(c, m, h.ifd, dir, mut state) {
+        let _ = stored("$dir/retry", [])
+        return false
+    }
+    let active = try std.sys.Fs.with_lock("$dir/ready", .ExclusiveNonBlocking, { =>
+        watch_wait(h, dir, tree, m, start, mut state)
+    })
+    active is .Ok(true)
+}
+
+fn watch_wait(h: std.sys.LinuxWatchHandles, dir: str, tree: str, m: Manifest, start: u64, mut state: WatchState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let now = std.perf.now_ns()
+        if now - start >= VW_MAX_AGE || now - state.last >= VW_IDLE { return true }
+        let wait = std.num.min(VW_MAX_AGE - (now - start), VW_IDLE - (now - state.last))
+        let ready = std.sys.pal_watch_linux_wait(h.ep, (wait / 1000000 + 1).to_i32()) catch { std.sys.IoError { .. } => return false }
+        if !ready { continue }
+        let n = std.sys.pal_watch_linux_read(h.ifd, mut buf.view_of_mut())
+        if n <= 0 || !watch_events(buf[0..n.to_u64()], dir, tree, m, mut state) { return false }
+    }
+}
+
+fn watch_serve() -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, TreeKernel } {
+    let .Ok(root) = try store_root() else { return false }
+    let .Ok(c) = try find_checkout(".") else { return false }
+    let dir = watch_dir(root, c)
+    let locked = try std.sys.Fs.with_lock("$dir/lock", .ExclusiveNonBlocking, { =>
+        let .Ok(m) = try open_tree(root, c) else { return false }
+        let served = watch_loop(c, m, dir, tree_path(root, c))
+        close_manifest(move m)
+        served
+    })
+    locked is .Ok(true)
+}

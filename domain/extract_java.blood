@@ -1,0 +1,143 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum JavaTag { Other, Class, Record, Enum, Interface, Annotation, Method, Constructor, CompactConstructor, Field, EnumConstant, Call, Construct, Import }
+
+const JAVA_KINDS: [(str, JavaTag); 13] = [
+    ("class_declaration", .Class), ("record_declaration", .Record), ("enum_declaration", .Enum),
+    ("interface_declaration", .Interface), ("annotation_type_declaration", .Annotation),
+    ("method_declaration", .Method), ("constructor_declaration", .Constructor), ("compact_constructor_declaration", .CompactConstructor),
+    ("field_declaration", .Field), ("enum_constant", .EnumConstant),
+    ("method_invocation", .Call), ("object_creation_expression", .Construct), ("import_declaration", .Import)
+]
+
+fn java_tag(tags: Vec<JavaTag>, kind: u16) -> JavaTag {
+    if kind.to_u64() < tags.len() { tags[kind.to_u64()] } else { .Other }
+}
+
+fn java_count(t: SyntaxTree, list: u32, spread: u16) -> (u16, u16) {
+    if list == NONE { return (0, ANY_ARGS) }
+    let count: u32 = 0
+    let variadic = false
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && !n.extra {
+            if n.kind == spread { variadic = true } else { count += 1 }
+        }
+        c = n.next
+    }
+    if count > 60000 { return (0, ANY_ARGS) }
+    let least = count.to_u16()
+    (least, if variadic { ANY_ARGS } else { least })
+}
+
+fn java_import(mut b: RsBook, t: SyntaxTree, src: [u8], at: u32) {
+    let part = t.nodes[at.to_u64()].child
+    let child: u32 = NONE
+    while part != NONE {
+        let n = t.nodes[part.to_u64()]
+        if rs_is_text(src, n, "static") || rs_is_text(src, n, "*") { return }
+        if n.named && !n.extra {
+            if child != NONE { return }
+            child = part
+        }
+        part = n.next
+    }
+    if child == NONE { return }
+    let raw = node_text(src, t.nodes[child.to_u64()])
+    let path = std.bytes.Bytes.with_capacity(raw.len())
+    let leaf: u64 = 0
+    for ch in raw {
+        if ch == '.' { path.push_byte('/'); leaf = path.len() } else { path.push_byte(ch) }
+    }
+    let bytes = path.view_of()
+    if leaf >= bytes.len() { return }
+    b.out.imports.push(ImportFact { path: std.text.from_utf8_lossy(bytes), name: std.text.from_utf8_lossy(bytes[leaf..bytes.len()]), alias: "", line: t.nodes[at.to_u64()].line })
+}
+
+pub fn extract_java(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let tags = rs_tag_table(g, JAVA_KINDS, JavaTag.Other)
+    let b = rs_book(.Java, t, src)
+    let name_field = field_of(g, "name")
+    let body_field = field_of(g, "body")
+    let type_field = field_of(g, "type")
+    let object_field = field_of(g, "object")
+    let arguments_field = field_of(g, "arguments")
+    let parameters_field = field_of(g, "parameters")
+    let spread = kind_of(g, "spread_parameter")
+    let variable = kind_of(g, "variable_declarator")
+    let generic = kind_of(g, "generic_type")
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        let (owner, _) = rs_enter(mut b, n, at, 0)
+        i += 1
+        let tag = java_tag(tags, n.kind)
+        match tag {
+            .Import => { java_import(mut b, t, src, at); i = rs_after(t, at) }
+            .Class | .Record | .Enum | .Interface | .Annotation | .Method | .Constructor | .CompactConstructor | .EnumConstant => {
+                let name = rs_text_at(t, src, field_child(t, at, name_field))
+                if name.len() == 0 { continue }
+                let body = field_child(t, at, body_field)
+                let kind: SymbolKind = match tag {
+                    .Class => .Class
+                    .Record => .Struct
+                    .Enum => .Enum
+                    .Interface | .Annotation => .Interface
+                    .Method | .Constructor | .CompactConstructor => .Method
+                    _ => .Constant
+                }
+                let id = rs_add(mut b, t, src, at, RsItem { kind: kind, name: name, owner: owner, body: body, exported: true })
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+                if tag is .Method | .Constructor | .CompactConstructor {
+                    let parameters = field_child(t, at, parameters_field)
+                    if tag == .CompactConstructor {
+                        let parent = n.parent
+                        while parent != NONE {
+                            let p = t.nodes[parent.to_u64()]
+                            if java_tag(tags, p.kind) == .Record {
+                                parameters = field_child(t, parent, parameters_field)
+                                break
+                            }
+                            parent = p.parent
+                        }
+                    }
+                    let (least, most) = java_count(t, parameters, spread)
+                    b.out.symbols[id.to_u64()].min_args = least
+                    b.out.symbols[id.to_u64()].max_args = most
+                }
+            }
+            .Field => {
+                let c = n.child
+                while c != NONE {
+                    let child = t.nodes[c.to_u64()]
+                    if child.kind == variable {
+                        let name = rs_text_at(t, src, field_child(t, c, name_field))
+                        if name.len() > 0 {
+                            let id = rs_add(mut b, t, src, c, RsItem { kind: .Field, name: name, owner: owner, body: NONE, exported: true })
+                            b.scope[c.to_u64()] = id
+                        }
+                    }
+                    c = child.next
+                }
+            }
+            .Call | .Construct => {
+                let word = field_child(t, at, if tag == .Call { name_field } else { type_field })
+                if word != NONE && t.nodes[word.to_u64()].kind == generic { word = first_named_child(t, word) }
+                let name = rs_text_at(t, src, word)
+                if name.len() == 0 { continue }
+                let receiver = if tag == .Call { rs_path_at(t, src, field_child(t, at, object_field)) } else { "" }
+                let arguments = field_child(t, at, arguments_field)
+                let (count, _) = java_count(t, arguments, spread)
+                let args = if arguments == NONE { ANY_ARGS } else { count }
+                rs_refer(mut b, if tag == .Call { .Call } else { .Construct }, name, receiver, owner, n.line, args)
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

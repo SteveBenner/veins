@@ -1,0 +1,373 @@
+namespace veins
+
+const PA_MIN_TOKENS: u32 = 30
+const PA_NEAR_CALLS: u32 = 3
+
+struct PaBody {
+    repo: u32
+    path: str
+    from: u32
+    to: u32
+    name: str
+    hash: u64
+    tokens: u32
+    calls: u64
+    call_count: u32
+    callers: u64
+}
+
+struct PaRepo {
+    name: str
+    bodies: Vec<PaBody>
+    looked: u64
+    left_out: u64
+    unread: Vec<str>
+}
+
+@derive(Copy)
+struct PaCalls {
+    hash: u64
+    count: u32
+}
+
+struct PaGroup {
+    members: Vec<u32>
+    saved: u64
+    repos: u64
+    near: bool
+    other_calls: bool
+}
+
+@derive(Copy)
+struct PaSpan {
+    from: u32
+    to: u32
+}
+
+fn pa_is_code(l: Language) -> bool {
+    l is .Ruby | .Rust | .TypeScript | .Tsx | .JavaScript | .Svelte | .Python | .Starlark | .Lua | .Bash | .Blood | .C | .Cpp | .Go | .Java | .CSharp | .Php | .Kotlin | .Swift | .Notebook
+}
+
+fn pa_left_out(path: str) -> bool {
+    for part in std.text.split_views(path, "/") {
+        match part {
+            "vendor" | "vendored" | "node_modules" | "third_party" | "third-party" | "dist" | "generated" => return true
+            "bower_components" | ".pnpm" | ".yarn" | "site-packages" | "target" => return true
+            _ => ()
+        }
+    }
+    path.contains(".generated.") || path.contains(".gen.") || path.contains("_pb2") || path.contains(".pb.")
+}
+
+fn pa_unread(s: Session, lead: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..file_count(s.graph) {
+        let f = file_row(s.graph, i)
+        if f.unreadable.len() > 0 && pa_is_code(f.language) { out.push("$lead${f.path} (${f.unreadable})") }
+    }
+    for p in s.unread {
+        if file_named(s.graph, p) == NONE { out.push("$lead$p (not readable)") }
+    }
+    out
+}
+
+fn pa_put_unread(mut a: Answer, unread: [str]) {
+    let shown = std.num.min(unread.len(), 5)
+    for i in 0..shown { a.lines.push("not read: ${unread[i]}") }
+    if unread.len() > shown { a.lines.push("not read: ${unread.len() - shown} more files") }
+}
+
+fn pa_lines(path: str, from: u32, to: u32) -> str {
+    if from == to { "$path:$from" } else { "$path:$from-$to" }
+}
+
+fn pa_counted(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+fn pa_calls(root: str, f: SourceFile) -> Map<u32, PaCalls> needs { std.sys.Fs } {
+    let out: Map<u32, PaCalls> = Map.new()
+    let .Some(facts) = cached_facts(root, f.oid, f.language) else { return out }
+    for r in facts.refs {
+        if !(r.kind is .Call | .Construct) { continue }
+        let c = out.get_cloned(r.owner) ?? PaCalls { hash: 1, count: 0 }
+        c.hash = std.hash.mix64(c.hash ^ std.hash.xxh64(r.name, 0))
+        c.count += 1
+        out.insert(r.owner, c)
+    }
+    out
+}
+
+fn pa_caller_count(g: Graph, id: u32) -> u64 {
+    let seen: Set<u32> = Set.new()
+    for e in edges_into(g, id) {
+        if e.kind is .Call | .Construct && !(e.certainty is .Ambiguous) && e.source != id { let _ = seen.insert(e.source) }
+    }
+    seen.len()
+}
+
+fn pa_bodies(root: str, g: Graph, repo: u32, everything: bool, mut out: PaRepo) needs { std.sys.Fs } {
+    let ids: Vec<u32> = []
+    let copies: Map<u64, u32> = Map.new()
+    for i in 0..file_count(g) {
+        let f = file_row(g, i)
+        if !pa_is_code(f.language) || f.symbol_count < 2 { continue }
+        if pa_left_out(f.path) {
+            out.left_out += 1
+            continue
+        }
+        for id in f.first_symbol..f.first_symbol + f.symbol_count {
+            if !(symbol_kind(g, id) is .Function | .Method) { continue }
+            let s = symbol_row(g, id)
+            if s.body_tokens < PA_MIN_TOKENS { continue }
+            ids.push(id)
+            copies.insert(s.body_hash, (copies.get(s.body_hash) ?? 0) + 1)
+            out.bodies.push(PaBody {
+                repo: repo
+                path: f.path.clone()
+                from: s.start_line
+                to: s.end_line
+                name: shown_name(s)
+                hash: s.body_hash
+                tokens: s.body_tokens
+                calls: 0
+                call_count: 0
+                callers: 0
+            })
+        }
+    }
+    out.looked = ids.len()
+    let at: u64 = 0
+    let file = NONE
+    let first: u32 = 0
+    let calls: Map<u32, PaCalls> = Map.new()
+    for b in mut out.bodies {
+        let id = ids[at]
+        at += 1
+        if !everything && (copies.get(b.hash) ?? 0) < 2 { continue }
+        if symbol_file(g, id) != file {
+            file = symbol_file(g, id)
+            let f = file_row(g, file)
+            first = f.first_symbol
+            calls = pa_calls(root, f)
+        }
+        if calls.get_cloned(id - first) is .Some(c) {
+            b.calls = c.hash
+            b.call_count = c.count
+        }
+        b.callers = pa_caller_count(g, id)
+    }
+}
+
+fn pa_repo_bodies(root: str, c: Checkout, repo: u32, everything: bool, lead: str) -> PaRepo needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let out = PaRepo { name: c.name.clone(), bodies: [], looked: 0, left_out: 0, unread: [] }
+    match move (try open_session_at(root, c)) {
+        .Ok(s) => {
+            pa_bodies(root, s.graph, repo, everything, mut out)
+            out.unread = pa_unread(s, lead)
+            close_session(move s)
+        }
+        .Err(e) => out.unread.push("$lead${c.root} (${refusal_word(e)})")
+    }
+    out
+}
+
+fn pa_body_order(all: [PaBody], x: u32, y: u32) -> std.Ordering {
+    let a = all[x.to_u64()]
+    let b = all[y.to_u64()]
+    if a.repo != b.repo { return a.repo.cmp(b.repo) }
+    let by_path = a.path.cmp(b.path)
+    if by_path != .Equal { by_path } else { a.from.cmp(b.from) }
+}
+
+fn pa_group_of(all: [PaBody], move members: Vec<u32>, near: bool) -> PaGroup {
+    let total: u64 = 0
+    let most: u32 = 0
+    let other = false
+    let repos: Set<u32> = Set.new()
+    for m in members {
+        let b = all[m.to_u64()]
+        total += b.tokens.to_u64()
+        most = std.num.max(most, b.tokens)
+        let _ = repos.insert(b.repo)
+        if b.calls != all[members[0].to_u64()].calls { other = true }
+    }
+    members.sort_by { x, y => pa_body_order(all, x, y) }
+    PaGroup { members: members, saved: total - most.to_u64(), repos: repos.len(), near: near, other_calls: other }
+}
+
+fn pa_classes(all: [PaBody]) -> Vec<Vec<u32>> {
+    let slots: Map<u64, u64> = Map.new()
+    let out: Vec<Vec<u32>> = []
+    for i in 0..all.len() {
+        let key = all[i].hash ^ all[i].tokens.to_u64()
+        let slot = slots.get(key) ?? out.len()
+        if slot == out.len() {
+            slots.insert(key, slot)
+            out.push([])
+        }
+        out[slot].push(i.to_u32())
+    }
+    out
+}
+
+fn pa_near(all: [PaBody], move classes: Vec<Vec<u32>>) -> Vec<PaGroup> {
+    let out: Vec<PaGroup> = []
+    classes.sort_by { x, y =>
+        let a = all[x[0].to_u64()]
+        let b = all[y[0].to_u64()]
+        if a.calls != b.calls { a.calls.cmp(b.calls) } else { a.tokens.cmp(b.tokens) }
+    }
+    let at: u64 = 0
+    while at < classes.len() {
+        let first = all[classes[at][0].to_u64()]
+        let members = classes[at].clone()
+        let joined = false
+        at += 1
+        while first.call_count >= PA_NEAR_CALLS && at < classes.len() {
+            let next = all[classes[at][0].to_u64()]
+            if next.calls != first.calls || next.tokens.to_u64() * 10 > first.tokens.to_u64() * 11 { break }
+            for m in classes[at] { members.push(m) }
+            joined = true
+            at += 1
+        }
+        if members.len() > 1 { out.push(pa_group_of(all, move members, joined)) }
+    }
+    out
+}
+
+fn pa_inside(covered: Map<str, Vec<PaSpan>>, b: PaBody) -> bool {
+    let .Some(spans) = covered.get_view("${b.repo}:${b.path}") else { return false }
+    for s in spans { if s.from <= b.from && b.to <= s.to { return true } }
+    false
+}
+
+fn pa_outermost(all: [PaBody], move groups: Vec<PaGroup>) -> Vec<PaGroup> {
+    let covered: Map<str, Vec<PaSpan>> = Map.new()
+    let out: Vec<PaGroup> = []
+    for g in move groups {
+        let hidden = true
+        for m in g.members { if !pa_inside(covered, all[m.to_u64()]) { hidden = false } }
+        if hidden { continue }
+        for m in g.members {
+            let b = all[m.to_u64()]
+            let key = "${b.repo}:${b.path}"
+            let spans = covered.get(key) ?? []
+            spans.push(PaSpan { from: b.from, to: b.to })
+            covered.insert(key, spans)
+        }
+        out.push(g)
+    }
+    out
+}
+
+fn pa_groups(all: [PaBody], near: bool) -> Vec<PaGroup> {
+    let classes = pa_classes(all)
+    let out: Vec<PaGroup> = []
+    if near {
+        out = pa_near(all, move classes)
+    } else {
+        for c in move classes { if c.len() > 1 { out.push(pa_group_of(all, move c, false)) } }
+    }
+    out.sort_by { a, b =>
+        if (a.repos > 1) != (b.repos > 1) { return if a.repos > 1 { .Less } else { .Greater } }
+        if a.saved != b.saved { b.saved.cmp(a.saved) } else { pa_body_order(all, a.members[0], b.members[0]) }
+    }
+    pa_outermost(all, move out)
+}
+
+fn pa_group_head(all: [PaBody], g: PaGroup) -> str {
+    let low = all[g.members[0].to_u64()].tokens
+    let high = low
+    for m in g.members {
+        low = std.num.min(low, all[m.to_u64()].tokens)
+        high = std.num.max(high, all[m.to_u64()].tokens)
+    }
+    let size = if low == high { "$low tokens" } else { "$low to $high tokens" }
+    let what = if g.near { "near copies" } else { "copies" }
+    let note = if g.other_calls { ", same shape but other names called" } else { "" }
+    let spread = if g.repos > 1 { " in ${g.repos} repositories" } else { "" }
+    "${g.members.len()} $what of $size$spread, ${g.saved} saved$note"
+}
+
+fn pa_put_groups(mut a: Answer, all: [PaBody], groups: [PaGroup], names: [str], limit: u64) {
+    let wanted: u64 = 0
+    for g in groups { wanted += g.members.len() + 1 }
+    let used: u64 = 0
+    let shown: u64 = 0
+    for g in groups {
+        if shown > 0 && used + g.members.len() + 1 > limit { break }
+        a.lines.push(pa_group_head(all, g))
+        used += 1
+        let listed: u64 = 0
+        for m in g.members {
+            if used >= std.num.max(limit, 3) { break }
+            let b = all[m.to_u64()]
+            let lead = if b.repo == 0 { "" } else { "${names[b.repo.to_u64()]}:" }
+            let called = if b.callers == 0 { "" } else { ", called by ${b.callers}" }
+            a.lines.push("  $lead${pa_lines(b.path, b.from, b.to)} ${b.name}$called")
+            used += 1
+            listed += 1
+        }
+        if listed < g.members.len() { a.lines.push("  ${g.members.len() - listed} more copies, use --limit $wanted") }
+        shown += 1
+    }
+    if shown < groups.len() { a.lines.push("${pa_counted(groups.len() - shown, "more group", "more groups")}, use --limit $wanted") }
+}
+
+fn pa_most_used(all: [PaBody], g: PaGroup) -> str {
+    let best = ""
+    let most: u64 = 0
+    for m in g.members {
+        let b = all[m.to_u64()]
+        if b.repo != 0 { continue }
+        if best.len() == 0 || b.callers > most {
+            best = b.name.clone()
+            most = b.callers
+        }
+    }
+    best
+}
+
+fn pa_own_first(c: Checkout, move all: Vec<Checkout>) -> Vec<Checkout> {
+    let out: Vec<Checkout> = [c.clone()]
+    for r in move all { if r.root != c.root { out.push(r) } }
+    out
+}
+
+pub fn cmd_dedupe(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let given = read_args(args, ["near", "all"], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() > 0 { return usage("dedupe [--near] [--all] [--limit N]") }
+    let near = has_switch(given, "near")
+    let c = find_checkout(start)?
+    let repos: Vec<Checkout> = [c.clone()]
+    if has_switch(given, "all") { repos = pa_own_first(c, workspace(c)) }
+    let many = repos.len() > 1
+    let root = store_root()?
+    let numbers: Vec<u32> = [i.to_u32() for i in 0..repos.len()]
+    let found = std.tasks.par_map_dynamic(numbers, 1, { i =>
+        let r = repos[i.to_u64()]
+        pa_repo_bodies(root, r, i, near || many, if i == 0 { "" } else { "${r.name}:" })
+    })
+    let all: Vec<PaBody> = []
+    let names: Vec<str> = []
+    let unread: Vec<str> = []
+    let left_out: u64 = 0
+    for r in move found {
+        names.push(r.name.clone())
+        left_out += r.left_out
+        for u in r.unread { unread.push(u.clone()) }
+        all.append_move(move r.bodies)
+    }
+    let groups = pa_groups(all, near)
+    let a = answer_new()
+    if groups.len() == 0 {
+        let where_to = if many { " in ${repos.len()} repositories" } else { "" }
+        a = nothing("no copies among ${all.len()} functions of $PA_MIN_TOKENS tokens or more$where_to")
+    } else {
+        pa_put_groups(mut a, all, groups, names, list_limit(given))
+        let best = pa_most_used(all, groups[0])
+        if best.len() > 0 { a.next = "veins pack ${shell_word(best)}" }
+    }
+    if left_out > 0 { a.lines.push("left out: ${pa_counted(left_out, "vendored or generated file", "vendored or generated files")}") }
+    pa_put_unread(mut a, unread)
+    a
+}

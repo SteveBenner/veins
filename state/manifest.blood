@@ -1,0 +1,1161 @@
+namespace veins
+
+const TREE_MAGIC: u32 = 1162892630
+const TREE_VERSION: u32 = 7
+const TREE_HEADER: u64 = 144
+const TREE_SUMMED_FROM: u64 = 24
+const TREE_WATCH_ROW: u64 = 48
+const TREE_SPAN: u64 = 256
+const TREE_FOLDER_COST: u64 = 4
+const TREE_WORKERS: u64 = 32
+
+pub linear struct Manifest {
+    priv map: std.ReadMap
+    priv plan: TrPlan
+}
+
+struct TrPlan {
+    folders: u64
+    files: u64
+    watches: u64
+    unread: u64
+    folder_path: u64
+    folder_first: u64
+    folder_mtime: u64
+    folder_ctime: u64
+    folder_inode: u64
+    folder_sum: u64
+    folder_marks: u64
+    size: u64
+    mtime: u64
+    ctime: u64
+    inode: u64
+    name: u64
+    reason: u64
+    order: u64
+    id: u64
+    marks: u64
+    language: u64
+    watch: u64
+    lost: u64
+    names: u64
+    end: u64
+}
+
+@derive(Copy)
+struct TrSpan {
+    folder: u64
+    until: u64
+    from: u64
+    to: u64
+}
+
+@derive(Copy)
+struct TrOdd {
+    at: u32
+    look: TreeLook
+}
+
+struct TrOdds {
+    folders: Vec<TrOdd>
+    rows: Vec<TrOdd>
+    shared: Vec<u32> = []
+}
+
+struct TrMoved {
+    at: u32
+    row: TreeRow
+}
+
+struct TrMovedFolder {
+    at: u32
+    folder: TreeFolder
+}
+
+pub struct TreeCheck {
+    same: bool
+    shape: bool
+    changes: Vec<TreeChange>
+    unread: Vec<str>
+    cost_ns: i64
+    stale: bool
+    found: Sweep
+    moved: Vec<TrMoved>
+    folders: Vec<TrMovedFolder>
+    watches: Vec<TrMovedWatch>
+    index: TreeStat
+    index_sum: u64
+    at_ns: i64
+}
+
+@derive(Copy)
+struct TrMovedWatch {
+    at: u32
+    stat: TreeStat
+}
+
+struct TrWork {
+    root_fd: i32
+    owners: Vec<u32>
+    lost_folders: Vec<u32>
+    folders: Vec<TrMovedFolder>
+    watches: Vec<TrMovedWatch>
+    present: Vec<u32>
+    appeared: Vec<str>
+    seen: Vec<CoSeen>
+    fresh: Vec<CoSeen>
+    new_folders: Vec<TreeFolder>
+    new_watches: Vec<TreeWatch>
+    headless: bool
+    ruled: Set<str>
+}
+
+pub fn tree_path(root: str, c: Checkout) -> str { "${graph_path(root, c)}.tree" }
+
+fn tr_round(at: u64) -> u64 { (at + 7) / 8 * 8 }
+
+fn tr_plan(folders: u64, files: u64, watches: u64, unread: u64, names: u64) -> TrPlan {
+    let folder_path = TREE_HEADER
+    let folder_first = folder_path + folders * 4
+    let folder_mtime = tr_round(folder_first + (folders + 1) * 4)
+    let folder_ctime = folder_mtime + folders * 8
+    let folder_inode = folder_ctime + folders * 8
+    let folder_sum = folder_inode + folders * 8
+    let folder_marks = folder_sum + folders * 8
+    let size = tr_round(folder_marks + folders)
+    let mtime = size + files * 8
+    let ctime = mtime + files * 8
+    let inode = ctime + files * 8
+    let name = inode + files * 8
+    let reason = name + files * 4
+    let order = reason + files * 4
+    let id = order + files * 4
+    let marks = id + files * 20
+    let language = marks + files
+    let watch = tr_round(language + files)
+    let lost = watch + watches * TREE_WATCH_ROW
+    let text = lost + unread * 4
+    TrPlan {
+        folders, files, watches, unread, folder_path, folder_first, folder_mtime, folder_ctime, folder_inode, folder_sum
+        folder_marks, size, mtime, ctime, inode, name, reason, order, id, marks, language, watch, lost
+        names: text
+        end: text + names
+    }
+}
+
+fn tr_u32(bytes: [u8], base: u64, i: u64) -> u64 { std.bytes.load_u32_le(bytes, base + i * 4).to_u64() }
+
+fn tr_i64(bytes: [u8], base: u64, i: u64) -> i64 { std.bytes.load_u64_le(bytes, base + i * 8).to_i64() }
+
+fn tr_checked_plan(bytes: [u8]) -> TrPlan fails { Refusal } {
+    if bytes.len() < TREE_HEADER || std.bytes.load_u32_le(bytes, 0) != TREE_MAGIC { fail Refusal.Corrupt }
+    if std.bytes.load_u32_le(bytes, 4) != TREE_VERSION { fail Refusal.WrongVersion }
+    if std.bytes.load_u64_le(bytes, 8) != bytes.len() { fail Refusal.Corrupt }
+    let names = std.bytes.load_u64_le(bytes, 64)
+    if names == 0 || names > bytes.len() { fail Refusal.Corrupt }
+    let p = tr_plan(tr_u32(bytes, 48, 0), tr_u32(bytes, 48, 1), tr_u32(bytes, 48, 2), tr_u32(bytes, 48, 3), names)
+    if p.end != bytes.len() || p.folders == 0 || bytes[p.end - 1] != 0 { fail Refusal.Corrupt }
+    if std.hash.xxh64(bytes[TREE_SUMMED_FROM..], 0) != std.bytes.load_u64_le(bytes, 16) { fail Refusal.Corrupt }
+    let before: u64 = 0
+    for i in 0..=p.folders {
+        let first = tr_u32(bytes, p.folder_first, i)
+        if first < before { fail Refusal.Corrupt }
+        before = first
+    }
+    if before != p.files || tr_u32(bytes, p.folder_first, 0) != 0 { fail Refusal.Corrupt }
+    p
+}
+
+pub fn open_manifest(path: str) -> Manifest needs { std.sys.Stdio, std.sys.Fs } fails { Refusal } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail if kind is .NotFound { Refusal.NotFound } else { Refusal.NotReadable }
+    }
+    match try tr_checked_plan(map.view_of()) {
+        .Ok(plan) => Manifest { map: move map, plan: plan }
+        .Err(e) => {
+            store_unmap(move map)
+            fail e
+        }
+    }
+}
+
+pub fn close_manifest(move m: Manifest) needs { std.sys.Stdio } {
+    let Manifest { map, .. } = move m
+    store_unmap(move map)
+}
+
+fn tr_names(bytes: [u8], p: TrPlan, at: u64) -> [u8] {
+    let from = std.num.min(p.names + at, p.end - 1)
+    bytes[from..std.bytes.find_byte(bytes, from, p.end, 0)]
+}
+
+fn tr_ended(bytes: [u8], p: TrPlan, at: u64) -> [u8] { bytes[std.num.min(p.names + at, p.end - 1)..p.end] }
+
+fn tr_text(bytes: [u8], p: TrPlan, at: u64) -> str { std.text.from_utf8_lossy(tr_names(bytes, p, at)) }
+
+fn tr_folder_path(bytes: [u8], p: TrPlan, f: u64) -> str { tr_text(bytes, p, tr_u32(bytes, p.folder_path, f)) }
+
+fn tr_folder_of_row(bytes: [u8], p: TrPlan, row: u64) -> u64 {
+    let low: u64 = 0
+    let high = p.folders
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if tr_u32(bytes, p.folder_first, middle) <= row { low = middle } else { high = middle }
+    }
+    low
+}
+
+fn tr_row_path(bytes: [u8], p: TrPlan, folder: u64, row: u64) -> str {
+    tr_join(tr_folder_path(bytes, p, folder), tr_text(bytes, p, tr_u32(bytes, p.name, row)))
+}
+
+fn tr_row_in(bytes: [u8], p: TrPlan, folder: u64, row: u64) -> TreeRow {
+    let marks = bytes[p.marks + row]
+    let language = STORE_LANGUAGES[std.num.min(bytes[p.language + row].to_u64(), STORE_LANGUAGES.len() - 1)]
+    let oid = if (marks & TREE_HAS_ID) != 0 { std.enc.hex_str(bytes[p.id + row * 20..p.id + row * 20 + 20]) } else { "" }
+    TreeRow {
+        file: SourceFile {
+            path: tr_row_path(bytes, p, folder, row)
+            oid: oid
+            size: std.bytes.load_u64_le(bytes, p.size + row * 8)
+            mtime_ns: tr_i64(bytes, p.mtime, row)
+            inode: std.bytes.load_u64_le(bytes, p.inode + row * 8)
+            language: language
+            lines: 0
+            first_symbol: 0
+            symbol_count: 0
+            unreadable: tr_text(bytes, p, tr_u32(bytes, p.reason, row))
+        }
+        ctime_ns: tr_i64(bytes, p.ctime, row)
+        marks: marks & (TREE_SETTLED | TREE_TRACKED | TREE_WALKED | TREE_UNREAD | TREE_IS_LINK)
+        fate: .Same
+    }
+}
+
+fn tr_ordered(bytes: [u8], p: TrPlan, i: u64) -> u64 { std.num.min(tr_u32(bytes, p.order, i), p.files - 1) }
+
+fn tr_owners(bytes: [u8], p: TrPlan) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(p.files)
+    for f in 0..p.folders {
+        for _ in tr_u32(bytes, p.folder_first, f)..tr_u32(bytes, p.folder_first, f + 1) { out.push(f.to_u32()) }
+    }
+    out
+}
+
+fn tr_folder_in(bytes: [u8], p: TrPlan, f: u64) -> TreeFolder {
+    TreeFolder {
+        path: tr_folder_path(bytes, p, f)
+        stat: TreeStat {
+            kind: TREE_FOLDER
+            size: 0
+            mtime_ns: tr_i64(bytes, p.folder_mtime, f)
+            ctime_ns: tr_i64(bytes, p.folder_ctime, f)
+            inode: std.bytes.load_u64_le(bytes, p.folder_inode + f * 8)
+        }
+        sum: std.bytes.load_u64_le(bytes, p.folder_sum + f * 8)
+        marks: bytes[p.folder_marks + f]
+    }
+}
+
+fn tr_stat_in(bytes: [u8], at: u64) -> TreeStat {
+    TreeStat {
+        kind: (std.bytes.load_u32_le(bytes, at) & 255).to_u8()
+        size: std.bytes.load_u64_le(bytes, at + 8)
+        mtime_ns: tr_i64(bytes, at + 16, 0)
+        ctime_ns: tr_i64(bytes, at + 24, 0)
+        inode: std.bytes.load_u64_le(bytes, at + 32)
+    }
+}
+
+fn tr_watch_in(bytes: [u8], p: TrPlan, i: u64) -> TreeWatch {
+    let at = p.watch + i * TREE_WATCH_ROW
+    let head = std.bytes.load_u64_le(bytes, at)
+    let stat = tr_stat_in(bytes, at)
+    TreeWatch {
+        path: tr_text(bytes, p, head >> 32)
+        kind: ((head >> 8) & 255).to_u8()
+        stat: stat
+        sum: std.bytes.load_u64_le(bytes, at + 40)
+    }
+}
+
+pub fn manifest_base_id(m: Manifest) -> u64 { m.map.read_le(24, 8) }
+
+pub fn manifest_overlay_id(m: Manifest) -> u64 { m.map.read_le(32, 8) }
+
+pub fn manifest_unread(m: Manifest) -> Vec<str> {
+    [tr_text(m.map.view_of(), m.plan, tr_u32(m.map.view_of(), m.plan.lost, i)) for i in 0..m.plan.unread]
+}
+
+pub fn manifest_is_for(m: Manifest, c: Checkout) -> bool {
+    let bytes = m.map.view_of()
+    let p: view TrPlan = m.plan
+    std.bytes.eq(tr_names(bytes, p, tr_u32(bytes, 120, 0)), c.root) && std.bytes.eq(tr_names(bytes, p, tr_u32(bytes, 120, 1)), c.git_dir)
+        && std.bytes.eq(tr_names(bytes, p, tr_u32(bytes, 128, 0)), c.common_dir)
+}
+
+pub fn trusted_within(path: str, now_ns: i64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("VEINS_WITHIN_MS") else { return false }
+    let ms = std.num.parse_u64(text.trim()) ?? 0
+    if ms == 0 { return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    let age = now_ns - st.modified.ns
+    age >= 0 && age.to_u64() / 1000000 < ms
+}
+
+pub fn mark_checked(path: str, at_ns: i64) needs { std.sys.Stdio, std.sys.Fs } {
+    let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: at_ns } }
+    std.sys.Fs.set_times_nofollow(path, .Omit, at) catch {
+        std.sys.IoError { kind, .. } => say("could not refresh cache timestamp (${std.text.show(kind)})")
+    }
+}
+
+struct TrPool {
+    bytes: std.bytes.Bytes
+}
+
+fn tr_pool_add(mut pool: TrPool, text: str) -> u32 {
+    if text.len() == 0 { return 0 }
+    let at = pool.bytes.len().to_u32()
+    pool.bytes.push_str(text)
+    pool.bytes.push_byte(0)
+    at
+}
+
+fn tr_put_stat(mut out: std.bytes.Bytes, at: u64, kind: u32, st: TreeStat) {
+    out.put_u32_le(at, kind)
+    out.put_u64_le(at + 8, st.size)
+    out.put_u64_le(at + 16, st.mtime_ns.to_u64())
+    out.put_u64_le(at + 24, st.ctime_ns.to_u64())
+    out.put_u64_le(at + 32, st.inode)
+}
+
+fn tr_put_row(mut out: std.bytes.Bytes, p: TrPlan, row: u64, r: TreeRow, reason: u32) {
+    let marks = r.marks & (TREE_SETTLED | TREE_TRACKED | TREE_WALKED | TREE_UNREAD | TREE_IS_LINK)
+    out.put_u64_le(p.size + row * 8, r.file.size)
+    out.put_u64_le(p.mtime + row * 8, r.file.mtime_ns.to_u64())
+    out.put_u64_le(p.ctime + row * 8, r.ctime_ns.to_u64())
+    out.put_u64_le(p.inode + row * 8, r.file.inode)
+    out.put_u32_le(p.reason + row * 4, reason)
+    let id = out.slice_mut(p.id + row * 20, p.id + row * 20 + 20)
+    if r.file.oid.len() == 40 && (std.enc.hex_decode(r.file.oid, mut id) ?? 0) == 20 { marks |= TREE_HAS_ID }
+    out.set(p.marks + row, marks)
+    out.set(p.language + row, store_language_code(r.file.language).to_u8())
+}
+
+fn tr_put_folder(mut out: std.bytes.Bytes, p: TrPlan, f: u64, x: TreeFolder, now_ns: i64) {
+    out.put_u64_le(p.folder_mtime + f * 8, x.stat.mtime_ns.to_u64())
+    out.put_u64_le(p.folder_ctime + f * 8, x.stat.ctime_ns.to_u64())
+    out.put_u64_le(p.folder_inode + f * 8, x.stat.inode)
+    out.put_u64_le(p.folder_sum + f * 8, x.sum)
+    let marks = x.marks & (TREE_WALKED | TREE_UNREAD | TREE_SHUT)
+    out.set(p.folder_marks + f, if tree_settled(x.stat, now_ns) { marks | TREE_SETTLED } else { marks })
+}
+
+fn tr_all_folders(found: Sweep) -> Vec<TreeFolder> {
+    let out = found.folders.clone()
+    let last = ""
+    let extra: Vec<str> = []
+    for r in found.rows {
+        if (r.marks & TREE_WALKED) != 0 { continue }
+        let up = tr_folder_of(r.file.path)
+        if up == last && extra.len() > 0 { continue }
+        if tree_folder_at(found.folders, up) == NONE { extra.push(up.clone()) }
+        last = up
+    }
+    if out.len() == 0 { extra.push("") }
+    if extra.len() == 0 { return out }
+    extra.sort()
+    for i in 0..extra.len() {
+        if i > 0 && extra[i] == extra[i - 1] { continue }
+        out.push(TreeFolder { path: extra[i].clone(), stat: tree_no_stat(), sum: 0, marks: 0 })
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+fn tr_sealed(mut out: std.bytes.Bytes) {
+    out.put_u64_le(8, out.len())
+    out.put_u64_le(16, std.hash.xxh64(out.view_of()[TREE_SUMMED_FROM..], 0))
+}
+
+fn tr_put_head(mut out: std.bytes.Bytes, base_id: u64, overlay_id: u64, at_ns: i64, index: TreeStat, index_sum: u64) {
+    out.put_u64_le(24, base_id)
+    out.put_u64_le(32, overlay_id)
+    out.put_u64_le(40, at_ns.to_u64())
+    tr_put_stat(mut out, 72, index.kind.to_u32(), index)
+    out.put_u64_le(112, index_sum)
+}
+
+pub fn encode_manifest(c: Checkout, found: Sweep, unread: [str], base_id: u64, overlay_id: u64) -> Vec<u8> {
+    let folders = tr_all_folders(found)
+    let pool = TrPool { bytes: std.bytes.Bytes.with_capacity(found.rows.len() * 24 + 4096) }
+    pool.bytes.push_byte(0)
+    let places = [tr_pool_add(mut pool, c.root), tr_pool_add(mut pool, c.git_dir), tr_pool_add(mut pool, c.common_dir)]
+    let owners: Vec<u32> = Vec.with_capacity(found.rows.len())
+    let firsts: Vec<u32> = Vec.filled(folders.len() + 1, 0)
+    let last = NONE
+    for r in found.rows {
+        let cut = std.bytes.rfind_byte(r.file.path, '/') ?? 0
+        if last == NONE || !std.bytes.eq(folders[last.to_u64()].path, r.file.path[0..cut]) {
+            last = tree_folder_at(folders, r.file.path[0..cut])
+        }
+        owners.push(last)
+        firsts[last.to_u64() + 1] += 1
+    }
+    for f in 0..folders.len() { firsts[f + 1] += firsts[f] }
+    let paths = [tr_pool_add(mut pool, f.path) for f in folders]
+    let names: Vec<u32> = Vec.with_capacity(found.rows.len())
+    let reasons: Vec<u32> = Vec.with_capacity(found.rows.len())
+    let told: Map<str, u32> = Map.new()
+    for r in found.rows {
+        let cut = std.bytes.rfind_byte(r.file.path, '/')
+        names.push(tr_pool_add(mut pool, r.file.path[if cut is .Some(at) { at + 1 } else { 0 }..]))
+        if r.file.unreadable.len() == 0 {
+            reasons.push(0)
+            continue
+        }
+        let known = told.get(r.file.unreadable) ?? 0
+        if known == 0 {
+            known = tr_pool_add(mut pool, r.file.unreadable)
+            told.insert(r.file.unreadable.clone(), known)
+        }
+        reasons.push(known)
+    }
+    let watched = [tr_pool_add(mut pool, w.path) for w in found.watches]
+    let lost = [tr_pool_add(mut pool, u) for u in unread]
+    let p = tr_plan(folders.len(), found.rows.len(), found.watches.len(), unread.len(), pool.bytes.len())
+    let out = std.bytes.Bytes.with_capacity(p.end)
+    out.resize(p.names, 0)
+    out.put_u32_le(0, TREE_MAGIC)
+    out.put_u32_le(4, TREE_VERSION)
+    out.put_u32_le(48, folders.len().to_u32())
+    out.put_u32_le(52, found.rows.len().to_u32())
+    out.put_u32_le(56, found.watches.len().to_u32())
+    out.put_u32_le(60, unread.len().to_u32())
+    out.put_u64_le(64, pool.bytes.len())
+    for i in 0..3 { out.put_u32_le(120 + i * 4, places[i]) }
+    tr_put_head(mut out, base_id, overlay_id, found.at_ns, found.index, found.index_sum)
+    for f in 0..folders.len() {
+        out.put_u32_le(p.folder_path + f * 4, paths[f])
+        out.put_u32_le(p.folder_first + f * 4, firsts[f])
+        tr_put_folder(mut out, p, f, folders[f], found.at_ns)
+    }
+    out.put_u32_le(p.folder_first + folders.len() * 4, firsts[folders.len()])
+    let next = firsts.clone()
+    for i in 0..found.rows.len() {
+        let owner = owners[i].to_u64()
+        let row = next[owner].to_u64()
+        next[owner] += 1
+        out.put_u32_le(p.order + i * 4, row.to_u32())
+        out.put_u32_le(p.name + row * 4, names[i])
+        tr_put_row(mut out, p, row, found.rows[i], reasons[i])
+    }
+    for i in 0..found.watches.len() {
+        let w = found.watches[i]
+        let at = p.watch + i * TREE_WATCH_ROW
+        tr_put_stat(mut out, at, w.stat.kind.to_u32() | (w.kind.to_u32() << 8), w.stat)
+        out.put_u32_le(at + 4, watched[i])
+        out.put_u64_le(at + 40, w.sum)
+    }
+    for i in 0..unread.len() { out.put_u32_le(p.lost + i * 4, lost[i]) }
+    out.push_bytes(pool.bytes)
+    tr_sealed(mut out)
+    out.into_vec()
+}
+
+fn tr_spans(bytes: [u8], p: TrPlan) -> Vec<TrSpan> {
+    let out: Vec<TrSpan> = []
+    let start: u64 = 0
+    let cost: u64 = 0
+    for f in 0..p.folders {
+        let from = tr_u32(bytes, p.folder_first, f)
+        let to = tr_u32(bytes, p.folder_first, f + 1)
+        if to - from > TREE_SPAN * 2 {
+            if f > start { out.push(TrSpan { folder: start, until: f, from: 0, to: p.files }) }
+            let at = from
+            while at < to {
+                let end = if to - at < TREE_SPAN * 2 { to } else { at + TREE_SPAN }
+                out.push(TrSpan { folder: f, until: f + 1, from: at, to: end })
+                at = end
+            }
+            start = f + 1
+            cost = 0
+            continue
+        }
+        cost += to - from + TREE_FOLDER_COST
+        if cost >= TREE_SPAN {
+            out.push(TrSpan { folder: start, until: f + 1, from: 0, to: p.files })
+            start = f + 1
+            cost = 0
+        }
+    }
+    if start < p.folders { out.push(TrSpan { folder: start, until: p.folders, from: 0, to: p.files }) }
+    out
+}
+
+fn tr_look_folder(bytes: [u8], p: TrPlan, f: u64, fd: i32, mut out: TrOdds) needs { TreeKernel } {
+    let marks = bytes[p.folder_marks + f]
+    if (marks & TREE_WALKED) == 0 { return }
+    let look = tr_look_itself(fd)
+    let calm = if look is .Seen(st) {
+        (marks & TREE_SETTLED) != 0 && st.mtime_ns == tr_i64(bytes, p.folder_mtime, f)
+            && st.ctime_ns == tr_i64(bytes, p.folder_ctime, f) && st.inode == std.bytes.load_u64_le(bytes, p.folder_inode + f * 8)
+    } else {
+        false
+    }
+    if !calm { out.folders.push(TrOdd { at: f.to_u32(), look: look }) }
+}
+
+fn tr_look_rows(bytes: [u8], p: TrPlan, fd: i32, from: u64, to: u64, mut out: TrOdds) needs { TreeKernel } {
+    let x = std.os.zero_statx()
+    for row in from..to {
+        let look: TreeLook = .Missing
+        let marks = bytes[p.marks + row]
+        let done = try TreeKernel.statx(fd, tr_ended(bytes, p, tr_u32(bytes, p.name, row)), TR_ENTRY, TR_FIELDS | 4, mut x)
+        match done {
+            .Ok(_) => {
+                if (x.mask & 4) == 0 || x.nlink != 1 { out.shared.push(row.to_u32()) }
+                let kind: u16 = if (marks & TREE_IS_LINK) != 0 { 0xA000 } else { 0x8000 }
+                if x.size == std.bytes.load_u64_le(bytes, p.size + row * 8)
+                    && tr_nanos(x.mtime_sec, x.mtime_nsec) == tr_i64(bytes, p.mtime, row)
+                    && tr_nanos(x.ctime_sec, x.ctime_nsec) == tr_i64(bytes, p.ctime, row)
+                    && x.ino == std.bytes.load_u64_le(bytes, p.inode + row * 8)
+                    && (x.mode & 0xF000) == kind && (marks & (TREE_SETTLED | TREE_UNREAD)) == TREE_SETTLED {
+                    continue
+                }
+                look = .Seen(tr_stat_of(x))
+            }
+            .Err(e) => look = tr_lost(e.code)
+        }
+        out.rows.push(TrOdd { at: row.to_u32(), look: look })
+    }
+}
+
+fn tr_look_span(bytes: [u8], p: TrPlan, root_fd: i32, s: TrSpan, mut out: TrOdds) needs { TreeKernel } {
+    for f in s.folder..s.until {
+        let first = tr_u32(bytes, p.folder_first, f)
+        let from = std.num.max(first, s.from)
+        let to = std.num.min(tr_u32(bytes, p.folder_first, f + 1), s.to)
+        let name = tr_ended(bytes, p, tr_u32(bytes, p.folder_path, f))
+        let how = TR_O_PATH | std.os.o_directory() | std.os.O_CLOEXEC
+        if (bytes[p.folder_marks + f] & TREE_WALKED) != 0 { how |= std.os.o_nofollow() }
+        let fd = root_fd
+        if name[0] != 0 {
+            fd = TreeKernel.openat(root_fd, name, how) catch {
+                std.os.Errno { code } => {
+                    let look = tr_lost(code)
+                    if s.from <= first { out.folders.push(TrOdd { at: f.to_u32(), look: look }) }
+                    for row in from..to { out.rows.push(TrOdd { at: row.to_u32(), look: look }) }
+                    continue
+                }
+            }
+        }
+        if s.from <= first { tr_look_folder(bytes, p, f, fd, mut out) }
+        tr_look_rows(bytes, p, fd, from, to, mut out)
+        if name[0] != 0 { tr_shut(fd) }
+    }
+}
+
+fn tr_look_some(bytes: [u8], p: TrPlan, root_fd: i32, spans: [TrSpan], next: std.sync.Atomic<u64>) -> TrOdds needs { TreeKernel } {
+    let out = TrOdds { folders: [], rows: [] }
+    loop {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= spans.len() { break }
+        tr_look_span(bytes, p, root_fd, spans[i], mut out)
+    }
+    out
+}
+
+fn tr_look_spans(bytes: [u8], p: TrPlan, root_fd: i32, spans: [TrSpan], limit: u64) -> TrOdds needs { std.tasks.Tasks, TreeKernel } {
+    let out = TrOdds { folders: [], rows: [] }
+    let next = std.sync.Atomic.new(0u64)
+    let workers = std.num.min(std.num.min(spans.len() / 2, limit), std.tasks.Tasks.width())
+    for part in move std.tasks.run_workers(std.num.max(workers, 1), { _ => tr_look_some(bytes, p, root_fd, spans, next) }) {
+        for x in part.folders { out.folders.push(x) }
+        for x in part.rows { out.rows.push(x) }
+        for x in part.shared { out.shared.push(x) }
+    }
+    out
+}
+
+fn tr_look_dirty(bytes: [u8], p: TrPlan, root_fd: i32, folders: [u32]) -> TrOdds needs { std.tasks.Tasks, TreeKernel } {
+    let spans: Vec<TrSpan> = []
+    let total: u64 = 0
+    for id in folders {
+        let f = id.to_u64()
+        let start = tr_u32(bytes, p.folder_first, f)
+        let end = tr_u32(bytes, p.folder_first, f + 1)
+        total += end - start
+        loop {
+            let stop = std.num.min(start + TREE_SPAN, end)
+            spans.push(TrSpan { folder: f, until: f + 1, from: start, to: stop })
+            if stop == end { break }
+            start = stop
+        }
+    }
+    if total > TREE_SPAN * 2 { return tr_look_spans(bytes, p, root_fd, spans, TREE_WORKERS) }
+    let part = TrOdds { folders: [], rows: [] }
+    for s in spans { tr_look_span(bytes, p, root_fd, s, mut part) }
+    part
+}
+
+fn tr_find_folder(bytes: [u8], p: TrPlan, path: [u8]) -> u32 {
+    let low: u64 = 0
+    let high = p.folders
+    while low < high {
+        let middle = low + (high - low) / 2
+        match std.bytes.cmp(tr_names(bytes, p, tr_u32(bytes, p.folder_path, middle)), path) {
+            .Less => low = middle + 1
+            .Equal => return middle.to_u32()
+            .Greater => high = middle
+        }
+    }
+    NONE
+}
+
+fn tr_find_row(bytes: [u8], p: TrPlan, path: str) -> u32 {
+    let cut = std.bytes.rfind_byte(path, '/')
+    let folder = tr_find_folder(bytes, p, path[0..cut ?? 0])
+    if folder == NONE { return NONE }
+    let name: [u8] = path[if cut is .Some(at) { at + 1 } else { 0 }..]
+    let low = tr_u32(bytes, p.folder_first, folder.to_u64())
+    let high = tr_u32(bytes, p.folder_first, folder.to_u64() + 1)
+    while low < high {
+        let middle = low + (high - low) / 2
+        match std.bytes.cmp(tr_names(bytes, p, tr_u32(bytes, p.name, middle)), name) {
+            .Less => low = middle + 1
+            .Equal => return middle.to_u32()
+            .Greater => high = middle
+        }
+    }
+    NONE
+}
+
+fn tr_compare_row(bytes: [u8], p: TrPlan, folder: u64, row: u64, path: [u8]) -> Ordering {
+    let up = tr_names(bytes, p, tr_u32(bytes, p.folder_path, folder))
+    let name = tr_names(bytes, p, tr_u32(bytes, p.name, row))
+    if up.len() == 0 { return std.bytes.cmp(name, path) }
+    let head = std.num.min(up.len(), path.len())
+    let first = std.bytes.cmp(up, path[0..head])
+    if first != .Equal { return first }
+    if path.len() == head { return .Greater }
+    let slash: u8 = '/'
+    if path[head] != slash { return slash.cmp(path[head]) }
+    std.bytes.cmp(name, path[head + 1..])
+}
+
+fn tr_index_calm(bytes: [u8], old: TreeStat, now: TreeStat) -> bool {
+    old == now && (now.kind == TREE_NOTHING || tree_settled(old, tr_i64(bytes, 40, 0)))
+}
+
+fn tr_check_watches(m: Manifest, mut w: TrWork) -> bool needs { std.sys.Fs, TreeKernel } {
+    let bytes = m.map.view_of()
+    let at_ns = tr_i64(bytes, 40, 0)
+    for i in 0..m.plan.watches {
+        let old = tr_watch_in(bytes, m.plan, i)
+        if old.kind == TREE_RULES {
+            let _ = w.ruled.insert(old.path.clone())
+            let now = co_look_followed(old.path)
+            if now == old.stat && (now.kind == TREE_NOTHING || tree_settled(now, at_ns)) { continue }
+            let (again, _) = tr_read_rules(old.path)
+            if again.sum != old.sum { return false }
+            w.watches.push(TrMovedWatch { at: i.to_u32(), stat: again.stat })
+            continue
+        }
+        let look = tr_look(w.root_fd, old.path)
+        if old.kind == TREE_HEAD {
+            if (look is .Seen(_)) != (old.sum != 0) { return false }
+            if old.sum == 0 { w.headless = true }
+            continue
+        }
+        if look is .Seen(st) && (st.kind == TREE_FILE || st.kind == TREE_LINK) {
+            w.present.push(i.to_u32())
+            w.appeared.push(old.path)
+        }
+    }
+    true
+}
+
+fn tr_still_shut(root_fd: i32, rel: str, git: u8) -> bool needs { TreeKernel } {
+    if git == TREE_NOTHING { return false }
+    git != TREE_FOLDER || tr_look(root_fd, "$rel/.git/HEAD") is .Seen(_)
+}
+
+fn tr_load_chain(mut w: TrWalk, rel: str) needs { std.sys.Fs, TreeKernel } {
+    let git = if w.always {
+        TREE_NOTHING
+    } else if tr_look(w.root_fd, ".git") is .Seen(st) {
+        st.kind
+    } else {
+        TREE_NOTHING
+    }
+    tr_load_folder_rules(mut w, "", git, true)
+    for at in 0..rel.len() {
+        if rel.byte(at) == '/' { tr_load_folder_rules(mut w, rel[0..at], TREE_NOTHING, true) }
+    }
+    if rel.len() > 0 { tr_load_folder_rules(mut w, rel, TREE_NOTHING, true) }
+    w.watches.clear()
+}
+
+fn tr_new_in_folder(c: Checkout, m: Manifest, rel: str, l: TrListing, mut w: TrWork) -> bool needs { std.sys.Fs, TreeKernel } {
+    let bytes = m.map.view_of()
+    let walk_now = tr_walk_new(c, w.root_fd)
+    tr_load_chain(mut walk_now, rel)
+    for sub in tr_push_names(mut walk_now, rel, l) {
+        let known = tr_find_folder(bytes, m.plan, sub)
+        if known != NONE && (bytes[m.plan.folder_marks + known.to_u64()] & TREE_WALKED) != 0 { continue }
+        tr_run_walk(mut walk_now, sub)
+    }
+    if walk_now.unread.len() > 0 { return false }
+    for path in move walk_now.files {
+        let row = tr_find_row(bytes, m.plan, path)
+        let marks = if row == NONE { 0 } else { bytes[m.plan.marks + row.to_u64()] }
+        if (marks & TREE_WALKED) != 0 { continue }
+        let now = CoSeen { path: path, entry: NONE, old: row, tracked: (marks & TREE_TRACKED) != 0, walked: true }
+        if row == NONE { w.fresh.push(now) } else { w.seen.push(now) }
+    }
+    for f in move walk_now.folders { w.new_folders.push(f) }
+    for x in move walk_now.watches { w.new_watches.push(x) }
+    true
+}
+
+fn tr_check_folder(c: Checkout, m: Manifest, x: TrOdd, mut w: TrWork, mut room: Vec<u8>) -> bool needs { std.sys.Fs, TreeKernel } {
+    let old = tr_folder_in(m.map.view_of(), m.plan, x.at.to_u64())
+    let st = match x.look {
+        .Seen(now) => now
+        .Missing => {
+            w.lost_folders.push(x.at)
+            return (old.marks & TREE_UNREAD) == 0 && old.path.len() > 0
+        }
+        .Denied => return (old.marks & TREE_UNREAD) != 0 && old.stat.inode == 0
+    }
+    if (old.marks & TREE_UNREAD) != 0 { return !tr_folder_moved(old, st) && tr_keep_folder(mut w, x.at, old, st, old.sum) }
+    let fd = tr_open_list(w.root_fd, old.path) catch { std.os.Errno { .. } => return false }
+    let listed = try tr_list(fd, mut room)
+    tr_shut(fd)
+    let .Ok(l) = move listed else { return false }
+    if (old.marks & TREE_SHUT) != 0 { return tr_still_shut(w.root_fd, old.path, l.git) && tr_keep_folder(mut w, x.at, old, st, l.sum) }
+    if l.sum != old.sum {
+        if w.headless || (l.git != TREE_NOTHING && old.path.len() > 0) { return false }
+        if l.rules && !w.ruled.contains("${c.root}/${tr_join(old.path, ".gitignore")}") { return false }
+        if !tr_new_in_folder(c, m, old.path, l, mut w) { return false }
+    }
+    tr_keep_folder(mut w, x.at, old, st, l.sum)
+}
+
+fn tr_folder_moved(old: TreeFolder, st: TreeStat) -> bool {
+    old.stat.mtime_ns != st.mtime_ns || old.stat.ctime_ns != st.ctime_ns || old.stat.inode != st.inode
+}
+
+fn tr_keep_folder(mut w: TrWork, at: u32, old: TreeFolder, st: TreeStat, sum: u64) -> bool {
+    w.folders.push(TrMovedFolder { at: at, folder: TreeFolder { path: old.path.clone(), stat: st, sum: sum, marks: old.marks } })
+    true
+}
+
+fn tr_diff_index(m: Manifest, t: CoTracked, mut w: TrWork) {
+    let bytes = m.map.view_of()
+    let p: view TrPlan = m.plan
+    let k: u64 = 0
+    for i in 0..p.files {
+        let row = tr_ordered(bytes, p, i)
+        let folder = w.owners[row].to_u64()
+        let side: Ordering = .Less
+        while k < t.seen.len() {
+            side = tr_compare_row(bytes, p, folder, row, t.seen[k].path)
+            if side != .Greater { break }
+            w.fresh.push(CoSeen { path: t.seen[k].path.clone(), entry: t.seen[k].entry, old: NONE, tracked: true, walked: false })
+            k += 1
+        }
+        let tracked = k < t.seen.len() && side == .Equal
+        let marks = bytes[p.marks + row]
+        if tracked != ((marks & TREE_TRACKED) != 0) {
+            w.seen.push(CoSeen {
+                path: tr_row_path(bytes, p, folder, row)
+                entry: if tracked { t.seen[k].entry } else { NONE }
+                old: row.to_u32()
+                tracked: tracked
+                walked: (marks & TREE_WALKED) != 0
+            })
+        }
+        if tracked { k += 1 }
+    }
+    while k < t.seen.len() {
+        w.fresh.push(CoSeen { path: t.seen[k].path.clone(), entry: t.seen[k].entry, old: NONE, tracked: true, walked: false })
+        k += 1
+    }
+}
+
+fn tr_gather(move list: Vec<CoSeen>) -> Vec<CoSeen> {
+    list.sort_by { a, b => a.path.cmp(b.path) }
+    let out: Vec<CoSeen> = Vec.with_capacity(list.len())
+    for s in move list {
+        let last = out.len()
+        if last > 0 && out[last - 1].path == s.path {
+            out[last - 1].tracked = out[last - 1].tracked || s.tracked
+            out[last - 1].walked = out[last - 1].walked || s.walked
+            if out[last - 1].entry == NONE { out[last - 1].entry = s.entry }
+            continue
+        }
+        out.push(s)
+    }
+    out
+}
+
+fn tr_entry_of(t: CoTracked, path: str) -> u32 {
+    let low: u64 = 0
+    let high = t.seen.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match t.seen[middle].path.cmp(path) {
+            .Less => low = middle + 1
+            .Equal => return t.seen[middle].entry
+            .Greater => high = middle
+        }
+    }
+    NONE
+}
+
+fn tr_known_rows(m: Manifest, odd: [TrOdd], t: CoTracked, mut w: TrWork) -> Vec<CoSeen> {
+    let bytes = m.map.view_of()
+    let p: view TrPlan = m.plan
+    let at: Map<u32, u64> = Map.new()
+    let lost: Set<u32> = Set.new()
+    for f in w.lost_folders { let _ = lost.insert(f) }
+    let out: Vec<CoSeen> = []
+    for s in move std.mem.take(mut w.seen) {
+        if at.get_view(s.old) is .Some(i) {
+            out[i].walked = out[i].walked || s.walked
+            continue
+        }
+        at.insert(s.old, out.len())
+        out.push(s)
+    }
+    for x in odd {
+        if at.contains(x.at) { continue }
+        let row = x.at.to_u64()
+        let folder = tr_folder_of_row(bytes, p, row)
+        let marks = bytes[p.marks + row]
+        let path = tr_row_path(bytes, p, folder, row)
+        out.push(CoSeen {
+            entry: tr_entry_of(t, path)
+            path: path
+            old: x.at
+            tracked: (marks & TREE_TRACKED) != 0
+            walked: (marks & TREE_WALKED) != 0 && !lost.contains(folder.to_u32())
+        })
+    }
+    out
+}
+
+fn tr_probe_one(c: Checkout, m: Manifest, root_fd: i32, s: CoSeen, t: CoTracked, now_ns: i64) -> TreeRow needs { std.sys.Fs, TreeKernel } {
+    if s.old == NONE { return tr_probe(c.root, root_fd, s, t, .None, true, now_ns) }
+    if !s.walked && !s.tracked { return tr_gone(s.path, false) }
+    let bytes = m.map.view_of()
+    let row = s.old.to_u64()
+    let old = tr_row_in(bytes, m.plan, tr_folder_of_row(bytes, m.plan, row), row)
+    tr_probe(c.root, root_fd, s, t, .Some(old), true, now_ns)
+}
+
+fn tr_probe_many(c: Checkout, m: Manifest, root_fd: i32, list: [CoSeen], t: CoTracked, now_ns: i64) -> Vec<TreeRow> needs { std.sys.Fs, std.tasks.Tasks, TreeKernel } {
+    if list.len() < 9 { return [tr_probe_one(c, m, root_fd, s, t, now_ns) for s in list] }
+    std.tasks.par_map_dynamic(list, 4, { s => tr_probe_one(c, m, root_fd, s, t, now_ns) })
+}
+
+fn tr_change(r: TreeRow) -> TreeChange {
+    TreeChange {
+        path: r.file.path.clone()
+        fate: match r.fate {
+            .Added => .Added
+            .Gone => .Gone
+            .Changed | .Same => .Changed
+        }
+        file: r.file.clone()
+    }
+}
+
+fn tr_all_rows(m: Manifest) -> Vec<TreeRow> {
+    let bytes = m.map.view_of()
+    let owners = tr_owners(bytes, m.plan)
+    let out: Vec<TreeRow> = Vec.with_capacity(m.plan.files)
+    for i in 0..m.plan.files {
+        let row = tr_ordered(bytes, m.plan, i)
+        out.push(tr_row_in(bytes, m.plan, owners[row].to_u64(), row))
+    }
+    out
+}
+
+fn tr_check_new(now_ns: i64) -> TreeCheck {
+    TreeCheck {
+        same: true, shape: false, changes: [], unread: [], cost_ns: 0, stale: false, found: no_sweep(), moved: [], folders: []
+        watches: [], index: tree_no_stat(), index_sum: 0, at_ns: now_ns
+    }
+}
+
+fn tr_check_whole(c: Checkout, m: Manifest, now_ns: i64) -> TreeCheck needs { std.sys.Fs, std.tasks.Tasks, TreeKernel } fails { Refusal } {
+    let before = tr_all_rows(m)
+    let out = tr_check_new(now_ns)
+    out.found = sweep(c, before, now_ns)?
+    let k: u64 = 0
+    for r in out.found.rows {
+        while k < before.len() && before[k].file.path < r.file.path {
+            out.changes.push(tr_change(tr_gone(before[k].file.path, false)))
+            k += 1
+        }
+        if k < before.len() && before[k].file.path == r.file.path { k += 1 }
+        if !(r.fate is .Same) { out.changes.push(tr_change(r)) }
+    }
+    while k < before.len() {
+        out.changes.push(tr_change(tr_gone(before[k].file.path, false)))
+        k += 1
+    }
+    out.same = out.changes.len() == 0
+    out.shape = true
+    out.stale = true
+    out.unread = out.found.unread.clone()
+    out
+}
+
+fn tr_absent_paths(m: Manifest, diffed: bool, w: TrWork) -> Vec<str> {
+    if diffed { return [] }
+    let bytes = m.map.view_of()
+    let out: Vec<str> = []
+    let present: Set<u32> = Set.new()
+    for i in w.present { let _ = present.insert(i) }
+    for i in 0..m.plan.watches {
+        if present.contains(i.to_u32()) { continue }
+        let x = tr_watch_in(bytes, m.plan, i)
+        if x.kind == TREE_ABSENT { out.push(x.path.clone()) }
+    }
+    out
+}
+
+fn tr_rebuild(m: Manifest, k: TreeCheck, added: [TreeRow], absent: [str], w: TrWork) -> Sweep {
+    let bytes = m.map.view_of()
+    let p: view TrPlan = m.plan
+    let out = no_sweep()
+    let moved: Map<u32, u64> = Map.new()
+    for i in 0..k.moved.len() { moved.insert(k.moved[i].at, i) }
+    let owners = tr_owners(bytes, p)
+    out.rows.reserve(p.files + added.len())
+    for i in 0..p.files {
+        let row = tr_ordered(bytes, p, i)
+        if moved.get_view(row.to_u32()) is .Some(at) {
+            let now = k.moved[at].row
+            if !(now.fate is .Gone) { out.rows.push(now.clone()) }
+            continue
+        }
+        out.rows.push(tr_row_in(bytes, p, owners[row].to_u64(), row))
+    }
+    if added.len() > 0 {
+        for r in added { out.rows.push(r.clone()) }
+        out.rows.sort_by { a, b => a.file.path.cmp(b.file.path) }
+    }
+    let turned: Map<u32, u64> = Map.new()
+    for i in 0..k.folders.len() { turned.insert(k.folders[i].at, i) }
+    for f in w.lost_folders { turned.insert(f, k.folders.len()) }
+    for f in 0..p.folders {
+        if (bytes[p.folder_marks + f] & TREE_WALKED) == 0 { continue }
+        let at = turned.get(f.to_u32()) ?? NONE.to_u64()
+        if at == NONE.to_u64() {
+            out.folders.push(tr_folder_in(bytes, p, f))
+        } else if at < k.folders.len() {
+            out.folders.push(k.folders[at].folder.clone())
+        }
+    }
+    for f in w.new_folders { out.folders.push(f.clone()) }
+    out.folders.sort_by { a, b => a.path.cmp(b.path) }
+    let restated: Map<u32, u64> = Map.new()
+    for i in 0..k.watches.len() { restated.insert(k.watches[i].at, i) }
+    for i in 0..p.watches {
+        let x = tr_watch_in(bytes, p, i)
+        if x.kind == TREE_ABSENT { continue }
+        if restated.get_view(i.to_u32()) is .Some(at) { x.stat = k.watches[at].stat }
+        out.watches.push(x)
+    }
+    for x in w.new_watches { out.watches.push(x.clone()) }
+    for a in absent { out.watches.push(tr_absent(a)) }
+    out.unread = k.unread.clone()
+    out.index = k.index
+    out.index_sum = k.index_sum
+    out.at_ns = k.at_ns
+    out
+}
+
+fn tr_row_stale(m: Manifest, x: TrMoved) -> bool {
+    let bytes = m.map.view_of()
+    let old = tr_row_in(bytes, m.plan, tr_folder_of_row(bytes, m.plan, x.at.to_u64()), x.at.to_u64())
+    !(x.row.fate is .Same) || old.marks != x.row.marks || old.file.size != x.row.file.size || old.file.mtime_ns != x.row.file.mtime_ns
+        || old.ctime_ns != x.row.ctime_ns || old.file.inode != x.row.file.inode || old.file.oid != x.row.file.oid
+}
+
+fn tr_folder_stale(m: Manifest, x: TrMovedFolder, now_ns: i64) -> bool {
+    let old = tr_folder_in(m.map.view_of(), m.plan, x.at.to_u64())
+    tr_folder_moved(old, x.folder.stat) || old.sum != x.folder.sum || ((old.marks & TREE_SETTLED) == 0 && tree_settled(x.folder.stat, now_ns))
+}
+
+fn tr_unread_now(m: Manifest, moved: [TrMoved]) -> Vec<str> {
+    let out: Vec<str> = []
+    let told: Set<str> = Set.new()
+    for x in moved { let _ = told.insert(x.row.file.path.clone()) }
+    for u in manifest_unread(m) { if !told.contains(u) { out.push(u.clone()) } }
+    for x in moved { if (x.row.marks & TREE_UNREAD) != 0 { out.push(x.row.file.path.clone()) } }
+    out
+}
+
+fn tr_work_new(root_fd: i32) -> TrWork {
+    TrWork {
+        root_fd: root_fd, owners: [], lost_folders: [], folders: [], watches: [], present: [], appeared: []
+        seen: [], fresh: [], new_folders: [], new_watches: [], headless: false, ruled: Set.new()
+    }
+}
+
+fn tr_check_parts(c: Checkout, m: Manifest, root_fd: i32, now_ns: i64, scope: Option<Vec<u32>>) -> Option<TreeCheck> needs { std.sys.Fs, std.tasks.Tasks, TreeKernel } {
+    let bytes = m.map.view_of()
+    let w = tr_work_new(root_fd)
+    let out = tr_check_new(now_ns)
+    let old_index = tr_stat_in(bytes, 72)
+    let old_sum = std.bytes.load_u64_le(bytes, 112)
+    let t = co_untracked()
+    out.index = if c.git_dir.len() > 0 { co_look_followed(co_index_path(c)) } else { tree_no_stat() }
+    out.index_sum = old_sum
+    if !tr_index_calm(bytes, old_index, out.index) {
+        t = co_tracked(c)
+        if t.broken || t.unread.len() > 0 || m.plan.unread > 0 { return .None }
+        out.stale = t.stat != old_index || tree_settled(t.stat, now_ns)
+        out.index = t.stat
+        out.index_sum = t.sum
+    }
+    if !tr_check_watches(m, mut w) { return .None }
+    let odd = if scope is .Some(folders) {
+        tr_look_dirty(bytes, m.plan, root_fd, folders)
+    } else { tr_look_spans(bytes, m.plan, root_fd, tr_spans(bytes, m.plan), TREE_WORKERS) }
+    for x in odd.rows { if x.look is .Denied { return .None } }
+    let room: Vec<u8> = []
+    for x in odd.folders { if !tr_check_folder(c, m, x, mut w, mut room) { return .None } }
+    for f in w.lost_folders {
+        if tr_look(root_fd, tr_folder_path(bytes, m.plan, f.to_u64())) is .Seen(st) && st.kind == TREE_FOLDER { return .None }
+    }
+    let diffed = out.index_sum != old_sum
+    if diffed {
+        w.owners = tr_owners(bytes, m.plan)
+        tr_diff_index(m, t, mut w)
+    } else {
+        for a in w.appeared { w.fresh.push(CoSeen { path: a.clone(), entry: NONE, old: NONE, tracked: true, walked: false }) }
+    }
+    let known = tr_known_rows(m, odd.rows, t, mut w)
+    let fresh = tr_gather(std.mem.take(mut w.fresh))
+    let absent = tr_absent_paths(m, diffed, w)
+    let kept_absent = absent.len()
+    let gone: u64 = 0
+    let probed = tr_probe_many(c, m, root_fd, known, t, now_ns)
+    for i in 0..known.len() {
+        let r = probed[i].clone()
+        if r.fate is .Gone {
+            if (r.marks & TREE_UNREAD) != 0 { return .None }
+            if known[i].tracked { absent.push(r.file.path.clone()) }
+            gone += 1
+        }
+        if !(r.fate is .Same) { out.changes.push(tr_change(r)) }
+        out.moved.push(TrMoved { at: known[i].old, row: r })
+    }
+    let added: Vec<TreeRow> = []
+    let found = tr_probe_many(c, m, root_fd, fresh, t, now_ns)
+    for i in 0..fresh.len() {
+        let r = found[i].clone()
+        if (r.marks & TREE_UNREAD) != 0 { return .None }
+        if r.fate is .Gone {
+            if fresh[i].tracked { absent.push(r.file.path.clone()) }
+            continue
+        }
+        out.changes.push(tr_change(r))
+        added.push(r)
+    }
+    out.folders = std.mem.take(mut w.folders)
+    out.watches = std.mem.take(mut w.watches)
+    out.unread = tr_unread_now(m, out.moved)
+    out.same = out.changes.len() == 0
+    out.changes.sort_by { a, b => a.path.cmp(b.path) }
+    out.shape = added.len() > 0 || gone > 0 || w.lost_folders.len() > 0 || w.new_folders.len() > 0 || w.new_watches.len() > 0
+        || w.present.len() > 0 || diffed || absent.len() != kept_absent
+    for x in out.moved { if tr_row_stale(m, x) { out.stale = true } }
+    for x in out.folders { if tr_folder_stale(m, x, now_ns) { out.stale = true } }
+    for x in out.watches {
+        if tr_watch_in(bytes, m.plan, x.at.to_u64()).stat != x.stat || tree_settled(x.stat, now_ns) { out.stale = true }
+    }
+    if out.shape {
+        out.stale = true
+        out.found = tr_rebuild(m, out, added, absent, w)
+    }
+    .Some(out)
+}
+
+fn check_tree(c: Checkout, m: Manifest, now_ns: i64, scope: Option<Vec<u32>>) -> TreeCheck needs { std.sys.Fs, std.tasks.Tasks, TreeKernel } fails { Refusal } {
+    let started = std.perf.now_ns()
+    let root_fd = tr_open_root(c.root) catch {
+        std.os.Errno { code } => fail if tr_lost(code) is .Missing { Refusal.NotFound } else { Refusal.NotReadable }
+    }
+    let parts = tr_check_parts(c, m, root_fd, now_ns, scope)
+    tr_shut(root_fd)
+    let out = match move parts {
+        .Some(k) => k
+        .None => tr_check_whole(c, m, now_ns)?
+    }
+    out.cost_ns = (std.perf.now_ns() - started).to_i64()
+    out
+}
+
+pub fn tree_after(m: Manifest, k: TreeCheck) -> Sweep {
+    if k.shape { k.found.clone() } else { tr_rebuild(m, k, [], tr_absent_paths(m, false, tr_work_new(-1)), tr_work_new(-1)) }
+}
+
+fn tr_learned(mut r: TreeRow, files: Map<str, SourceFile>) {
+    if files.get_view(r.file.path) is .Some(f) {
+        r.file.oid = f.oid.clone()
+        r.file.language = f.language
+        r.file.unreadable = f.unreadable.clone()
+    }
+}
+
+fn tr_mark_unread(mut r: TreeRow, unread: Set<str>) {
+    if unread.contains(r.file.path) { r.marks |= TREE_UNREAD } else { r.marks &= 239 }
+}
+
+pub fn patch_manifest(c: Checkout, m: Manifest, k: TreeCheck, learned: [SourceFile], unread: [str], base_id: u64, overlay_id: u64) -> Vec<u8> {
+    let files: Map<str, SourceFile> = Map.new()
+    for f in learned { files.insert(f.path.clone(), f.clone()) }
+    let bad: Set<str> = Set.new()
+    for u in unread { let _ = bad.insert(u.clone()) }
+    if k.shape || unread != manifest_unread(m).view_of() {
+        let found = tree_after(m, k)
+        for r in mut found.rows {
+            tr_learned(mut r, files)
+            tr_mark_unread(mut r, bad)
+        }
+        return encode_manifest(c, found, unread, base_id, overlay_id)
+    }
+    let p: view TrPlan = m.plan
+    let out = std.bytes.Bytes.with_capacity(p.end + 256)
+    out.push_bytes(m.map.view_of())
+    let pool = TrPool { bytes: move out }
+    for x in k.moved {
+        let row = x.row.clone()
+        tr_learned(mut row, files)
+        tr_mark_unread(mut row, bad)
+        let at = x.at.to_u64()
+        let reason = tr_u32(m.map.view_of(), p.reason, at).to_u32()
+        if tr_text(m.map.view_of(), p, reason.to_u64()) != row.file.unreadable {
+            reason = if row.file.unreadable.len() == 0 { 0 } else { tr_pool_add(mut pool, row.file.unreadable) - p.names.to_u32() }
+        }
+        tr_put_row(mut pool.bytes, p, at, row, reason)
+    }
+    for x in k.folders { tr_put_folder(mut pool.bytes, p, x.at.to_u64(), x.folder, k.at_ns) }
+    for x in k.watches {
+        let at = p.watch + x.at.to_u64() * TREE_WATCH_ROW
+        tr_put_stat(mut pool.bytes, at, x.stat.kind.to_u32() | (TREE_RULES.to_u32() << 8), x.stat)
+    }
+    pool.bytes.put_u64_le(64, pool.bytes.len() - p.names)
+    tr_put_head(mut pool.bytes, base_id, overlay_id, k.at_ns, k.index, k.index_sum)
+    tr_sealed(mut pool.bytes)
+    pool.bytes.into_vec()
+}

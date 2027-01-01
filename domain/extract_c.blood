@@ -1,0 +1,654 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum CTag {
+    Other
+    Include
+    Define
+    DefineCall
+    MacroParams
+    Fn
+    Decl
+    TypeDef
+    Struct
+    Enum
+    Enumerator
+    Field
+    Param
+    Rest
+    Body
+    For
+    Call
+    Dot
+    Wrapped
+    Name
+    TypeName
+    FieldName
+    Primitive
+    MacroType
+    Init
+    Pointed
+    Called
+    Grouped
+    Storage
+    TypeBox
+    Literal
+    Text
+    Comment
+    Attribute
+    Sizeof
+}
+
+const C_KINDS: [(str, CTag); 44] = [
+    ("preproc_include", CTag.Include)
+    ("preproc_def", CTag.Define)
+    ("preproc_function_def", CTag.DefineCall)
+    ("preproc_params", CTag.MacroParams)
+    ("function_definition", CTag.Fn)
+    ("declaration", CTag.Decl)
+    ("type_definition", CTag.TypeDef)
+    ("struct_specifier", CTag.Struct)
+    ("union_specifier", CTag.Struct)
+    ("enum_specifier", CTag.Enum)
+    ("enumerator", CTag.Enumerator)
+    ("field_declaration", CTag.Field)
+    ("parameter_declaration", CTag.Param)
+    ("variadic_parameter", CTag.Rest)
+    ("compound_statement", CTag.Body)
+    ("for_statement", CTag.For)
+    ("call_expression", CTag.Call)
+    ("field_expression", CTag.Dot)
+    ("parenthesized_expression", CTag.Wrapped)
+    ("pointer_expression", CTag.Wrapped)
+    ("identifier", CTag.Name)
+    ("type_identifier", CTag.TypeName)
+    ("field_identifier", CTag.FieldName)
+    ("primitive_type", CTag.Primitive)
+    ("sized_type_specifier", CTag.Primitive)
+    ("macro_type_specifier", CTag.MacroType)
+    ("init_declarator", CTag.Init)
+    ("pointer_declarator", CTag.Pointed)
+    ("array_declarator", CTag.Pointed)
+    ("function_declarator", CTag.Called)
+    ("parenthesized_declarator", CTag.Grouped)
+    ("attributed_declarator", CTag.Grouped)
+    ("storage_class_specifier", CTag.Storage)
+    ("type_descriptor", CTag.TypeBox)
+    ("compound_literal_expression", CTag.Literal)
+    ("string_literal", CTag.Text)
+    ("concatenated_string", CTag.Text)
+    ("comment", CTag.Comment)
+    ("attribute", CTag.Attribute)
+    ("attribute_specifier", CTag.Attribute)
+    ("ms_declspec_modifier", CTag.Attribute)
+    ("alignas_qualifier", CTag.Attribute)
+    ("system_lib_string", CTag.Other)
+    ("sizeof_expression", CTag.Sizeof)
+]
+
+struct CLang {
+    tags: Vec<CTag>
+    names: Vec<u16>
+    f_name: u16
+    f_type: u16
+    f_body: u16
+    f_declarator: u16
+    f_function: u16
+    f_arguments: u16
+    f_argument: u16
+    f_field: u16
+    f_path: u16
+    f_value: u16
+    f_parameters: u16
+}
+
+struct CSeen {
+    functions: Map<str, bool>
+    bodies: Map<str, bool>
+    given: Map<u32, str>
+}
+
+@derive(Copy)
+struct CDeclared {
+    name: u32
+    parameters: u32
+    callable: bool
+}
+
+fn c_lang(g: Grammar) -> CLang {
+    CLang {
+        tags: rs_tag_table(g, C_KINDS, CTag.Other)
+        names: [kind_of(g, "identifier"), kind_of(g, "field_identifier"), kind_of(g, "type_identifier"), kind_of(g, "statement_identifier")]
+        f_name: field_of(g, "name")
+        f_type: field_of(g, "type")
+        f_body: field_of(g, "body")
+        f_declarator: field_of(g, "declarator")
+        f_function: field_of(g, "function")
+        f_arguments: field_of(g, "arguments")
+        f_argument: field_of(g, "argument")
+        f_field: field_of(g, "field")
+        f_path: field_of(g, "path")
+        f_value: field_of(g, "value")
+        f_parameters: field_of(g, "parameters")
+    }
+}
+
+fn c_tag(l: CLang, kind: u16) -> CTag { if kind.to_u64() < l.tags.len() { l.tags[kind.to_u64()] } else { .Other } }
+
+fn c_tag_at(l: CLang, t: SyntaxTree, at: u32) -> CTag {
+    if at == NONE { .Other } else { c_tag(l, t.nodes[at.to_u64()].kind) }
+}
+
+fn c_declared(l: CLang, t: SyntaxTree, start: u32) -> CDeclared {
+    let at = start
+    let callable = false
+    let parameters = NONE
+    while at != NONE {
+        let tag = c_tag_at(l, t, at)
+        if tag is .Name | .TypeName | .FieldName { return CDeclared { name: at, parameters: parameters, callable: callable } }
+        let inner = field_child(t, at, l.f_declarator)
+        if tag == .Called {
+            callable = true
+            parameters = field_child(t, at, l.f_parameters)
+        } else if tag == .Pointed {
+            callable = false
+        } else if tag == .Grouped {
+            if inner == NONE {
+                inner = first_named_child(t, at)
+                while inner != NONE && c_tag_at(l, t, inner) == .Other { inner = t.nodes[inner.to_u64()].next }
+            }
+        } else if tag != .Init {
+            break
+        }
+        at = inner
+    }
+    CDeclared { name: NONE, parameters: NONE, callable: false }
+}
+
+fn c_type_name(l: CLang, t: SyntaxTree, src: [u8], at: u32) -> str {
+    match c_tag_at(l, t, at) {
+        .TypeName => rs_text_at(t, src, at)
+        .Primitive => {
+            let name = collapse_space(node_text(src, t.nodes[at.to_u64()]), 80)
+            if name == "void" { "" } else { name }
+        }
+        .Struct | .Enum | .MacroType => rs_text_at(t, src, field_child(t, at, l.f_name))
+        _ => ""
+    }
+}
+
+fn c_kept_type(l: CLang, t: SyntaxTree, src: [u8], at: u32) -> str {
+    let kind = field_child(t, at, l.f_type)
+    if kind == NONE { return "" }
+    let next = t.nodes[kind.to_u64()].next
+    if c_tag_at(l, t, kind) == .TypeName && next != NONE && t.nodes[next.to_u64()].broken {
+        let word = first_named_child(t, next)
+        if c_tag_at(l, t, word) == .Name {
+            let name = rs_text_at(t, src, word)
+            return if name == "void" { "" } else { name }
+        }
+    }
+    c_type_name(l, t, src, kind)
+}
+
+fn c_origin(d: CDeclared, kind: str) -> RsOrigin { if d.parameters == NONE { rs_typed(kind) } else { rs_unknown() } }
+
+fn c_reserved(name: str) -> bool { rs_one_of(name, ["void", "int", "char", "long", "short", "unsigned", "signed", "float", "double", "const"]) }
+
+fn c_pointed(l: CLang, t: SyntaxTree, d: CDeclared) -> u32 {
+    if d.parameters == NONE { return NONE }
+    let c = t.nodes[d.parameters.to_u64()].child
+    while c != NONE && c_tag_at(l, t, c) != .Param { c = t.nodes[c.to_u64()].next }
+    if c == NONE { return NONE }
+    let kind = field_child(t, c, l.f_type)
+    if c_tag_at(l, t, kind) == .TypeName { kind } else { NONE }
+}
+
+fn c_is_static(l: CLang, t: SyntaxTree, src: [u8], at: u32) -> bool {
+    let c = t.nodes[at.to_u64()].child
+    let fixed = false
+    let inline = false
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if c_tag(l, n.kind) == .Storage {
+            let word = node_str(src, n)
+            if word == "static" { fixed = true }
+            if rs_holds(node_text(src, n), "inline") { inline = true }
+        }
+        c = n.next
+    }
+    fixed && !inline
+}
+
+fn c_count(l: CLang, t: SyntaxTree, src: [u8], list: u32) -> (u16, u16) {
+    if list == NONE { return (0, ANY_ARGS) }
+    let count: u32 = 0
+    let open = false
+    let empty = false
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        let tag = c_tag(l, n.kind)
+        if tag == .Rest || rs_is_text(src, n, "...") {
+            open = true
+        } else if tag is .Param | .Name {
+            count += 1
+            if count == 1 && rs_is_text(src, n, "void") { empty = true }
+        }
+        c = n.next
+    }
+    if count == 1 && empty { return (0, 0) }
+    let least: u16 = if count > 60000 { 60000 } else { count.to_u16() }
+    (least, if open { ANY_ARGS } else { least })
+}
+
+fn c_function(mut b: RsBook, l: CLang, t: SyntaxTree, src: [u8], at: u32, d: CDeclared, owner: u32, shown: bool) -> u32 {
+    let body = field_child(t, at, l.f_body)
+    let id = rs_add(mut b, t, src, at, RsItem {
+        kind: .Function
+        name: rs_text_at(t, src, d.name)
+        owner: owner
+        body: body
+        exported: shown
+    })
+    let (least, most) = c_count(l, t, src, d.parameters)
+    let returns = c_kept_type(l, t, src, at)
+    b.out.symbols[id.to_u64()].min_args = least
+    b.out.symbols[id.to_u64()].max_args = if most == 0 && d.parameters != NONE && first_named_child(t, d.parameters) == NONE { ANY_ARGS } else { most }
+    b.out.symbols[id.to_u64()].returns = returns
+    rs_print(mut b, t, src, id, body, l.names)
+    id
+}
+
+fn c_item(mut b: RsBook, t: SyntaxTree, src: [u8], at: u32, kind: SymbolKind, name: str, owner: u32, body: u32) -> u32 {
+    rs_add(mut b, t, src, at, RsItem { kind: kind, name: name.clone(), owner: owner, body: body, exported: true })
+}
+
+fn c_in_function(b: RsBook, owner: u32) -> bool { b.out.symbols[owner.to_u64()].kind == .Function }
+
+fn c_unfinished(t: SyntaxTree, at: u32) -> bool {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.broken && n.start == n.end && n.next == NONE { return true }
+        c = n.next
+    }
+    false
+}
+
+fn c_declaration(mut b: RsBook, mut seen: CSeen, l: CLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let n = t.nodes[at.to_u64()]
+    let inside = c_in_function(b, owner)
+    let kind = c_kept_type(l, t, src, at)
+    let fixed = c_is_static(l, t, src, at)
+    let broken = c_unfinished(t, at)
+    let c = n.child
+    let first = true
+    while c != NONE {
+        let k = t.nodes[c.to_u64()]
+        if k.field == l.f_declarator && k.named {
+            let d = c_declared(l, t, c)
+            if d.callable && c_reserved(rs_text_at(t, src, d.name)) {
+                let real = c_pointed(l, t, d)
+                if real != NONE { seen.given.insert(real, "") }
+                d = CDeclared { name: real, parameters: NONE, callable: false }
+            }
+            if d.name != NONE && (d.callable || !broken) {
+                let name = rs_text_at(t, src, d.name)
+                let line = t.nodes[d.name.to_u64()].line
+                if d.callable {
+                    if !inside && !seen.functions.contains(name) {
+                        seen.functions.insert(name.clone(), false)
+                        let id = c_function(mut b, l, t, src, at, d, owner, false)
+                        if first { b.scope[at.to_u64()] = id }
+                    }
+                } else if inside {
+                    rs_cover(mut b.locals, name, k.start, b.limit[at.to_u64()])
+                    rs_bind(mut b, owner, name, c_origin(d, kind), line)
+                } else {
+                    let id = c_item(mut b, t, src, at, .Variable, name, owner, NONE)
+                    b.out.symbols[id.to_u64()].exported = !fixed
+                    rs_bind(mut b, owner, name, c_origin(d, kind), line)
+                    if first { b.scope[at.to_u64()] = id }
+                }
+                first = false
+            }
+        }
+        c = k.next
+    }
+    if !inside { b.limit[at.to_u64()] = n.end }
+}
+
+fn c_typedef(mut b: RsBook, mut seen: CSeen, l: CLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let spec = field_child(t, at, l.f_type)
+    let tag = if spec == NONE { NONE } else { field_child(t, spec, l.f_name) }
+    let body = if spec == NONE { NONE } else { field_child(t, spec, l.f_body) }
+    let known = rs_text_at(t, src, tag)
+    let titled = c_tag_at(l, t, spec) is .Struct | .Enum
+    let c = t.nodes[at.to_u64()].child
+    let first = true
+    while c != NONE {
+        let k = t.nodes[c.to_u64()]
+        if k.field == l.f_declarator && k.named {
+            let d = c_declared(l, t, c)
+            if d.name != NONE {
+                let name = rs_text_at(t, src, d.name)
+                if titled && body != NONE && tag == NONE && first {
+                    seen.given.insert(spec, name.clone())
+                } else if !(titled && known == name && (body != NONE || seen.bodies.contains(name))) {
+                    let id = c_item(mut b, t, src, at, .Alias, name, owner, NONE)
+                    if body == NONE && first { b.scope[at.to_u64()] = id }
+                }
+                first = false
+            }
+        }
+        c = k.next
+    }
+    b.limit[at.to_u64()] = t.nodes[at.to_u64()].end
+}
+
+fn c_boxed(l: CLang, t: SyntaxTree, n: SyntaxNode) -> RefKind {
+    if c_tag_at(l, t, n.parent) == .TypeBox && c_tag_at(l, t, t.nodes[n.parent.to_u64()].parent) == .Literal { .Construct } else { .TypeUse }
+}
+
+fn c_operand(l: CLang, t: SyntaxTree, src: [u8], args: u32) -> str {
+    if args == NONE { return "" }
+    let c = t.nodes[args.to_u64()].child
+    let first = NONE
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if c_tag(l, n.kind) == .Text { return collapse_space(rs_quoted(node_text(src, n)), 80) }
+        if n.named && first == NONE { first = c }
+        c = n.next
+    }
+    if first == NONE { "" } else { collapse_space(node_text(src, t.nodes[first.to_u64()]), 80) }
+}
+
+fn c_action(name: str, written: [u8]) -> Action {
+    if name == "fopen" || name == "freopen" || name == "fdopen" {
+        let last = written.len()
+        while last > 0 && written[last - 1] != ',' { last -= 1 }
+        let mode = written[last..]
+        return if rs_holds(mode, "w") || rs_holds(mode, "a") || rs_holds(mode, "+") { .Writes } else { .Reads }
+    }
+    if name == "open" || name == "openat" {
+        return if rs_holds(written, "O_WRONLY") || rs_holds(written, "O_RDWR") || rs_holds(written, "O_CREAT") { .Writes } else { .Reads }
+    }
+    if rs_one_of(name, ["fread", "fgets", "fgetc", "getline", "fscanf", "read", "pread", "opendir", "readdir", "stat", "lstat", "fstat", "access", "mmap", "readlink", "realpath"]) { return .Reads }
+    if rs_one_of(name, ["fwrite", "fputs", "fputc", "write", "pwrite", "rename", "mkdir", "ftruncate", "truncate", "symlink", "link", "chmod", "mkstemp"]) { return .Writes }
+    if rs_one_of(name, ["unlink", "unlinkat", "remove", "rmdir"]) { return .Deletes }
+    if rs_one_of(name, ["system", "popen", "fork", "vfork", "exec", "execl", "execlp", "execle", "execv", "execvp", "execvpe", "execve", "posix_spawn", "posix_spawnp"]) { return .Spawns }
+    if rs_one_of(name, ["socket", "connect", "send", "sendto", "sendmsg", "sendfile"]) { return .Sends }
+    .Nothing
+}
+
+fn c_call(mut b: RsBook, seen: CSeen, l: CLang, t: SyntaxTree, src: [u8], at: u32, owner: u32) {
+    let args = field_child(t, at, l.f_arguments)
+    let count: u32 = 0
+    if args != NONE {
+        let c = t.nodes[args.to_u64()].child
+        while c != NONE {
+            let n = t.nodes[c.to_u64()]
+            if n.named && c_tag(l, n.kind) != .Comment { count += 1 }
+            c = n.next
+        }
+    }
+    let written: u16 = if args == NONE || count > 60000 { ANY_ARGS } else { count.to_u16() }
+    let f = field_child(t, at, l.f_function)
+    for _ in 0..8 { if c_tag_at(l, t, f) == .Wrapped { f = first_named_child(t, f) } }
+    let tag = c_tag_at(l, t, f)
+    if tag == .Dot {
+        let word = field_child(t, f, l.f_field)
+        if word == NONE { return }
+        let receiver = rs_path_at(t, src, field_child(t, f, l.f_argument))
+        rs_refer(mut b, .Call, rs_text_at(t, src, word), receiver, owner, t.nodes[word.to_u64()].line, written)
+    } else if tag == .Name {
+        let name = rs_text_at(t, src, f)
+        if rs_covered(b.locals, name, t.nodes[at.to_u64()].start) { return }
+        rs_refer(mut b, .Call, name, "", owner, t.nodes[f.to_u64()].line, written)
+        if seen.functions.get_view_str(name) is .Some(here) { if here { return } }
+        let action = c_action(name, if args == NONE { src[0..0] } else { node_text(src, t.nodes[args.to_u64()]) })
+        rs_act(mut b, action, c_operand(l, t, src, args))
+    }
+}
+
+fn c_macro_end(src: [u8], start: u32) -> u32 {
+    let i = start.to_u64()
+    while i < src.len() {
+        if src[i] == '/' && i + 1 < src.len() && src[i + 1] == '*' {
+            i += 2
+            while i + 1 < src.len() && !(src[i] == '*' && src[i + 1] == '/') { i += 1 }
+        }
+        if i < src.len() && (src[i] == '"' || src[i] == '\'') {
+            let quote = src[i]
+            let j = i + 1
+            while j < src.len() && src[j] != quote && src[j] != '\n' { j += if src[j] == '\\' && j + 1 < src.len() && src[j + 1] != '\n' { 2 } else { 1 } }
+            if j < src.len() && src[j] == quote { i = j }
+        }
+        if i < src.len() && src[i] == '\n' {
+            let back = if i > 0 && src[i - 1] == '\r' { i - 1 } else { i }
+            if back == 0 || src[back - 1] != '\\' { return i.to_u32() }
+        }
+        i += 1
+    }
+    src.len().to_u32()
+}
+
+fn c_macro_params(mut b: RsBook, src: [u8], first: u32, open: u32, stop: u32, id: u32) -> u32 {
+    let i = open.to_u64() + 1
+    let end = stop.to_u64()
+    let count: u32 = 0
+    let rest = false
+    while i < end && src[i] != ')' {
+        let from = i
+        while i < end && is_word_byte(src[i]) { i += 1 }
+        if i > from {
+            count += 1
+            rs_cover(mut b.locals, std.text.from_utf8_lossy(src[from..i]), first, stop)
+        } else {
+            if src[i] == '.' { rest = true }
+            i += 1
+        }
+    }
+    let least: u16 = if count > 60000 { 60000 } else { count.to_u16() }
+    b.out.symbols[id.to_u64()].min_args = least
+    b.out.symbols[id.to_u64()].max_args = if rest { ANY_ARGS } else { least }
+    if i < end { i.to_u32() + 1 } else { stop }
+}
+
+fn c_macro_shape(src: [u8], from: u32, to: u32) -> (u32, u32) {
+    let lines: u32 = 0
+    for x in src[from.to_u64()..to.to_u64()] { if x == '\n' { lines += 1 } }
+    (lines, to - from)
+}
+
+fn c_macro_body(mut b: RsBook, src: [u8], first: u32, from_byte: u32, to_byte: u32, first_line: u32, owner: u32) {
+    let raw = src[from_byte.to_u64()..to_byte.to_u64()]
+    let line = first_line + c_macro_shape(src, first, from_byte).0
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '\n' { line += 1 }
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < raw.len() && raw[i] != c && raw[i] != '\n' {
+                if raw[i] == '\\' && i + 1 < raw.len() && raw[i + 1] != '\n' { i += 1 }
+                i += 1
+            }
+            if i < raw.len() && raw[i] == c { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < raw.len() && raw[i + 1] == '/' { break }
+        if c == '/' && i + 1 < raw.len() && raw[i + 1] == '*' {
+            i += 2
+            while i + 1 < raw.len() && !(raw[i] == '*' && raw[i + 1] == '/') {
+                if raw[i] == '\n' { line += 1 }
+                i += 1
+            }
+            i += 2
+            continue
+        }
+        if !is_word_byte(c) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < raw.len() && is_word_byte(raw[i]) { i += 1 }
+        if c >= '0' && c <= '9' { continue }
+        let word = std.text.from_utf8_lossy(raw[from..i])
+        let next = i
+        while next < raw.len() && raw[next] == ' ' { next += 1 }
+        let calls = next < raw.len() && raw[next] == '('
+        let start = from
+        while start > 0 && from - start < 80 && (is_word_byte(raw[start - 1]) || raw[start - 1] == '.' || raw[start - 1] == '>' || (raw[start - 1] == '-' && raw[start] == '>')) { start -= 1 }
+        let receiver: str = ""
+        if from > 0 && (raw[from - 1] == '.' || (raw[from - 1] == '>' && from > 1 && raw[from - 2] == '-')) {
+            let cut = if raw[from - 1] == '.' { from - 1 } else { from - 2 }
+            receiver = if start < cut { rs_path_text(raw[start..cut]) } else { "?" }
+        }
+        if calls {
+            let plain = receiver.len() == 0
+            if plain && (rs_one_of(word, ["if", "while", "for", "switch", "sizeof", "return", "do", "else", "defined", "case", "void", "int", "char"]) || rs_covered(b.locals, word, first)) { continue }
+            rs_refer(mut b, .Call, word, receiver, owner, line, ANY_ARGS)
+        } else if receiver.len() == 0 && rs_shouts(word) && !rs_covered(b.locals, word, first) {
+            rs_refer(mut b, .ValueUse, word, "", owner, line, ANY_ARGS)
+        }
+    }
+}
+
+fn c_scan(l: CLang, t: SyntaxTree, src: [u8]) -> CSeen {
+    let seen = CSeen { functions: Map.new(), bodies: Map.new(), given: Map.new() }
+    for i in 0..t.nodes.len() {
+        let tag = c_tag(l, t.nodes[i].kind)
+        if tag == .Fn {
+            let d = c_declared(l, t, field_child(t, i.to_u32(), l.f_declarator))
+            if d.name != NONE { seen.functions.insert(rs_text_at(t, src, d.name), true) }
+        }
+        if (tag is .Struct | .Enum) && field_child(t, i.to_u32(), l.f_body) != NONE {
+            let name = field_child(t, i.to_u32(), l.f_name)
+            if name != NONE { seen.bodies.insert(rs_text_at(t, src, name), true) }
+        }
+    }
+    seen
+}
+
+fn c_include(mut b: RsBook, l: CLang, t: SyntaxTree, src: [u8], at: u32) -> u64 {
+    let path = field_child(t, at, l.f_path)
+    let text = rs_text_at(t, src, path)
+    if c_tag_at(l, t, path) == .Text { text = rs_quoted(std.bytes.of_str(text)) }
+    if text.len() > 0 {
+        b.out.imports.push(ImportFact { path: text, name: "", alias: "", line: t.nodes[at.to_u64()].line })
+    }
+    rs_after(t, at)
+}
+
+pub fn extract_c(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let l = c_lang(g)
+    let b = rs_book(.C, t, src)
+    let seen = c_scan(l, t, src)
+    let nested: u32 = 0
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        let (owner, limit) = rs_enter(mut b, n, at, 0)
+        i += 1
+        match c_tag(l, n.kind) {
+            .Other => ()
+            .Include => {
+                i = c_include(mut b, l, t, src, at)
+            }
+            .Define | .DefineCall => {
+                let calls = c_tag(l, n.kind) == .DefineCall
+                let id = c_item(mut b, t, src, at, if calls { .Function } else { .Constant }, rs_text_at(t, src, field_child(t, at, l.f_name)), owner, NONE)
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+                let stop = c_macro_end(src, n.start)
+                let shape = c_macro_shape(src, n.start, stop)
+                b.out.symbols[id.to_u64()].end_byte = stop
+                b.out.symbols[id.to_u64()].end_line = n.line + shape.0
+                b.out.symbols[id.to_u64()].signature = collapse_space(src[n.start.to_u64()..stop.to_u64()], 240)
+                let name = field_child(t, at, l.f_name)
+                let from = if name == NONE { stop } else { t.nodes[name.to_u64()].end }
+                if calls && from < stop && src[from.to_u64()] == '(' { from = c_macro_params(mut b, src, n.start, from, stop, id) }
+                if from < stop { c_macro_body(mut b, src, n.start, from, stop, n.line, id) }
+                i = rs_after(t, at)
+                while i < t.nodes.len() && t.nodes[i].start < stop { i += 1 }
+            }
+            .Fn => {
+                let d = c_declared(l, t, field_child(t, at, l.f_declarator))
+                if d.name != NONE {
+                    b.scope[at.to_u64()] = c_function(mut b, l, t, src, at, d, owner, !c_is_static(l, t, src, at))
+                    b.limit[at.to_u64()] = n.end
+                }
+            }
+            .Decl => { c_declaration(mut b, mut seen, l, t, src, at, owner) }
+            .TypeDef => { c_typedef(mut b, mut seen, l, t, src, at, owner) }
+            .Struct | .Enum => {
+                let own = field_child(t, at, l.f_name)
+                let body = field_child(t, at, l.f_body)
+                let name = if own != NONE { rs_text_at(t, src, own) } else { seen.given.lookup(at) ?? "" }
+                if name.len() == 0 { continue }
+                if body != NONE {
+                    b.scope[at.to_u64()] = c_item(mut b, t, src, at, if c_tag(l, n.kind) == .Enum { .Enum } else { .Struct }, name, owner, body)
+                } else if c_tag_at(l, t, n.parent) != .TypeDef || b.out.symbols[owner.to_u64()].name != name {
+                    rs_refer(mut b, c_boxed(l, t, n), name, "", owner, n.line, ANY_ARGS)
+                }
+            }
+            .Enumerator => {
+                b.scope[at.to_u64()] = c_item(mut b, t, src, at, .Constant, rs_text_at(t, src, field_child(t, at, l.f_name)), owner, NONE)
+            }
+            .Field => {
+                let kind = c_type_name(l, t, src, field_child(t, at, l.f_type))
+                let c = n.child
+                let first = true
+                while c != NONE {
+                    let k = t.nodes[c.to_u64()]
+                    if k.field == l.f_declarator && k.named {
+                        let d = c_declared(l, t, c)
+                        if d.name != NONE {
+                            let name = rs_text_at(t, src, d.name)
+                            let id = c_item(mut b, t, src, at, .Field, name, owner, NONE)
+                            rs_bind(mut b, owner, name, c_origin(d, kind), k.line)
+                            if first { b.scope[at.to_u64()] = id }
+                            first = false
+                        }
+                    }
+                    c = k.next
+                }
+            }
+            .Param => {
+                if n.start < nested { continue }
+                let d = c_declared(l, t, field_child(t, at, l.f_declarator))
+                if d.parameters != NONE { nested = n.end }
+                if d.name != NONE && c_in_function(b, owner) {
+                    let name = rs_text_at(t, src, d.name)
+                    rs_cover(mut b.locals, name, n.start, limit)
+                    rs_bind(mut b, owner, name, c_origin(d, c_type_name(l, t, src, field_child(t, at, l.f_type))), n.line)
+                }
+            }
+            .Attribute => { i = rs_after(t, at) }
+            .Body | .For => { b.limit[at.to_u64()] = n.end }
+            .Call => { c_call(mut b, seen, l, t, src, at, owner) }
+            .MacroType => {
+                rs_refer(mut b, .Call, rs_text_at(t, src, field_child(t, at, l.f_name)), "", owner, n.line, ANY_ARGS)
+            }
+            .TypeName => {
+                if n.field != l.f_name && n.field != l.f_declarator && c_tag_at(l, t, n.parent) != .Grouped && !seen.given.contains(at) {
+                    rs_refer(mut b, c_boxed(l, t, n), node_str(src, n), "", owner, n.line, ANY_ARGS)
+                }
+            }
+            .Name => {
+                let up = c_tag_at(l, t, n.parent)
+                if n.field == l.f_name || n.field == l.f_declarator || n.field == l.f_function || up is .Grouped | .Attribute { continue }
+                let name = node_str(src, n)
+                if c_reserved(name) || rs_covered(b.locals, name, n.start) { continue }
+                let sized = up == .Wrapped && c_tag_at(l, t, t.nodes[n.parent.to_u64()].parent) == .Sizeof && !b.bound.contains(name) && !rs_shouts(name)
+                rs_refer(mut b, if sized { .TypeUse } else { .ValueUse }, name, "", owner, n.line, ANY_ARGS)
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

@@ -1,0 +1,87 @@
+namespace veins
+
+const BATCH_USAGE: str = "ask find NAME -- impact NAME -- trace FROM TO -- pack NAME [--tokens N]"
+
+struct BatchQuestion {
+    verb: str
+    args: Args
+}
+
+fn batch_question(words: [str]) -> Option<BatchQuestion> {
+    if words.len() < 2 { return .None }
+    let verb = words[0]
+    let opts: Vec<str> = []
+    if verb == "find" || verb == "impact" { opts.push("limit") }
+    if verb == "impact" { opts.push("in") }
+    if verb == "pack" { opts.push("tokens") }
+    if !(verb == "find" || verb == "impact" || verb == "trace" || verb == "pack") { return .None }
+    let a = read_args(words[1..], [], opts)
+    if a.wrong.len() > 0 { return .None }
+    if verb == "trace" {
+        if a.words.len() != 2 { return .None }
+    } else if a.words.len() != 1 { return .None }
+    if (verb == "find" || verb == "pack") && lk_clean_name(a.words[0]).len() == 0 { return .None }
+    if verb == "pack" && number_of(a, "tokens", LK_TOKENS) < 50 { return .None }
+    .Some(BatchQuestion { verb: verb.clone(), args: move a })
+}
+
+fn batch_source_number(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { i += 1 }
+    if i > 0 && i < line.len() && line.byte(i) == ' ' { i } else { 0 }
+}
+
+pub fn cmd_ask(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let questions: Vec<BatchQuestion> = []
+    let segment: Vec<str> = []
+    for word in args {
+        if word == "--" {
+            let .Some(q) = batch_question(segment) else { return usage(BATCH_USAGE) }
+            questions.push(move q)
+            if questions.len() >= 64 { return usage(BATCH_USAGE) }
+            segment.clear()
+        } else { segment.push(word.clone()) }
+    }
+    let .Some(q) = batch_question(segment) else { return usage(BATCH_USAGE) }
+    questions.push(move q)
+    if questions.len() > 64 { return usage(BATCH_USAGE) }
+    let s = open_session(find_checkout(start)?)?
+    let out = answer_new()
+    let sources: Set<str> = Set.new()
+    for q in questions {
+        let a = q.args
+        let result: Result<Answer, Refusal> = if q.verb == "find" {
+            Result<Answer, Refusal>.Ok(lk_find(s, lk_clean_name(a.words[0]), list_limit(a), value_of(a, "limit").len() > 0, start))
+        } else if q.verb == "impact" {
+            Result<Answer, Refusal>.Ok(re_impact_of(s.graph, a.words[0], value_of(a, "in"), list_limit(a), value_of(a, "limit").len() > 0))
+        } else if q.verb == "trace" {
+            Result<Answer, Refusal>.Ok(re_trace(s.graph, a.words[0], a.words[1]))
+        } else {
+            let selector = if lk_pack_selector(a.words[0]) { a.words[0].clone() } else { lk_clean_name(a.words[0]) }
+            try lk_pack(s, selector, number_of(a, "tokens", LK_TOKENS))
+        }
+        let answer = match move result {
+            .Ok(answer) => answer
+            .Err(e) => {
+                close_session(move s)
+                fail e
+            }
+        }
+        out.lines.push("${q.verb} ${std.text.join(a.words, " ")} (status ${answer.status})")
+        let source = ""
+        if q.verb == "pack" && answer.status == 0 {
+            let selector = if lk_pack_selector(a.words[0]) { a.words[0].clone() } else { lk_clean_name(a.words[0]) }
+            let matches = lk_pack_matches(s, selector)
+            if matches.len() == 1 { source = file_row(s.graph, symbol_file(s.graph, matches[0].main)).path }
+        }
+        for line in answer.lines {
+            let digits = if source.len() > 0 { batch_source_number(line) } else { 0 }
+            if digits > 0 && !sources.insert("${std.json.encode(source)}:${line[0..digits]}") { continue }
+            out.lines.push(line.clone())
+        }
+        if answer.next.len() > 0 { out.lines.push("next: ${answer.next}") }
+        if answer.status > out.status { out.status = answer.status }
+    }
+    close_session(move s)
+    out
+}

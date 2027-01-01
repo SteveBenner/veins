@@ -1,0 +1,233 @@
+namespace veins
+
+const DOC_MAX_DEPTH: u64 = 1000
+
+@derive(Copy, Eq)
+enum DocEvent {
+    Open
+    Close
+    Text
+    End
+}
+
+@derive(Copy)
+struct DocSpan {
+    from: u64
+    to: u64
+}
+
+struct DocXml {
+    at: u64
+    span: DocSpan
+    attrs: DocSpan
+    verbatim: bool
+    closing: bool
+    rooted: bool
+    open: Vec<DocSpan>
+}
+
+fn doc_xml_new() -> DocXml {
+    let nowhere = DocSpan { from: 0, to: 0 }
+    DocXml { at: 0, span: nowhere, attrs: nowhere, verbatim: false, closing: false, rooted: false, open: [] }
+}
+
+fn doc_xml_bytes(move raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() < 2 { return raw }
+    let big = raw[0] == 0xFE && raw[1] == 0xFF
+    if !big && !(raw[0] == 0xFF && raw[1] == 0xFE) { return raw }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let high: u32 = 0
+    let i: u64 = 2
+    while i + 1 < raw.len() {
+        let a = raw[i].to_u32()
+        let b = raw[i + 1].to_u32()
+        let unit = if big { a * 256 + b } else { b * 256 + a }
+        i += 2
+        if unit >= 0xDC00 && unit < 0xE000 && high > 0 {
+            doc_push_scalar(mut out, 0x10000 + (high - 0xD800) * 1024 + (unit - 0xDC00))
+            high = 0
+            continue
+        }
+        if high > 0 { doc_push_scalar(mut out, 0xFFFD) }
+        high = 0
+        if unit >= 0xD800 && unit < 0xDC00 { high = unit } else { doc_push_scalar(mut out, unit) }
+    }
+    out.into_vec()
+}
+
+fn doc_push_scalar(mut out: std.bytes.Bytes, code: u32) {
+    let valid = code > 0 && code < 0x110000 && !(code >= 0xD800 && code < 0xE000)
+    let _ = out.push_scalar(if valid { code } else { 0xFFFD })
+}
+
+fn doc_xml_past(src: [u8], from: u64, mark: [u8]) -> u64 fails { DocFault } {
+    if from > src.len() { fail DocFault { why: "damaged xml" } }
+    let at = std.bytes.find(src, from, src.len(), mark)
+    if at == src.len() { fail DocFault { why: "damaged xml" } }
+    at + mark.len()
+}
+
+fn doc_xml_declaration(src: [u8], from: u64) -> u64 fails { DocFault } {
+    let depth: u64 = 0
+    let i = from
+    while i < src.len() {
+        let b = src[i]
+        if b == '"' || b == '\'' {
+            i = std.bytes.find_byte(src, i + 1, src.len(), b)
+        } else if src[i..].starts_with(b"<!--") {
+            i = doc_xml_past(src, i + 4, b"-->")? - 1
+        } else if b == '[' {
+            depth += 1
+        } else if b == ']' && depth > 0 {
+            depth -= 1
+        } else if b == '>' && depth == 0 {
+            return i + 1
+        }
+        i += 1
+    }
+    fail DocFault { why: "damaged xml" }
+}
+
+fn doc_xml_next(src: [u8], mut x: DocXml) -> DocEvent fails { DocFault } {
+    if x.closing {
+        x.closing = false
+        return .Close
+    }
+    while x.at < src.len() {
+        let from = x.at
+        if src[from] != '<' {
+            let end = std.bytes.find_byte(src, from, src.len(), '<')
+            x.span = DocSpan { from: from, to: end }
+            x.verbatim = false
+            x.at = end
+            return .Text
+        }
+        let rest = src[from..]
+        if rest.starts_with(b"<!--") {
+            x.at = doc_xml_past(src, from + 4, b"-->")?
+        } else if rest.starts_with(b"<![CDATA[") {
+            x.at = doc_xml_past(src, from + 9, b"]]>")?
+            x.span = DocSpan { from: from + 9, to: x.at - 3 }
+            x.verbatim = true
+            return .Text
+        } else if rest.starts_with(b"<?") {
+            x.at = doc_xml_past(src, from + 2, b"?>")?
+        } else if rest.starts_with(b"<!") {
+            x.at = doc_xml_declaration(src, from + 2)?
+        } else {
+            return doc_xml_tag(src, mut x)?
+        }
+    }
+    if !x.rooted || x.open.len() > 0 { fail DocFault { why: "damaged xml" } }
+    .End
+}
+
+fn doc_xml_tag(src: [u8], mut x: DocXml) -> DocEvent fails { DocFault } {
+    let ends = src[x.at..].starts_with(b"</")
+    let from = x.at + if ends { 2 } else { 1 }
+    let to = from
+    while to < src.len() && !doc_is_space(src[to]) && src[to] != '>' && src[to] != '/' && src[to] != '<' { to += 1 }
+    let end = to
+    while end < src.len() && src[end] != '>' {
+        end = std.bytes.find_byte3(src, end, src.len(), '>', '"', '\'')
+        if end < src.len() && src[end] != '>' {
+            end = std.bytes.find_byte(src, end + 1, src.len(), src[end])
+            if end < src.len() { end += 1 }
+        }
+    }
+    if end >= src.len() || to == from { fail DocFault { why: "damaged xml" } }
+    x.at = end + 1
+    let whole = DocSpan { from: from, to: to }
+    let colon = std.bytes.find_byte(src, from, to, ':')
+    x.span = if colon < to { DocSpan { from: colon + 1, to: to } } else { whole }
+    if ends {
+        if x.open.len() == 0 { fail DocFault { why: "damaged xml" } }
+        let top = x.open[x.open.len() - 1]
+        if !std.bytes.eq(src[top.from..top.to], src[from..to]) { fail DocFault { why: "damaged xml" } }
+        x.open.truncate(x.open.len() - 1)
+        return .Close
+    }
+    x.rooted = true
+    x.closing = src[end - 1] == '/'
+    x.attrs = DocSpan { from: to, to: if x.closing { end - 1 } else { end } }
+    if !x.closing {
+        if x.open.len() >= DOC_MAX_DEPTH { fail DocFault { why: "xml nested too deeply" } }
+        x.open.push(whole)
+    }
+    .Open
+}
+
+fn doc_xml_skip(src: [u8], mut x: DocXml) fails { DocFault } {
+    if x.closing {
+        x.closing = false
+        return
+    }
+    let depth = x.open.len()
+    while x.open.len() >= depth {
+        if doc_xml_next(src, mut x)? == .End { return }
+    }
+}
+
+fn doc_xml_text(src: [u8], x: DocXml, mut out: std.bytes.Bytes) {
+    let raw = src[x.span.from..x.span.to]
+    if x.verbatim { out.push_bytes(raw) } else { doc_xml_decode(raw, mut out) }
+}
+
+fn doc_xml_decode(raw: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let amp = std.bytes.find_byte(raw, i, raw.len(), '&')
+        out.push_bytes(raw[i..amp])
+        if amp == raw.len() { return }
+        let limit = std.num.min(raw.len(), amp + 14)
+        let end = std.bytes.find_byte(raw, amp, limit, ';')
+        i = amp + 1
+        if end < limit && doc_xml_entity(raw[amp + 1..end], mut out) { i = end + 1 } else { out.push_byte('&') }
+    }
+}
+
+fn doc_xml_entity(name: [u8], mut out: std.bytes.Bytes) -> bool {
+    if name.len() == 0 { return false }
+    if name[0] != '#' {
+        let plain: u8 = if name.eq(b"amp") { '&' } else if name.eq(b"lt") { '<' } else if name.eq(b"gt") { '>' }
+            else if name.eq(b"quot") { '"' } else if name.eq(b"apos") { '\'' } else { 0 }
+        if plain > 0 { out.push_byte(plain) }
+        return plain > 0
+    }
+    let hex = name.len() > 1 && (name[1] == 'x' || name[1] == 'X')
+    let digits = name[if hex { 2 } else { 1 }..]
+    if digits.len() == 0 { return false }
+    let code: u32 = 0
+    for b in digits {
+        let digit = doc_hex(b).to_u32()
+        if digit > 15 || (!hex && digit > 9) { return false }
+        code = std.num.min(0x110000u32, code * (if hex { 16 } else { 10 }) + digit)
+    }
+    doc_push_scalar(mut out, code)
+    true
+}
+
+fn doc_xml_is(src: [u8], x: DocXml, name: [u8]) -> bool { std.bytes.eq(src[x.span.from..x.span.to], name) }
+
+fn doc_xml_attr(src: [u8], x: DocXml, name: [u8], prefixed: bool) -> Option<str> {
+    let i = x.attrs.from
+    let end = x.attrs.to
+    while i < end {
+        while i < end && doc_is_space(src[i]) { i += 1 }
+        let from = i
+        while i < end && src[i] != '=' && !doc_is_space(src[i]) { i += 1 }
+        let to = i
+        i = std.bytes.find_byte2(src, i, end, '"', '\'')
+        if i == end { return .None }
+        let close = std.bytes.find_byte(src, i + 1, end, src[i])
+        let colon = std.bytes.find_byte(src, from, to, ':')
+        let local = if colon < to { colon + 1 } else { from }
+        if std.bytes.eq(src[local..to], name) && (!prefixed || colon < to) {
+            let out = std.bytes.Bytes.new()
+            doc_xml_decode(src[i + 1..close], mut out)
+            return .Some(std.text.from_utf8_lossy(out.view_of()))
+        }
+        i = std.num.min(end, close + 1)
+    }
+    .None
+}

@@ -1,0 +1,43 @@
+namespace veins
+
+pub fn cmd_repos(args: [str]) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Refusal } {
+    let given = read_args(args, [], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() > 0 { return usage("repos [--limit N]") }
+    let root = store_root()?
+    let names: Vec<str> = []
+    if re_real_folder("$root/graphs") {
+        let entries = std.sys.Fs.list("$root/graphs") catch { std.sys.IoError { .. } => fail Refusal.NotReadable }
+        for e in entries { if e.name.len() == 16 && re_is_hex(e.name) { names.push(e.name.clone()) } }
+    }
+    let now = std.sys.Clock.wall().ns
+    let rows: Vec<str> = []
+    let gone: Vec<str> = []
+    let odd: u64 = 0
+    let first = ""
+    for one in move std.tasks.par_map_dynamic(names, 1, { n => re_graph_file(root, n, now, false) }) {
+        if move one is .Some(g) {
+            match g.fate {
+                .Live => {
+                    rows.push("  ${g.root} ${re_bytes(g.bytes)}")
+                    if first.len() == 0 || g.root.cmp(first) is .Less { first = g.root.clone() }
+                }
+                .Gone => gone.push("  ${g.root} ${re_bytes(g.bytes)}")
+                .Damaged | .Foreign => odd += 1
+            }
+        }
+    }
+    rows.sort()
+    gone.sort()
+    let limit = list_limit(given)
+    let a = answer_new()
+    a.lines.push("${rows.len()} checkouts have a store in $root")
+    if rows.len() + gone.len() == 0 { a.status = 1 }
+    put_cut(mut a, rows, limit)
+    if gone.len() > 0 {
+        a.lines.push("the folder is gone, ${gone.len()}; veins size --clean removes these stores")
+        put_cut(mut a, gone, limit)
+    }
+    if odd > 0 { a.lines.push("${lk_count(odd, "store")} could not be read or belong to another version") }
+    if first.len() > 0 { a.next = "cd ${shell_word(first)} && veins status" }
+    a
+}

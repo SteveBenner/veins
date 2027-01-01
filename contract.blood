@@ -1,0 +1,310 @@
+namespace veins
+
+pub const NONE: u32 = 4294967295
+pub const ANY_ARGS: u16 = 65535
+pub const FACTS_VERSION: u32 = 4
+pub const GRAPH_VERSION: u32 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Language {
+    Unknown
+    Ruby
+    Rust
+    TypeScript
+    Tsx
+    JavaScript
+    Svelte
+    Python
+    Bash
+    Blood
+    C
+    Css
+    Html
+    Yaml
+    Toml
+    Json
+    Markdown
+    Text
+    Docx
+    Pptx
+    Xlsx
+    Pdf
+    Notebook
+    Go
+    Java
+    Cpp
+    Starlark
+    Lua
+    CSharp
+    Php
+    Kotlin
+    Swift
+}
+
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    File
+    Module
+    Class
+    Struct
+    Enum
+    Interface
+    Trait
+    Function
+    Method
+    Constant
+    Variable
+    Field
+    Alias
+    Section
+    Key
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefKind {
+    Call
+    Construct
+    Import
+    Inherit
+    TypeUse
+    ValueUse
+    Mention
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Nothing
+    Reads
+    Writes
+    Sends
+    Deletes
+    Spawns
+    Raises
+}
+
+@derive(Copy, Eq, Show)
+pub enum Certainty {
+    Proven
+    Inferred
+    Ambiguous
+}
+
+@derive(Eq)
+pub struct SymbolFact {
+    kind: SymbolKind
+    name: str
+    owner: u32
+    start_byte: u32
+    end_byte: u32
+    start_line: u32
+    end_line: u32
+    signature: str
+    returns: str
+    min_args: u16
+    max_args: u16
+    exported: bool
+    body_hash: u64
+    body_tokens: u32
+}
+
+@derive(Eq)
+pub struct RefFact {
+    kind: RefKind
+    name: str
+    receiver: str
+    owner: u32
+    line: u32
+    args: u16
+    action: Action
+    operand: str
+}
+
+@derive(Eq)
+pub struct ImportFact {
+    path: str
+    name: str
+    alias: str
+    line: u32
+}
+
+@derive(Eq)
+pub struct BindingFact {
+    owner: u32
+    name: str
+    type_name: str
+    from_call: str
+    from_receiver: str
+    line: u32
+}
+
+@derive(Eq)
+pub struct PassageFact {
+    symbol: u32
+    line: u32
+    text: str
+}
+
+@derive(Eq)
+pub struct Facts {
+    language: Language
+    lines: u32
+    parse_errors: u32
+    unreadable: str
+    symbols: Vec<SymbolFact>
+    property_arrows: Vec<u32>
+    callbacks: Vec<u32>
+    refs: Vec<RefFact>
+    imports: Vec<ImportFact>
+    bindings: Vec<BindingFact>
+    passages: Vec<PassageFact>
+}
+
+@derive(Eq)
+pub struct SourceFile {
+    path: str
+    oid: str
+    size: u64
+    mtime_ns: i64
+    inode: u64
+    language: Language
+    lines: u32
+    first_symbol: u32
+    symbol_count: u32
+    unreadable: str
+}
+
+@derive(Copy, Eq)
+pub enum Fate {
+    Changed
+    Added
+    Gone
+}
+
+pub struct TreeChange {
+    path: str
+    fate: Fate
+    file: SourceFile
+}
+
+@derive(Copy, Eq)
+pub struct Edge {
+    source: u32
+    target: u32
+    line: u32
+    kind: RefKind
+    action: Action
+    certainty: Certainty
+    args: u16
+}
+
+@derive(Eq)
+pub struct LooseRef {
+    source: u32
+    line: u32
+    kind: RefKind
+    args: u16
+    name: str
+    receiver: str
+    container: u32
+    certain: bool
+}
+
+@derive(Eq)
+pub struct ActionRow {
+    source: u32
+    line: u32
+    action: Action
+    name: str
+    operand: str
+}
+
+pub struct Linked {
+    qualified: Vec<str>
+    edges: Vec<Edge>
+    loose: Vec<LooseRef>
+    actions: Vec<ActionRow>
+}
+
+@derive(Eq)
+pub struct SymbolRow {
+    id: u32
+    file: u32
+    kind: SymbolKind
+    name: str
+    qualified: str
+    owner: u32
+    start_byte: u32
+    end_byte: u32
+    start_line: u32
+    end_line: u32
+    signature: str
+    returns: str
+    min_args: u16
+    max_args: u16
+    exported: bool
+    body_hash: u64
+    body_tokens: u32
+}
+
+@derive(Eq)
+pub struct Checkout {
+    name: str
+    root: str
+    git_dir: str
+    common_dir: str
+    branch: str
+    head: str
+}
+
+@derive(Eq)
+pub struct Answer {
+    lines: Vec<str>
+    next: str
+    status: u8
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    NotFound
+    Corrupt
+    WrongVersion
+    NotReadable
+    NotWritable
+    BadGit
+    TooLarge
+}
+
+pub fn loose_arity(language: Language) -> bool { language is .JavaScript | .Svelte | .Lua }
+
+pub fn facts_new(language: Language) -> Facts {
+    let f = Facts {
+        language: language
+        lines: 0
+        parse_errors: 0
+        unreadable: ""
+        symbols: []
+        property_arrows: []
+        callbacks: []
+        refs: []
+        imports: []
+        bindings: []
+        passages: []
+    }
+    f.symbols.push(SymbolFact {
+        kind: .File
+        name: ""
+        owner: NONE
+        start_byte: 0
+        end_byte: 0
+        start_line: 1
+        end_line: 1
+        signature: ""
+        returns: ""
+        min_args: 0
+        max_args: ANY_ARGS
+        exported: true
+        body_hash: 0
+        body_tokens: 0
+    })
+    f
+}

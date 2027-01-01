@@ -1,0 +1,580 @@
+namespace veins
+
+const RE_SIZE_USAGE: str = "size [--graph | --clean [CHECKOUT]] [--limit N]"
+const RE_CLEAN_HINT_BYTES: u64 = 100000000
+const RE_SETTLED_NS: i64 = 600000000000
+
+struct ReBulk {
+    name: str
+    bytes: u64
+    lines: u64
+    files: u64
+    symbols: u64
+}
+
+@derive(Copy)
+enum ReFate {
+    Live
+    Gone
+    Damaged
+    Foreign
+}
+
+struct ReGraphFile {
+    path: str
+    root: str
+    bytes: u64
+    settled: bool
+    fate: ReFate
+    uses: Vec<str>
+}
+
+struct ReFactsFile {
+    path: str
+    name: str
+    bytes: u64
+    settled: bool
+}
+
+struct ReStore {
+    torn: Vec<ReFactsFile>
+    graphs: Vec<ReGraphFile>
+    facts: Vec<ReFactsFile>
+    used: Set<str>
+    known: Set<str>
+}
+
+@derive(Copy)
+struct ReSum {
+    files: u64 = 0
+    bytes: u64 = 0
+}
+
+fn re_bytes(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let units = ["kB", "MB", "GB", "TB"]
+    let tenths = n / 100
+    let u: u64 = 0
+    while tenths >= 9995 && u < 3 {
+        tenths = tenths / 1000
+        u += 1
+    }
+    if tenths >= 100 { "${(tenths + 5) / 10} ${units[u]}" } else { "${tenths / 10}.${tenths % 10} ${units[u]}" }
+}
+
+fn re_number(n: u64) -> str {
+    let digits = "$n"
+    let out = std.bytes.Bytes.with_capacity(digits.len() + 8)
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push_byte(',') }
+        out.push_byte(digits.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn re_many(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "${re_number(n)} ${one}s" } }
+
+fn re_add_bulk(mut list: Vec<ReBulk>, mut at: Map<str, u64>, name: str, f: SourceFile) {
+    let i = at.get(name) ?? list.len()
+    if i == list.len() {
+        at.insert(name.clone(), i)
+        list.push(ReBulk { name: name.clone(), bytes: 0, lines: 0, files: 0, symbols: 0 })
+    }
+    list[i].bytes += f.size
+    list[i].lines += f.lines.to_u64()
+    list[i].files += 1
+    list[i].symbols += if f.symbol_count > 0 { f.symbol_count.to_u64() - 1 } else { 0 }
+}
+
+fn re_bulk_text(b: ReBulk) -> str {
+    let parts: Vec<str> = [re_bytes(b.bytes), re_many(b.files, "file")]
+    if b.lines > 0 { parts.push(re_many(b.lines, "line")) }
+    if b.symbols > 0 { parts.push(re_many(b.symbols, "symbol")) }
+    std.text.join(parts, ", ")
+}
+
+fn re_bulk_lines(mut list: Vec<ReBulk>) -> Vec<str> {
+    list.sort_by { a, b => if a.bytes != b.bytes { b.bytes.cmp(a.bytes) } else { a.name.cmp(b.name) } }
+    let out: Vec<str> = []
+    for b in list { out.push("  ${b.name} ${re_bulk_text(b)}") }
+    out
+}
+
+fn re_why_not_indexed(f: SourceFile) -> str {
+    if f.unreadable.len() > 0 { return f.unreadable.clone() }
+    if is_session_log(f.path) { return "session log" }
+    if f.size == 0 { return "empty" }
+    let name = std.path.file_name(f.path) ?? f.path.clone()
+    if co_is_lock(name) { return "lock file" }
+    if co_is_minified_name(name) { return "minified" }
+    let ext = co_extension(name)
+    if ext.len() == 0 { "no known type" } else { "no parser for .$ext" }
+}
+
+fn re_file_lines(files: [SourceFile]) -> Vec<str> {
+    let order: Vec<u64> = []
+    for i in 0..files.len() {
+        let low: u64 = 0
+        let high = order.len()
+        while low < high {
+            let middle = (low + high) / 2
+            let a = files[order[middle]]
+            let b = files[i]
+            if a.size > b.size || a.size == b.size && (a.path.cmp(b.path) is .Less) { low = middle + 1 } else { high = middle }
+        }
+        if low >= 10 { continue }
+        if order.len() < 10 { order.push(i) }
+        let j = order.len() - 1
+        while j > low {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[low] = i
+    }
+
+    let out: Vec<str> = []
+    for i in 0..std.num.min(order.len(), 10) {
+        let f = files[order[i]]
+        let lines = if f.lines > 0 { ", ${re_many(f.lines.to_u64(), "line")}" } else { "" }
+        out.push("  ${f.path} ${re_bytes(f.size)}$lines")
+    }
+    out
+}
+
+fn re_largest_source(files: [SourceFile]) -> str {
+    let best = ""
+    let most: u64 = 0
+    for f in files {
+        if f.symbol_count < 2 || f.size <= most || re_code_rank(f.language) != 2 || re_is_vendored(f.path) { continue }
+        most = f.size
+        best = f.path.clone()
+    }
+    best
+}
+
+fn re_is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    text.len() > 0
+}
+
+fn re_is_facts_name(folder: str, name: str) -> bool {
+    let parts = name.split("-")
+    if parts.len() != 3 || (parts[0].len() != 40 && parts[0].len() != 64) || !re_is_hex(parts[0]) { return false }
+    if folder.len() != 2 || !parts[0].starts_with(folder) { return false }
+    let language = parts[1].clone()
+    if language.len() == 0 || parts[2].len() == 0 || parts[2].len() > 9 { return false }
+    for i in 0..language.len() { if !is_word_byte(language.byte(i)) { return false } }
+    for i in 0..parts[2].len() { if parts[2].byte(i) < '0' || parts[2].byte(i) > '9' { return false } }
+    true
+}
+
+fn re_is_torn_name(name: str) -> bool { name.starts_with(".") && std.text.contains(name, ".blood-tmp-") }
+
+fn re_torn_in(base: str, now: i64) -> Vec<ReFactsFile> needs { std.sys.Fs } {
+    let out: Vec<ReFactsFile> = []
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if !re_is_torn_name(e.name) { continue }
+        let st = std.sys.Fs.lstat("$base/${e.name}") catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File) { continue }
+        out.push(ReFactsFile { path: "$base/${e.name}", name: e.name.clone(), bytes: st.len, settled: st.modified.ns < now - RE_SETTLED_NS })
+    }
+    out
+}
+
+fn re_real_folder(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+fn re_facts_in(root: str, folder: str, now: i64) -> Vec<ReFactsFile> needs { std.sys.Fs } {
+    let out: Vec<ReFactsFile> = []
+    let base = "$root/facts/$folder"
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if !re_is_facts_name(folder, e.name) { continue }
+        let path = "$base/${e.name}"
+        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File) { continue }
+        out.push(ReFactsFile { path: path, name: e.name.clone(), bytes: st.len, settled: st.modified.ns < now - RE_SETTLED_NS })
+    }
+    out
+}
+
+fn re_shard_stat(path: str) -> Option<TreeStat> needs { TreeKernel } {
+    let look = tr_look(std.os.AT_FDCWD, path)
+    if look is .Seen(st) {
+        if st.kind == TREE_FOLDER { return .Some(st) }
+    }
+    .None
+}
+
+fn re_shard_same(a: TreeStat, b: TreeStat) -> bool {
+    a.kind == b.kind && a.inode == b.inode && a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns
+}
+
+fn re_shard_read(root: str, folder: str, before: TreeStat) -> Option<Vec<ReFactsFile>> needs { std.sys.Fs, TreeKernel } {
+    let path = "$root/summaries/$folder"
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(info.kind is .File) || info.len < 56 || info.len > 16777216 { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) catch { std.sys.IoError { .. } => return .None }
+    let bytes = data.view_of()
+    let result: Option<Vec<ReFactsFile>> = .None
+    if bytes.len() >= 56 && bytes.len() <= 16777216 {
+        let count = std.bytes.load_u64_le(bytes, 40)
+        if std.bytes.load_u64_le(bytes, 0) == 0x315452414853 && std.bytes.load_u64_le(bytes, 8) == before.inode && std.bytes.load_u64_le(bytes, 16) == before.mtime_ns.to_u64() && std.bytes.load_u64_le(bytes, 24) == before.ctime_ns.to_u64() && std.bytes.load_u64_le(bytes, 32) == std.hash.xxh64(folder, 0) && count <= (bytes.len() - 56) / 12 && std.bytes.load_u64_le(bytes, 48) == std.hash.xxh64(bytes[56..], 0) {
+            let rows: Vec<ReFactsFile> = []
+            let at: u64 = 56
+            let valid = for i in 0..count {
+                if at + 12 > bytes.len() { break false }
+                let size = std.bytes.load_u64_le(bytes, at)
+                let len = std.bytes.load_u32_le(bytes, at + 8).to_u64()
+                at += 12
+                if len == 0 || len > 256 || len > bytes.len() - at { break false }
+                let name = std.text.from_utf8_lossy(bytes[at..at + len])
+                at += len
+                if name.len() != len || !re_is_facts_name(folder, name) { break false }
+                rows.push(ReFactsFile { path: "$root/facts/$folder/$name", name, bytes: size, settled: true })
+            } else { true }
+            if valid && at == bytes.len() {
+                if re_shard_stat("$root/facts/$folder") is .Some(after) {
+                    if re_shard_same(before, after) { result = .Some(move rows) }
+                }
+            }
+        }
+    }
+    result
+}
+
+fn re_shard_build(root: str, folder: str, before: TreeStat, now: i64) -> Option<Vec<ReFactsFile>> needs { std.sys.Fs, TreeKernel } {
+    let base = "$root/facts/$folder"
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return .None }
+    let rows: Vec<ReFactsFile> = []
+    let body = std.bytes.Bytes.with_capacity(4096)
+    for e in entries {
+        if !re_is_facts_name(folder, e.name) { continue }
+        let path = "$base/${e.name}"
+        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+        if !(st.kind is .File) { continue }
+        if e.name.len() > 256 || body.len() + 12 + e.name.len() > 16777160 { return .None }
+        body.push_u64_le(st.len)
+        body.push_u32_le(e.name.len().to_u32())
+        body.push_str(e.name)
+        rows.push(ReFactsFile { path, name: e.name.clone(), bytes: st.len, settled: st.modified.ns < now - RE_SETTLED_NS })
+    }
+    let .Some(after) = re_shard_stat(base) else { return .None }
+    if !re_shard_same(before, after) { return .None }
+    let out = std.bytes.Bytes.with_capacity(56 + body.len())
+    out.push_u64_le(0x315452414853)
+    out.push_u64_le(before.inode)
+    out.push_u64_le(before.mtime_ns.to_u64())
+    out.push_u64_le(before.ctime_ns.to_u64())
+    out.push_u64_le(std.hash.xxh64(folder, 0))
+    out.push_u64_le(rows.len())
+    out.push_u64_le(std.hash.xxh64(body.view_of(), 0))
+    out.push_bytes(body.view_of())
+    let _ = stored("$root/summaries/$folder", out.view_of())
+    .Some(move rows)
+}
+
+fn re_facts_cached(root: str, folder: str, now: i64) -> Vec<ReFactsFile> needs { std.sys.Fs, TreeKernel } {
+    if re_shard_stat("$root/facts/$folder") is .Some(before) {
+        if re_shard_read(root, folder, before) is .Some(rows) { return rows }
+        if re_shard_build(root, folder, before, now) is .Some(rows) { return rows }
+    }
+    re_facts_in(root, folder, now)
+}
+
+fn re_graph_file(root: str, name: str, now: i64, authoritative: bool) -> Option<ReGraphFile> needs { std.sys.Stdio, std.sys.Fs } {
+    let path = "$root/graphs/$name"
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) { return .None }
+    let out = ReGraphFile { path: path.clone(), root: "", bytes: st.len, settled: st.modified.ns < now - RE_SETTLED_NS, fate: .Damaged, uses: [] }
+    for tail in RE_SIDES {
+        if (try std.sys.Fs.lstat("$path$tail")) is .Ok(side) { out.bytes += side.len }
+    }
+    if !authoritative {
+        for dir in ["$path.changes", "$path.tsquery"] {
+            if !re_real_folder(dir) { continue }
+            let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+            for entry in entries {
+                if entry.name != "result" && entry.name != "input" && !entry.name.starts_with("slot-") { continue }
+                let st = std.sys.Fs.lstat("$dir/${entry.name}") catch { std.sys.IoError { .. } => continue }
+                if st.kind is .File { out.bytes += st.len }
+            }
+        }
+    }
+    let layered = try open_layers(path, "$path.over")
+    if move layered is .Ok(l) {
+        for ch in overlay_changes(l) {
+            if ch.file.language == .Unknown || ch.file.oid.len() < 40 { continue }
+            out.uses.push(std.path.file_name(facts_path(root, ch.file.oid, ch.file.language)) ?? "")
+        }
+        close_graph(move l)
+    }
+    let opened = try open_graph(path)
+    match move opened {
+        .Ok(g) => {
+            out.root = graph_root(g)
+            let place = Checkout { name: "", root: out.root.clone(), git_dir: "", common_dir: "", branch: "", head: "" }
+            let there = std.sys.Fs.exists(out.root) catch { std.sys.IoError { .. } => true }
+            out.fate = if out.root.len() == 0 || graph_path(root, place) != path {
+                .Foreign
+            } else if there {
+                .Live
+            } else {
+                .Gone
+            }
+            for i in 0..file_count(g) {
+                let f = file_row(g, i)
+                if f.language == .Unknown || f.oid.len() < 40 { continue }
+                out.uses.push(std.path.file_name(facts_path(root, f.oid, f.language)) ?? "")
+            }
+            close_graph(move g)
+        }
+        .Err(e) => {
+            if e != .WrongVersion && e != .Corrupt { out.fate = .Foreign }
+        }
+    }
+    .Some(out)
+}
+
+fn re_read_store(root: str, authoritative: bool) -> ReStore needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeKernel } {
+    let now = std.sys.Clock.wall().ns
+    let out = ReStore { graphs: [], facts: [], used: Set.new(), known: Set.new(), torn: [] }
+    if re_real_folder("$root/graphs") {
+        if authoritative { out.torn = re_torn_in("$root/graphs", now) }
+        let entries = std.sys.Fs.list("$root/graphs") catch { std.sys.IoError { .. } => [] }
+        let names: Vec<str> = []
+        for e in entries { if e.name.len() == 16 && re_is_hex(e.name) { names.push(e.name.clone()) } }
+        names.sort()
+        for g in move std.tasks.par_map_dynamic(names, 1, { n => re_graph_file(root, n, now, authoritative) }) {
+            if move g is .Some(found) { out.graphs.push(found) }
+        }
+    }
+    if re_real_folder("$root/facts") {
+        let entries = std.sys.Fs.list("$root/facts") catch { std.sys.IoError { .. } => [] }
+        let folders: Vec<str> = []
+        for e in entries {
+            if e.name.len() == 2 && re_is_hex(e.name) && re_real_folder("$root/facts/${e.name}") { folders.push(e.name.clone()) }
+        }
+        folders.sort()
+        if authoritative {
+            for part in move std.tasks.par_map_dynamic(folders, 2, { d => re_torn_in("$root/facts/$d", now) }) {
+                for f in move part { out.torn.push(f) }
+            }
+        }
+        for part in move std.tasks.par_map_dynamic(folders, 2, { d => if authoritative { re_facts_in(root, d, now) } else { re_facts_cached(root, d, now) } }) {
+            for f in move part { out.facts.push(f) }
+        }
+    }
+    for g in out.graphs {
+        for u in g.uses {
+            let _ = out.known.insert(u.clone())
+            if !(g.fate is .Gone) {
+                let _ = out.used.insert(u.clone())
+            }
+        }
+    }
+    out
+}
+
+fn re_count_one(mut s: ReSum, bytes: u64) {
+    s.files += 1
+    s.bytes += bytes
+}
+
+fn re_store_lines(root: str, s: ReStore, limit: u64, mut a: Answer) -> u64 {
+    let graphs = ReSum {}
+    let facts = ReSum {}
+    let gone = ReSum {}
+    let orphans = ReSum {}
+    let stray = ReSum {}
+    let odd = ReSum {}
+    let names: Vec<str> = []
+    for g in s.graphs {
+        re_count_one(mut graphs, g.bytes)
+        match g.fate {
+            .Gone => {
+                re_count_one(mut gone, g.bytes)
+                names.push("    ${g.root} ${re_bytes(g.bytes)}")
+            }
+            .Damaged | .Foreign => re_count_one(mut odd, g.bytes)
+            .Live => {}
+        }
+    }
+    for f in s.facts {
+        re_count_one(mut facts, f.bytes)
+        if s.used.contains(f.name) { continue }
+        if s.known.contains(f.name) { re_count_one(mut orphans, f.bytes) } else { re_count_one(mut stray, f.bytes) }
+    }
+    a.lines.push("store $root ${re_bytes(graphs.bytes + facts.bytes)}")
+    a.lines.push("  facts ${re_bytes(facts.bytes)}, ${re_many(facts.files, "file")}")
+    a.lines.push("  graphs ${re_bytes(graphs.bytes)}, ${re_many(graphs.files, "file")}")
+    if stray.files > 0 { a.lines.push("  facts of older contents ${re_bytes(stray.bytes)}, ${re_many(stray.files, "file")}, in no graph") }
+    if odd.files > 0 { a.lines.push("  damaged or other-version graphs ${re_bytes(odd.bytes)}, ${re_many(odd.files, "file")}") }
+    if gone.files > 0 {
+        a.lines.push("  missing checkouts ${re_bytes(gone.bytes + orphans.bytes)}, ${re_many(gone.files, "graph")} and ${re_many(orphans.files, "facts file")}")
+        put_cut(mut a, names, limit)
+    }
+    gone.bytes + orphans.bytes
+}
+
+fn re_drop(path: str, bytes: u64, mut done: ReSum, mut failed: Vec<str>) needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return }
+    if !(st.kind is .File) { return }
+    let gone = try std.sys.Fs.remove(path)
+    if gone is .Ok(_) { re_count_one(mut done, bytes) } else { failed.push(path.clone()) }
+}
+
+const RE_SIDES: [str; 6] = [".tree", ".over", ".grams", ".links", ".links.over", ".names"]
+
+fn re_drop_sides(path: str, mut failed: Vec<str>) needs { std.sys.Fs } {
+    for tail in RE_SIDES {
+        let side = "$path$tail"
+        let gone = try std.sys.Fs.remove(side)
+        if gone is .Err(e) && !(e.kind is .NotFound) { failed.push(side) }
+    }
+}
+
+fn re_clean(root: str, limit: u64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeKernel } {
+    let s = re_read_store(root, true)
+    let a = answer_new()
+    let graphs = ReSum {}
+    let facts = ReSum {}
+    let torn = ReSum {}
+    let kept: u64 = 0
+    let odd: u64 = 0
+    let failed: Vec<str> = []
+    let names: Vec<str> = []
+    for g in s.graphs {
+        if g.fate is .Damaged && g.settled {
+            re_drop(g.path, g.bytes, mut torn, mut failed)
+            re_drop_sides(g.path, mut failed)
+            continue
+        }
+        if g.fate is .Damaged | .Foreign { odd += 1 }
+        if !(g.fate is .Gone) { continue }
+        re_drop(g.path, g.bytes, mut graphs, mut failed)
+        re_drop_sides(g.path, mut failed)
+        names.push("  ${g.root} ${re_bytes(g.bytes)}")
+    }
+    for f in s.facts {
+        if s.used.contains(f.name) { continue }
+        if f.settled { re_drop(f.path, f.bytes, mut facts, mut failed) } else { kept += 1 }
+    }
+    for f in s.torn {
+        if f.settled { re_drop(f.path, f.bytes, mut torn, mut failed) }
+    }
+    a.lines.push("freed ${re_bytes(graphs.bytes + facts.bytes + torn.bytes)} in $root: ${re_many(graphs.files, "graph")} of missing checkouts, ${re_many(facts.files, "facts file")} that no checkout uses, ${re_many(torn.files, "unfinished or unreadable file")}")
+    put_cut(mut a, names, limit)
+    if kept > 0 { a.lines.push("kept ${re_many(kept, "unused facts file")} written in the last 10 minutes") }
+    if odd > 0 { a.lines.push("kept ${re_many(odd, "graph")} that this version cannot read") }
+    for i in 0..std.num.min(failed.len(), 5) { a.lines.push("not deleted: ${failed[i]}") }
+    if failed.len() > 5 { a.lines.push("not deleted: ${failed.len() - 5} more files") }
+    a.next = "veins size"
+    a
+}
+
+fn re_graph_lines(g: Graph) -> Vec<str> {
+    let files: u64 = 0
+    for i in 0..symbol_count(g) {
+        if symbol_kind(g, i) == .File { files += 1 }
+    }
+    let kinds = Vec.filled(7, 0u64)
+    let pairs: Set<u64> = Set.new()
+    let ambiguous: u64 = 0
+    let modules: u64 = 0
+    for i in 0..edge_count(g) {
+        let e = edge_at(g, i)
+        let slot = ln_kind_code(e.kind)
+        kinds[slot] += 1
+        if e.kind == .Call { let _ = pairs.insert(ln_key(e.source, e.target)) }
+        if e.kind == .Import && symbol_kind(g, e.target) == .File { modules += 1 }
+        if e.certainty == .Ambiguous { ambiguous += 1 }
+    }
+    let other = symbol_count(g).to_u64() - files
+    let rows: Vec<str> = [
+        "graph ${re_number(files + other)} nodes, ${re_number(edge_count(g).to_u64())} directed edges"
+        "  ${re_number(files)} file nodes, ${re_number(other)} other symbols"
+    ]
+    for (k, label) in [(RefKind.Call, "call"), (.Construct, "construct"), (.Import, "import"), (.Inherit, "inherit"), (.TypeUse, "type use"), (.ValueUse, "value use"), (.Mention, "mention")] {
+        rows.push("  $label edges ${re_number(kinds[ln_kind_code(k)])}")
+    }
+    rows.push("  unique directed call pairs ${re_number(pairs.len())}")
+    rows.push("  imports to file nodes ${re_number(modules)}")
+    rows.push("  ambiguous candidate edges ${re_number(ambiguous)}")
+    rows.push("  loose references ${re_number(loose_count(g).to_u64())}")
+    rows
+}
+
+pub fn cmd_size(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let given = read_args(args, ["clean", "graph"], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() > (if has_switch(given, "clean") { 1 } else { 0 }) { return usage(RE_SIZE_USAGE) }
+    let limit = if value_of(given, "limit").len() > 0 { list_limit(given) } else { 10 }
+    let root = store_root()?
+    let graph = has_switch(given, "graph")
+    if has_switch(given, "clean") {
+        if graph { return usage(RE_SIZE_USAGE) }
+        return if given.words.len() == 1 { fo_clean(root, given.words[0], start, limit) } else { re_clean(root, limit) }
+    }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    let files: Vec<SourceFile> = Vec.with_capacity(file_count(s.graph).to_u64())
+    for i in 0..file_count(s.graph) {
+        let f = file_row(s.graph, i)
+        if f.language == .Unknown {
+            let now = std.sys.Fs.lstat(std.path.join(c.root, f.path)) catch { std.sys.IoError { .. } => continue }
+            f.size = now.len
+        }
+        files.push(move f)
+    }
+    let census: Vec<str> = if graph { re_graph_lines(s.graph) } else { [] }
+    let kept = s.kept
+    close_session(move s)
+    let total = ReBulk { name: c.name.clone(), bytes: 0, lines: 0, files: 0, symbols: 0 }
+    let folders: Vec<ReBulk> = []
+    let languages: Vec<ReBulk> = []
+    let skipped: Vec<ReBulk> = []
+    let at_folder: Map<str, u64> = Map.new()
+    let at_language: Map<str, u64> = Map.new()
+    let at_reason: Map<str, u64> = Map.new()
+    for f in files {
+        let cut = std.bytes.find_byte(f.path, 0, f.path.len(), '/')
+        re_add_bulk(mut folders, mut at_folder, if cut == f.path.len() { "./" } else { f.path[0..cut + 1].clone() }, f)
+        total.bytes += f.size
+        total.lines += f.lines.to_u64()
+        total.files += 1
+        total.symbols += if f.symbol_count > 0 { f.symbol_count.to_u64() - 1 } else { 0 }
+        if f.language == .Unknown {
+            re_add_bulk(mut skipped, mut at_reason, re_why_not_indexed(f), f)
+        } else {
+            re_add_bulk(mut languages, mut at_language, language_word(f.language), f)
+        }
+    }
+    let a = answer_new()
+    a.lines.push("${c.name} ${re_bulk_text(total)} (lines and symbols of indexed files)")
+    for row in census { a.lines.push(row.clone()) }
+    a.lines.push("by folder")
+    put_cut(mut a, re_bulk_lines(mut folders), limit)
+    a.lines.push("by language")
+    put_cut(mut a, re_bulk_lines(mut languages), limit)
+    a.lines.push("largest files")
+    put_cut(mut a, re_file_lines(files), limit)
+    if skipped.len() > 0 {
+        a.lines.push("not indexed")
+        put_cut(mut a, re_bulk_lines(mut skipped), limit)
+    }
+    if !kept { a.lines.push("the store cannot be written here, so every question reads all files again") }
+    let idle = re_store_lines(root, re_read_store(root, false), limit, mut a)
+    let largest = re_largest_source(files)
+    if idle > RE_CLEAN_HINT_BYTES {
+        a.next = "veins size --clean"
+    } else if largest.len() > 0 {
+        a.next = "veins outline ${shell_word(largest)}"
+    }
+    a
+}

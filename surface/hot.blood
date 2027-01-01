@@ -1,0 +1,70 @@
+namespace veins
+
+const HO_USAGE: str = "hot [--limit N]"
+
+@derive(Copy)
+struct HoRow {
+    id: u32
+    callers: u64
+    inferred: u64
+    perhaps: u64
+}
+
+fn ho_row(g: Graph, id: u32) -> HoRow {
+    let proven: Set<u32> = Set.new()
+    let all: Set<u32> = Set.new()
+    let unsure: Set<u32> = Set.new()
+    for e in edges_into(g, id) {
+        if !(e.kind is .Call | .Construct) || e.source == id { continue }
+        if e.certainty is .Ambiguous {
+            let _ = unsure.insert(e.source)
+            continue
+        }
+        let _ = all.insert(e.source)
+        if e.certainty is .Proven { let _ = proven.insert(e.source) }
+    }
+    let perhaps: u64 = 0
+    for u in unsure.items_view() { if !all.contains(u) { perhaps += 1 } }
+    HoRow { id: id, callers: all.len(), inferred: all.len() - proven.len(), perhaps: perhaps }
+}
+
+fn ho_rows(g: Graph) -> Vec<HoRow> {
+    let out: Vec<HoRow> = []
+    for i in 0..file_count(g) {
+        let f = file_row(g, i)
+        if !pa_is_code(f.language) || pa_left_out(f.path) { continue }
+        for id in f.first_symbol..f.first_symbol + f.symbol_count {
+            if !(symbol_kind(g, id) is .Function | .Method) { continue }
+            let row = ho_row(g, id)
+            if row.callers > 0 { out.push(row) }
+        }
+    }
+    out.sort_by { x, y => if x.callers != y.callers { y.callers.cmp(x.callers) } else { x.id.cmp(y.id) } }
+    out
+}
+
+pub fn cmd_hot(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let given = read_args(args, [], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() > 0 { return usage(HO_USAGE) }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    let g = s.graph
+    let rows = ho_rows(g)
+    let limit = list_limit(given)
+    let a = answer_new()
+    a.lines.push("${lk_count(rows.len(), "function")} of ${s.checkout.name} with a known caller, most distinct callers first")
+    if rows.len() == 0 { a.status = 1 }
+    for i in 0..std.num.min(rows.len(), limit) {
+        let r = rows[i]
+        let name = shown_name(symbol_row(g, r.id))
+        let guess = if r.inferred == 0 { "" } else { ", ${r.inferred} of them inferred" }
+        let more = if r.perhaps == 0 { "" } else { ", perhaps ${r.perhaps} more" }
+        a.lines.push("  ${place(g, r.id)} $name ${lk_count(r.callers, "caller")}$guess$more")
+        if i == 0 { a.next = "veins impact ${shell_word(name)}" }
+    }
+    if rows.len() > limit { a.lines.push("  ${rows.len() - limit} more, use --limit ${rows.len()}") }
+    a.lines.push("third-party and generated code is left out, and calls on a value of unknown type are not counted")
+    put_unread(mut a, g, files_unread(g))
+    close_session(move s)
+    a
+}

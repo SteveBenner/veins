@@ -1,0 +1,257 @@
+namespace veins
+
+const CX_USAGE: str = "context 'TASK IN WORDS' [--limit N]"
+const CX_FILES: u64 = 10
+const CX_EACH: u64 = 3
+const CX_BYTES: u64 = 1000000
+
+struct CxWords {
+    stems: Vec<str>
+    said: Vec<str>
+}
+
+struct CxFile {
+    file: u32
+    named: Vec<f64>
+    told: Vec<f64>
+    size: f64
+}
+
+@derive(Copy)
+struct CxHit {
+    id: u32
+    score: f64
+}
+
+struct CxRank {
+    file: u32
+    score: f64
+    hits: Vec<CxHit>
+}
+
+fn cx_is_plain(word: str) -> bool {
+    match word {
+        "the" | "and" | "for" | "with" | "from" | "into" | "that" | "this" | "when" | "then" | "than" | "but" | "not" | "are" | "was" | "were" | "has" | "have" | "had" => true
+        "its" | "his" | "her" | "our" | "your" | "their" | "they" | "you" | "can" | "may" | "should" | "would" | "could" | "will" | "does" | "did" | "how" | "why" | "what" => true
+        "where" | "which" | "who" | "all" | "any" | "each" | "every" | "some" | "one" | "two" | "also" | "only" | "just" | "now" | "too" | "out" | "off" | "over" | "after" => true
+        "before" | "instead" | "without" | "while" | "still" | "again" | "there" | "here" | "about" | "make" | "makes" | "use" | "uses" | "please" | "want" | "need" | "let" => true
+        "add" | "adds" | "fix" | "fixes" | "change" | "changes" | "update" | "implement" | "code" | "bug" | "feature" => true
+        _ => false
+    }
+}
+
+fn cx_stem(word: str) -> str {
+    for i in 0..word.len() { if word.byte(i) >= 128 { return word.clone() } }
+    let w = word.clone()
+    for tail in ["ies", "ing", "ed", "es", "s", "e", "y"] {
+        if w.len() >= tail.len() + 3 && w.ends_with(tail) && !w.ends_with("ss") {
+            w = w[0..w.len() - tail.len()].clone()
+            break
+        }
+    }
+    let n = w.len()
+    if n > 3 && w.byte(n - 1) == w.byte(n - 2) && w.byte(n - 1) != 's' && w.byte(n - 1) != 'l' { w = w[0..n - 1].clone() }
+    w
+}
+
+fn cx_is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 128 }
+
+fn cx_ends(rest: [u8]) -> bool {
+    match rest.len() {
+        0 => true
+        1 => rest[0] == 's' || rest[0] == 'e' || rest[0] == 'y'
+        2 => (rest[0] == 'e' && (rest[1] == 's' || rest[1] == 'd' || rest[1] == 'r')) || (rest[0] == 'o' && rest[1] == 'r')
+        3 => (rest[0] == 'i' && (rest[1] == 'n' || rest[1] == 'e' || rest[1] == 'o')) || (rest[0] == 'e' && rest[1] == 'r')
+        _ => false
+    }
+}
+
+fn cx_same(text: [u8], from: u64, to: u64, stem: str) -> bool {
+    let n = stem.len()
+    if to - from < n || to - from > n + 4 { return false }
+    for i in 0..n { if std.text.ascii_lower(text[from + i]) != stem.byte(i) { return false } }
+    let rest: [u8; 4] = [0, 0, 0, 0]
+    let k = to - from - n
+    for i in 0..k { rest[i] = std.text.ascii_lower(text[from + n + i]) }
+    if cx_ends(rest[0..k]) { return true }
+    k > 1 && rest[0] == stem.byte(n - 1) && cx_ends(rest[1..k])
+}
+
+fn cx_hear(mut heard: Vec<f64>, words: [str], text: [u8], weight: f64) {
+    let from: u64 = 0
+    let n = text.len()
+    for i in 0..=n {
+        let b: u8 = if i < n { text[i] } else { ' ' }
+        let turn = i > from && i < n && b >= 'A' && b <= 'Z' && (text[i - 1] >= 'a' || (i + 1 < n && text[i + 1] >= 'a' && text[i + 1] <= 'z'))
+        if cx_is_letter(b) && !turn { continue }
+        if i > from + 2 {
+            for k in 0..words.len() { if words[k].byte(0) == std.text.ascii_lower(text[from]) && cx_same(text, from, i, words[k]) { heard[k] += weight } }
+        }
+        from = if turn { i } else { i + 1 }
+    }
+}
+
+fn cx_parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let n = text.len()
+    for i in 0..=n {
+        let b: u8 = if i < n { text.byte(i) } else { ' ' }
+        let turn = i > from && i < n && b >= 'A' && b <= 'Z' && (text.byte(i - 1) >= 'a' || (i + 1 < n && text.byte(i + 1) >= 'a' && text.byte(i + 1) <= 'z'))
+        if cx_is_letter(b) && !turn { continue }
+        if i > from { out.push(std.text.ascii_lower_str(text[from..i].clone()).clone()) }
+        from = if turn { i } else { i + 1 }
+    }
+    out
+}
+
+fn cx_words(task: str) -> CxWords {
+    let out = CxWords { stems: [], said: [] }
+    for raw in task.split(" ") {
+        for part in cx_parts(raw) {
+            let stem = cx_stem(part)
+            if part.len() < 3 || cx_is_plain(part) || cx_is_plain(std.text.ascii_lower_str(raw)) || listed(out.stems, stem) { continue }
+            out.stems.push(move stem)
+            out.said.push(part.clone())
+        }
+    }
+    out
+}
+
+fn cx_file(c: Checkout, g: Graph, words: [str], file: u32) -> CxFile needs { std.sys.Fs } {
+    let f = file_row(g, file)
+    let out = CxFile { file: file, named: Vec.filled(words.len(), 0.0), told: Vec.filled(words.len(), 0.0), size: 1.0 + f.size.to_f64() }
+    cx_hear(mut out.named, words, f.path, 1.0)
+    cx_hear(mut out.named, words, std.path.file_name(f.path) ?? "", 4.0)
+    if f.size > CX_BYTES || f.unreadable.len() > 0 { return out }
+    let read = try read_file(c, f.path)
+    if read is .Ok(text) { cx_hear(mut out.told, words, text, 1.0) }
+    out
+}
+
+fn cx_weight(files: [CxFile], k: u64, named: bool) -> f64 {
+    let n: u64 = 0
+    for f in files { if (if named { f.named[k] } else { f.told[k] }) > 0.0 { n += 1 } }
+    if n == 0 { 0.0 } else { std.f64.ln(1.0 + (files.len().to_f64() - n.to_f64() + 0.5) / (n.to_f64() + 0.5)) }
+}
+
+fn cx_hits(g: Graph, file: u32, words: [str], weights: [f64]) -> Vec<CxHit> {
+    let out: Vec<CxHit> = []
+    let f = file_row(g, file)
+    for id in f.first_symbol + 1..f.first_symbol + f.symbol_count {
+        if !re_is_code(symbol_kind(g, id)) { continue }
+        let heard: Vec<f64> = Vec.filled(weights.len(), 0.0)
+        cx_hear(mut heard, words, symbol_row(g, id).name, 1.0)
+        let score = 0.0
+        for k in 0..weights.len() { if heard[k] > 0.0 { score += weights[k] } }
+        if score == 0.0 { continue }
+        if symbol_kind(g, id) is .Variable | .Field | .Constant | .Alias { score = score * 0.5 }
+        out.push(CxHit { id: id, score: score })
+    }
+    out.sort_by { x, y => if x.score != y.score { if x.score > y.score { .Less } else { .Greater } } else { x.id.cmp(y.id) } }
+    out
+}
+
+fn cx_rank(g: Graph, files: [CxFile], words: [str], weights: [f64], tests: bool) -> Vec<CxRank> {
+    let mean = 1.0
+    let paths: Vec<f64> = []
+    for k in 0..words.len() { paths.push(cx_weight(files, k, true)) }
+    for f in files { mean += f.size / files.len().to_f64() }
+    let out: Vec<CxRank> = []
+    for f in files {
+        let score = 0.0
+        for k in 0..weights.len() {
+            score += weights[k] * f.told[k] * 2.2 / (f.told[k] + 1.2 * (0.4 + 0.6 * f.size / mean))
+            score += 1.5 * paths[k] * f.named[k] / (f.named[k] + 1.2)
+        }
+        if score == 0.0 { continue }
+        if !tests && te_is_test(file_row(g, f.file).path) { score = score * 0.5 }
+        out.push(CxRank { file: f.file, score: score, hits: [] })
+    }
+    out.sort_by { x, y => if x.score != y.score { if x.score > y.score { .Less } else { .Greater } } else { x.file.cmp(y.file) } }
+    for i in 0..std.num.min(out.len(), 200) { out[i].hits = cx_hits(g, out[i].file, words, weights) }
+    out
+}
+
+fn cx_near(g: Graph, ranks: [CxRank], shown: u64) -> Vec<str> {
+    let inside: Set<u32> = Set.new()
+    for i in 0..shown { let _ = inside.insert(ranks[i].file) }
+    let users: Map<u32, u64> = Map.new()
+    for i in 0..shown {
+        for k in 0..std.num.min(ranks[i].hits.len(), CX_EACH) {
+            let id = ranks[i].hits[k].id
+            let seen: Set<u32> = Set.new()
+            for e in edges_from(g, id) { if e.kind is .Call | .Construct && !(e.certainty is .Ambiguous) { let _ = seen.insert(e.target) } }
+            for e in edges_into(g, id) { if e.kind is .Call | .Construct && !(e.certainty is .Ambiguous) { let _ = seen.insert(e.source) } }
+            for other in seen.items_view() {
+                if inside.contains(symbol_file(g, other)) || symbol_kind(g, other) is .File { continue }
+                users.insert(other, (users.get_cloned(other) ?? 0) + 1)
+            }
+        }
+    }
+    let ids: Vec<u32> = []
+    for id in users.keys_view() { if (users.get_cloned(id) ?? 0) > 1 { ids.push(id) } }
+    ids.sort_by { x, y =>
+        let n = users.get_cloned(x) ?? 0
+        let m = users.get_cloned(y) ?? 0
+        if n != m { m.cmp(n) } else { x.cmp(y) }
+    }
+    ["  ${re_heading(g, id)}, tied to ${users.get_cloned(id) ?? 0} of them" for id in ids]
+}
+
+fn cx_answer(s: Session, asked: CxWords, limit: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } {
+    let g = s.graph
+    let words = asked.stems.clone()
+    let ids: Vec<u32> = []
+    for i in 0..file_count(g) {
+        let f = file_row(g, i)
+        if pa_is_code(f.language) && !pa_left_out(f.path) { ids.push(i) }
+    }
+    let files = std.tasks.par_map_dynamic(ids, 16, { i => cx_file(s.checkout, g, words, i) })
+    let weights: Vec<f64> = []
+    for k in 0..words.len() { weights.push(std.num.max(cx_weight(files, k, false), cx_weight(files, k, true))) }
+    let ranks = cx_rank(g, files, words, weights, listed(words, "test") || listed(words, "spec"))
+    let deaf = [asked.said[k].clone() for k in 0..words.len() if weights[k] == 0.0]
+    if ranks.len() == 0 { return nothing("no code file of ${s.checkout.name} holds a word of this task: ${std.text.join(asked.said, ", ")}") }
+    let a = answer_new()
+    let shown = std.num.min(ranks.len(), limit)
+    a.lines.push("${lk_count(ranks.len(), "code file")} of ${s.checkout.name} share words with the task, best first; this matches words, not meaning")
+    for i in 0..shown {
+        let r = ranks[i]
+        let f = files.find { x => x.file == r.file }
+        let said = if f is .Some(row) { [asked.said[k].clone() for k in 0..words.len() if row.named[k] + row.told[k] > 0.0] } else { [] }
+        a.lines.push("${file_row(g, r.file).path} (${std.text.join(said, ", ")})")
+        for k in 0..std.num.min(r.hits.len(), CX_EACH) {
+            let row = symbol_row(g, r.hits[k].id)
+            a.lines.push("  ${lk_span(row)} ${lk_described(row)}")
+        }
+        if r.hits.len() > CX_EACH { a.lines.push("  ${r.hits.len() - CX_EACH} more names match, use veins outline") }
+    }
+    if ranks.len() > shown { a.lines.push("${ranks.len() - shown} more files, use --limit ${ranks.len()}") }
+    let near = cx_near(g, ranks, shown)
+    if near.len() > 0 {
+        a.lines.push("other code tied to these names by calls")
+        put_cut(mut a, near, 5)
+    }
+    if deaf.len() > 0 { a.lines.push("in no code file: ${std.text.join(deaf, ", ")}") }
+    for i in 0..shown {
+        if ranks[i].hits.len() == 0 { continue }
+        let row = symbol_row(g, ranks[i].hits[0].id)
+        a.next = "veins pack ${shell_word("${file_row(g, row.file).path}:${row.start_line}")}"
+        break
+    }
+    a
+}
+
+pub fn cmd_context(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let given = read_args(args, [], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() == 0 { return usage(CX_USAGE) }
+    let words = cx_words(std.text.join(given.words, " "))
+    if words.stems.len() == 0 { return nothing("the task holds no word to look for; name the thing it is about") }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    let a = cx_answer(s, words, number_of(given, "limit", CX_FILES))
+    put_unread(mut a, s.graph, files_unread(s.graph))
+    close_session(move s)
+    a
+}

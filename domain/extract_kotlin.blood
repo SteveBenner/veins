@@ -1,0 +1,167 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum KtTag { Other, Class, Object, Companion, Function, Call, Construct, String, Comment }
+
+const KT_KINDS: [(str, KtTag); 9] = [
+    ("class_declaration", .Class), ("object_declaration", .Object),
+    ("companion_object", .Companion), ("function_declaration", .Function),
+    ("call_expression", .Call), ("constructor_invocation", .Construct),
+    ("string_literal", .String), ("line_comment", .Comment), ("multiline_comment", .Comment)
+]
+
+fn kt_tag(tags: Vec<KtTag>, kind: u16) -> KtTag {
+    if kind.to_u64() < tags.len() { tags[kind.to_u64()] } else { .Other }
+}
+
+fn kt_bare(name: str) -> str {
+    if name.len() >= 2 && name.starts_with("`") && name.ends_with("`") {
+        name[1..name.len() - 1].clone()
+    } else { name.clone() }
+}
+
+fn kt_child(t: SyntaxTree, at: u32, kind: u16) -> u32 {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.kind == kind && n.named && !n.extra { return c }
+        c = n.next
+    }
+    NONE
+}
+
+fn kt_count(t: SyntaxTree, list: u32, item: u16) -> u16 {
+    if list == NONE { return ANY_ARGS }
+    let count: u32 = 0
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.kind == item && n.named && !n.extra { count += 1 }
+        c = n.next
+    }
+    if count > 60000 { ANY_ARGS } else { count.to_u16() }
+}
+
+pub fn extract_kotlin(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let tags = rs_tag_table(g, KT_KINDS, KtTag.Other)
+    let b = rs_book(.Kotlin, t, src)
+    let type_name = kind_of(g, "type_identifier")
+    let ident = kind_of(g, "simple_identifier")
+    let class_body = kind_of(g, "class_body")
+    let enum_body = kind_of(g, "enum_class_body")
+    let fun_body = kind_of(g, "function_body")
+    let suffix = kind_of(g, "call_suffix")
+    let arguments = kind_of(g, "value_arguments")
+    let argument = kind_of(g, "value_argument")
+    let lambda = kind_of(g, "annotated_lambda")
+    let nav = kind_of(g, "navigation_expression")
+    let nav_suffix = kind_of(g, "navigation_suffix")
+    let this_expr = kind_of(g, "this_expression")
+    let user_type = kind_of(g, "user_type")
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        let (owner, _) = rs_enter(mut b, n, at, 0)
+        i += 1
+        let tag = kt_tag(tags, n.kind)
+        match tag {
+            .String | .Comment => { i = rs_after(t, at) }
+            .Class | .Object | .Companion | .Function => {
+                let name_node = kt_child(t, at, if tag == .Function { ident } else { type_name })
+                let name = kt_bare(rs_text_at(t, src, name_node))
+                if name_node == NONE && tag == .Companion {
+                    let companion = false
+                    let object_seen = false
+                    let c = n.child
+                    while c != NONE {
+                        let child = t.nodes[c.to_u64()]
+                        if rs_is_text(src, child, "companion") { companion = true }
+                        if rs_is_text(src, child, "object") { object_seen = true }
+                        c = child.next
+                    }
+                    if companion && object_seen { name = "Companion" }
+                }
+                if name.len() == 0 { continue }
+                let body = if tag == .Function { kt_child(t, at, fun_body) } else { kt_child(t, at, class_body) }
+                if body == NONE && tag == .Class { body = kt_child(t, at, enum_body) }
+                let kind: SymbolKind = if tag == .Function {
+                    if owner == 0 { .Function } else {
+                        let parent_kind = b.out.symbols[owner.to_u64()].kind
+                        if parent_kind is .Class | .Interface | .Enum { .Method } else { .Function }
+                    }
+                } else if tag == .Class && body != NONE && t.nodes[body.to_u64()].kind == enum_body { .Enum } else { .Class }
+                if tag == .Class {
+                    let c = n.child
+                    while c != NONE {
+                        let child = t.nodes[c.to_u64()]
+                        if rs_is_text(src, child, "interface") { kind = .Interface }
+                        c = child.next
+                    }
+                }
+                let id = rs_add(mut b, t, src, at, RsItem { kind: kind, name: name, owner: owner, body: body, exported: true })
+                if tag == .Function { rs_print(mut b, t, src, id, body, [ident]) }
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+            }
+            .Call => {
+                let target = first_named_child(t, at)
+                if target == NONE { continue }
+                let target_node = t.nodes[target.to_u64()]
+                let word: u32 = NONE
+                let receiver = ""
+                if target_node.kind == ident { word = target }
+                if target_node.kind == nav {
+                    let base = first_named_child(t, target)
+                    let part = kt_child(t, target, nav_suffix)
+                    if base != NONE && part != NONE {
+                        let base_node = t.nodes[base.to_u64()]
+                        if base_node.kind == ident || base_node.kind == this_expr || base_node.kind == nav {
+                            if base_node.kind == this_expr {
+                                if rs_is_text(src, base_node, "this") { receiver = "this" }
+                            } else if base_node.kind == ident {
+                                receiver = kt_bare(rs_text_at(t, src, base))
+                            } else {
+                                receiver = rs_path_at(t, src, base)
+                            }
+                            if receiver.len() > 0 && receiver != "?" { word = kt_child(t, part, ident) }
+                        }
+                    }
+                }
+                let name = kt_bare(rs_text_at(t, src, word))
+                if name.len() == 0 { continue }
+                let call_suffix = kt_child(t, at, suffix)
+                let args: u16 = ANY_ARGS
+                if call_suffix != NONE {
+                    let list = kt_child(t, call_suffix, arguments)
+                    args = kt_count(t, list, argument)
+                    if kt_child(t, call_suffix, lambda) != NONE && args != ANY_ARGS {
+                        if args < 60000 { args += 1 } else { args = ANY_ARGS }
+                    }
+                }
+                rs_refer(mut b, .Call, name, receiver, owner, n.line, args)
+            }
+            .Construct => {
+                let ty = kt_child(t, at, user_type)
+                if ty == NONE { continue }
+                let c = t.nodes[ty.to_u64()].child
+                let word: u32 = NONE
+                while c != NONE {
+                    let child = t.nodes[c.to_u64()]
+                    if child.kind == type_name && child.named && !child.extra {
+                        if word != NONE { word = NONE; break }
+                        word = c
+                    }
+                    c = child.next
+                }
+                let name = kt_bare(rs_text_at(t, src, word))
+                if name.len() == 0 { continue }
+                let args = kt_count(t, kt_child(t, at, arguments), argument)
+                rs_refer(mut b, .Construct, name, "", owner, n.line, args)
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

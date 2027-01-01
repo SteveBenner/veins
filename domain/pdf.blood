@@ -1,0 +1,1196 @@
+namespace veins
+
+const PDF_MAX_PAGES: u64 = 20_000
+const PDF_MAX_BYTES: u64 = 200_000_000
+const PDF_MAX_WORK: u64 = 2_000_000_000
+const PDF_MAX_NUMBER: u64 = 8_388_607
+const PDF_MAX_DEPTH: u32 = 64
+const PDF_MAX_FILE: u64 = 1_000_000_000
+const PDF_NO: u64 = 18_446_744_073_709_551_615
+const PDF_NULL: PdfVal = PdfVal { buf: 0, at: 0, end: 0 }
+
+const PDF_UNSET: u8 = 0
+const PDF_PLAIN: u8 = 1
+const PDF_PACKED: u8 = 2
+const PDF_FREE: u8 = 3
+
+@derive(Copy, Eq)
+struct PdfVal {
+    buf: u32
+    at: u32
+    end: u32
+}
+
+@derive(Copy)
+struct PdfEntry {
+    kind: u8
+    first: u32
+    second: u32
+}
+
+struct PdfPack {
+    buf: u32
+    numbers: Vec<u32>
+    starts: Vec<u32>
+}
+
+struct PdfDoc {
+    bufs: Vec<Vec<u8>>
+    entries: Vec<PdfEntry>
+    packs: Vec<PdfPack>
+    pack_of: Vec<u32>
+    root: PdfVal
+    encrypt: PdfVal
+    shift: u64
+    unpacked: u64
+    work: u64
+    torn: u32
+    stale: bool
+    rebuilt: bool
+    flat: bool
+    fault: str
+}
+
+@derive(Copy)
+struct PdfNode {
+    value: PdfVal
+    resources: PdfVal
+    depth: u32
+}
+
+@derive(Copy)
+struct PdfPage {
+    value: PdfVal
+    resources: PdfVal
+}
+
+@derive(Copy)
+struct PdfFound {
+    start: u64
+    number: u64
+    body: u64
+}
+
+fn pdf_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12 || b == 0 }
+
+fn pdf_delimiter(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+fn pdf_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn pdf_hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+fn pdf_next(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        if b[i] == '%' {
+            i = std.bytes.find_byte2(b, i, b.len(), '\n', '\r')
+        } else if pdf_blank(b[i]) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn pdf_string_end(b: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\\' {
+            i += 1
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    b.len()
+}
+
+fn pdf_token_end(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at >= n { return n }
+    let c = b[at]
+    if c == '(' { return pdf_string_end(b, at) }
+    let twin = at + 1 < n && b[at + 1] == c
+    if c == '<' && !twin {
+        let e = std.bytes.find_byte(b, at, n, '>')
+        return if e < n { e + 1 } else { n }
+    }
+    if (c == '<' || c == '>') && twin { return at + 2 }
+    let i = at + 1
+    if c != '/' && pdf_delimiter(c) { return i }
+    while i < n && !pdf_blank(b[i]) && !pdf_delimiter(b[i]) { i += 1 }
+    i
+}
+
+fn pdf_digits(b: [u8], mut at: u64) -> u64 {
+    let from = at
+    let value: u64 = 0
+    while at < b.len() && pdf_digit(b[at]) {
+        if at - from < 18 { value = value * 10 + (b[at] - '0').to_u64() }
+        at += 1
+    }
+    if at == from || at - from > 18 { PDF_NO } else { value }
+}
+
+fn pdf_reference(b: [u8], from: u64) -> (u64, u64) {
+    let at = from
+    let number = pdf_digits(b, mut at)
+    if number == PDF_NO || at >= b.len() || !pdf_blank(b[at]) { return (PDF_NO, from) }
+    at = pdf_next(b, at)
+    if pdf_digits(b, mut at) == PDF_NO || at >= b.len() || !pdf_blank(b[at]) { return (PDF_NO, from) }
+    at = pdf_next(b, at)
+    if at >= b.len() || b[at] != 'R' { return (PDF_NO, from) }
+    if at + 1 < b.len() && !pdf_blank(b[at + 1]) && !pdf_delimiter(b[at + 1]) { return (PDF_NO, from) }
+    (number, at + 1)
+}
+
+fn pdf_opens(b: [u8], at: u64) -> bool {
+    b[at] == '[' || (b[at] == '<' && at + 1 < b.len() && b[at + 1] == '<')
+}
+
+fn pdf_value_end(b: [u8], from: u64, references: bool) -> u64 {
+    let depth: u32 = 0
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        let e = pdf_token_end(b, i)
+        if pdf_opens(b, i) {
+            depth += 1
+            if depth > PDF_MAX_DEPTH { return b.len() }
+        } else if c == ']' || c == '>' {
+            if depth == 0 { return from }
+            depth -= 1
+            if depth == 0 { return e }
+        } else if depth == 0 {
+            if references && pdf_digit(c) {
+                let found = pdf_reference(b, i)
+                if found.0 != PDF_NO { return found.1 }
+            }
+            return e
+        }
+        i = pdf_next(b, e)
+    }
+    b.len()
+}
+
+fn pdf_name(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = if raw.len() > 0 && raw[0] == '/' { 1 } else { 0 }
+    while i < raw.len() {
+        if raw[i] == '#' && i + 2 < raw.len() && pdf_hex_digit(raw[i + 1]) < 16 && pdf_hex_digit(raw[i + 2]) < 16 {
+            out.push(pdf_hex_digit(raw[i + 1]) * 16 + pdf_hex_digit(raw[i + 2]))
+            i += 3
+        } else {
+            out.push(raw[i])
+            i += 1
+        }
+    }
+    out
+}
+
+fn pdf_same_name(raw: [u8], key: [u8]) -> bool {
+    if std.bytes.find_byte(raw, 0, raw.len(), '#') == raw.len() {
+        return raw.len() == key.len() + 1 && std.bytes.eq(raw[1..], key)
+    }
+    let name = pdf_name(raw)
+    std.bytes.eq(name, key)
+}
+
+fn pdf_real(raw: [u8]) -> f64 {
+    let i: u64 = 0
+    let minus = false
+    while i < raw.len() && (raw[i] == '-' || raw[i] == '+') {
+        if raw[i] == '-' { minus = true }
+        i += 1
+    }
+    let value: f64 = 0.0
+    let part: f64 = 0.0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '.' && part == 0.0 {
+            part = 1.0
+        } else if !pdf_digit(c) {
+            break
+        } else if part > 0.0 {
+            part = part / 10.0
+            value += (c - '0').to_f64() * part
+        } else if value < 1000000000000000.0 {
+            value = value * 10.0 + (c - '0').to_f64()
+        }
+        i += 1
+    }
+    if minus { 0.0 - value } else { value }
+}
+
+fn pdf_string(raw: [u8]) -> Vec<u8> {
+    if raw.len() < 2 { return [] }
+    if raw[0] == '<' { return pdf_hex_bytes(raw[1..]) }
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let n = if raw[raw.len() - 1] == ')' { raw.len() - 1 } else { raw.len() }
+    let i: u64 = 1
+    while i < n {
+        let c = raw[i]
+        i += 1
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        if i >= n { break }
+        let d = raw[i]
+        i += 1
+        if d >= '0' && d <= '7' {
+            let value = (d - '0').to_u32()
+            for _ in 0..2 {
+                if i < n && raw[i] >= '0' && raw[i] <= '7' {
+                    value = value * 8 + (raw[i] - '0').to_u32()
+                    i += 1
+                }
+            }
+            out.push(value.to_u8())
+        } else if d == '\r' {
+            if i < n && raw[i] == '\n' { i += 1 }
+        } else if d != '\n' {
+            out.push(pdf_escaped(d))
+        }
+    }
+    out
+}
+
+fn pdf_escaped(d: u8) -> u8 {
+    if d == 'n' { return '\n' }
+    if d == 'r' { return '\r' }
+    if d == 't' { return '\t' }
+    if d == 'b' { return 8 }
+    if d == 'f' { return 12 }
+    d
+}
+
+fn pdf_hex_bytes(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2 + 1)
+    let high: u8 = 255
+    for c in raw {
+        if c == '>' { break }
+        let d = pdf_hex_digit(c)
+        if d > 15 { continue }
+        if high > 15 {
+            high = d
+        } else {
+            out.push(high * 16 + d)
+            high = 255
+        }
+    }
+    if high < 16 { out.push(high * 16) }
+    out
+}
+
+fn PdfDoc.bytes(doc: PdfDoc, v: PdfVal) -> [u8] {
+    doc.bufs[v.buf.to_u64()].view_of()[v.at.to_u64()..v.end.to_u64()]
+}
+
+fn PdfDoc.is_dict(doc: PdfDoc, v: PdfVal) -> bool { std.bytes.starts_with(doc.bytes(v), b"<<") }
+
+fn PdfDoc.fail_with(mut doc: PdfDoc, reason: str) {
+    if doc.fault.len() == 0 { doc.fault = reason.clone() }
+}
+
+fn PdfDoc.charge(mut doc: PdfDoc, amount: u64) {
+    doc.work += amount
+    if doc.work > PDF_MAX_WORK { doc.fail_with("over the work limit") }
+}
+
+fn pdf_val(b: [u8], buf: u32, at: u64, end: u64) -> PdfVal {
+    if at >= end || std.bytes.eq(b[at..end], b"null") { return PDF_NULL }
+    PdfVal { buf, at: at.to_u32(), end: end.to_u32() }
+}
+
+fn pdf_value_at(mut doc: PdfDoc, buf: u32, from: u64) -> PdfVal {
+    let b = doc.bufs[buf.to_u64()].view_of()
+    let at = pdf_next(b, from)
+    let end = pdf_value_end(b, at, true)
+    let v = pdf_val(b, buf, at, end)
+    doc.charge(end - std.num.min<u64>(from, end) + 16)
+    v
+}
+
+fn pdf_header(b: [u8], from: u64) -> (u64, u64) {
+    let at = pdf_next(b, from)
+    let number = pdf_digits(b, mut at)
+    if number == PDF_NO { return (PDF_NO, 0) }
+    at = pdf_next(b, at)
+    if pdf_digits(b, mut at) == PDF_NO { return (PDF_NO, 0) }
+    at = pdf_next(b, at)
+    if at + 3 > b.len() || !std.bytes.eq(b[at..at + 3], b"obj") { return (PDF_NO, 0) }
+    (number, at + 3)
+}
+
+fn pdf_plain(mut doc: PdfDoc, number: u64, first: u64) -> PdfVal {
+    let found: (u64, u64) = (PDF_NO, 0)
+    if first < doc.bufs[0].len() { found = pdf_header(doc.bufs[0], first) }
+    if found.0 != number && doc.shift > 0 && first + doc.shift < doc.bufs[0].len() {
+        found = pdf_header(doc.bufs[0], first + doc.shift)
+    }
+    if found.0 != number {
+        doc.stale = true
+        return PDF_NULL
+    }
+    pdf_value_at(mut doc, 0, found.1)
+}
+
+fn pdf_object(mut doc: PdfDoc, number: u64) -> PdfVal {
+    if number >= doc.entries.len() || doc.fault.len() > 0 { return PDF_NULL }
+    let e = doc.entries[number]
+    if e.kind == PDF_PLAIN { return pdf_plain(mut doc, number, e.first.to_u64()) }
+    if e.kind != PDF_PACKED || doc.flat { return PDF_NULL }
+    let slot = pdf_open_pack(mut doc, e.first.to_u64())
+    if slot == NONE { return PDF_NULL }
+    let pack = doc.packs[slot.to_u64()]
+    let index = e.second.to_u64()
+    if index >= pack.numbers.len() || pack.numbers[index].to_u64() != number {
+        doc.stale = true
+        return PDF_NULL
+    }
+    let buf = pack.buf
+    let start = pack.starts[index].to_u64()
+    pdf_value_at(mut doc, buf, start)
+}
+
+fn pdf_open_pack(mut doc: PdfDoc, number: u64) -> u32 {
+    if number >= doc.pack_of.len() { return NONE }
+    let known = doc.pack_of[number]
+    if known == NONE { return NONE }
+    if known > 0 { return known - 1 }
+    doc.pack_of[number] = NONE
+    if doc.entries[number].kind != PDF_PLAIN { return NONE }
+    let before = doc.flat
+    doc.flat = true
+    let opened = pdf_unpack(mut doc, number)
+    doc.flat = before
+    if !opened { return NONE }
+    let slot = doc.packs.len().to_u32()
+    doc.pack_of[number] = slot
+    slot - 1
+}
+
+fn pdf_unpack(mut doc: PdfDoc, number: u64) -> bool {
+    let v = pdf_object(mut doc, number)
+    let count = pdf_count(mut doc, v, b"N")
+    let first = pdf_count(mut doc, v, b"First")
+    let .Some(data) = pdf_stream(mut doc, v) else { return false }
+    if count == PDF_NO || first > data.len() { return false }
+    let numbers: Vec<u32> = []
+    let starts: Vec<u32> = []
+    let at: u64 = 0
+    while numbers.len() < count {
+        at = pdf_next(data, at)
+        let member = pdf_digits(data, mut at)
+        at = pdf_next(data, at)
+        let offset = pdf_digits(data, mut at)
+        if member > PDF_MAX_NUMBER || offset > data.len() - first { break }
+        numbers.push(member.to_u32())
+        starts.push((first + offset).to_u32())
+    }
+    let buf = doc.bufs.len().to_u32()
+    doc.bufs.push(data)
+    doc.packs.push(PdfPack { buf, numbers, starts })
+    true
+}
+
+fn pdf_reference_of(doc: PdfDoc, v: PdfVal) -> u64 {
+    let b = doc.bytes(v)
+    if b.len() < 5 || b[b.len() - 1] != 'R' || !pdf_digit(b[0]) { return PDF_NO }
+    pdf_reference(b, 0).0
+}
+
+fn pdf_resolve(mut doc: PdfDoc, from: PdfVal) -> PdfVal {
+    let v = from
+    for _ in 0..32 {
+        let number = pdf_reference_of(doc, v)
+        if number == PDF_NO { return v }
+        v = pdf_object(mut doc, number)
+    }
+    PDF_NULL
+}
+
+fn pdf_seek(b: [u8], start: u64, key: [u8]) -> (u64, u64, u64) {
+    let at = pdf_next(b, start + 2)
+    while at < b.len() && b[at] == '/' {
+        let name_end = pdf_token_end(b, at)
+        let from = pdf_next(b, name_end)
+        let end = pdf_value_end(b, from, true)
+        if pdf_same_name(b[at..name_end], key) { return (from, end, end) }
+        at = pdf_next(b, end)
+    }
+    (0, 0, at)
+}
+
+fn pdf_field(mut doc: PdfDoc, dict: PdfVal, key: [u8]) -> PdfVal {
+    if !doc.is_dict(dict) { return PDF_NULL }
+    let b = doc.bufs[dict.buf.to_u64()].view_of()[..dict.end.to_u64()]
+    let start = dict.at.to_u64()
+    let place = pdf_seek(b, start, key)
+    let found = pdf_val(b, dict.buf, place.0, place.1)
+    doc.charge(std.num.max<u64>(place.2, start) - start)
+    found
+}
+
+fn pdf_at(mut doc: PdfDoc, dict: PdfVal, key: [u8]) -> PdfVal {
+    let v = pdf_field(mut doc, dict, key)
+    pdf_resolve(mut doc, v)
+}
+
+fn pdf_items(mut doc: PdfDoc, list: PdfVal, limit: u64) -> Vec<PdfVal> {
+    let out: Vec<PdfVal> = []
+    let b = doc.bufs[list.buf.to_u64()].view_of()[..list.end.to_u64()]
+    let start = list.at.to_u64()
+    if start >= b.len() || b[start] != '[' { return out }
+    let at = pdf_next(b, start + 1)
+    while at < b.len() && out.len() < limit {
+        let end = pdf_value_end(b, at, true)
+        if end == at { break }
+        out.push(PdfVal { buf: list.buf, at: at.to_u32(), end: end.to_u32() })
+        at = pdf_next(b, end)
+    }
+    let spent = at - start
+    doc.charge(spent)
+    out
+}
+
+fn pdf_whole(doc: PdfDoc, v: PdfVal) -> u64 {
+    let at: u64 = 0
+    pdf_digits(doc.bytes(v), mut at)
+}
+
+fn pdf_count(mut doc: PdfDoc, dict: PdfVal, key: [u8]) -> u64 {
+    let v = pdf_at(mut doc, dict, key)
+    pdf_whole(doc, v)
+}
+
+fn pdf_number(mut doc: PdfDoc, v: PdfVal) -> f64 {
+    let r = pdf_resolve(mut doc, v)
+    pdf_real(doc.bytes(r))
+}
+
+fn pdf_is(mut doc: PdfDoc, dict: PdfVal, key: [u8], name: [u8]) -> bool {
+    let v = pdf_at(mut doc, dict, key)
+    pdf_named(doc, v, name)
+}
+
+fn pdf_named(doc: PdfDoc, v: PdfVal, name: [u8]) -> bool {
+    let raw = doc.bytes(v)
+    raw.len() > 0 && raw[0] == '/' && pdf_same_name(raw, name)
+}
+
+fn pdf_stream_start(b: [u8], v: PdfVal) -> u64 {
+    let at = pdf_next(b, v.end.to_u64())
+    if at + 7 > b.len() || !std.bytes.eq(b[at..at + 6], b"stream") { return PDF_NO }
+    at += 6
+    while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+    if at < b.len() && b[at] == '\r' { at += 1 }
+    if at < b.len() && b[at] == '\n' { at += 1 }
+    at
+}
+
+fn pdf_stream_end(b: [u8], start: u64, length: u64) -> u64 {
+    if length <= b.len() - start {
+        let at = start + length
+        while at < b.len() && pdf_blank(b[at]) && at < start + length + 4 { at += 1 }
+        if at + 9 <= b.len() && std.bytes.eq(b[at..at + 9], b"endstream") { return start + length }
+    }
+    let end = std.bytes.find(b, start, b.len(), b"endstream")
+    if end == b.len() { return end }
+    if end > start && b[end - 1] == '\n' { end -= 1 }
+    if end > start && b[end - 1] == '\r' { end -= 1 }
+    end
+}
+
+fn pdf_stream(mut doc: PdfDoc, dict: PdfVal) -> Option<Vec<u8>> {
+    if dict.buf != 0 || !doc.is_dict(dict) { return .None }
+    let start = pdf_stream_start(doc.bufs[0], dict)
+    if start == PDF_NO { return .None }
+    let length = pdf_count(mut doc, dict, b"Length")
+    let end = pdf_stream_end(doc.bufs[0], start, length)
+    let data: Vec<u8> = doc.bufs[0].view_of()[start..end].to_vec()
+    doc.charge(end - start)
+    let filter = pdf_at(mut doc, dict, b"Filter")
+    if filter == PDF_NULL { filter = pdf_at(mut doc, dict, b"F") }
+    let filters: Vec<PdfVal> = if doc.bytes(filter).starts_with(b"/") { [filter] } else { pdf_items(mut doc, filter, 16) }
+    let parameters = pdf_at(mut doc, dict, b"DecodeParms")
+    if parameters == PDF_NULL { parameters = pdf_at(mut doc, dict, b"DP") }
+    let settings: Vec<PdfVal> = if doc.is_dict(parameters) { [parameters] } else { pdf_items(mut doc, parameters, 16) }
+    for i in 0..filters.len() {
+        let kind = pdf_resolve(mut doc, filters[i])
+        let setting = if i < settings.len() { pdf_resolve(mut doc, settings[i]) } else { PDF_NULL }
+        let name = pdf_name(doc.bytes(kind))
+        let .Some(next) = pdf_filter(mut doc, name, setting, data) else { return .None }
+        data = next
+        if doc.fault.len() > 0 { return .None }
+    }
+    .Some(data)
+}
+
+fn pdf_filter(mut doc: PdfDoc, name: [u8], setting: PdfVal, data: [u8]) -> Option<Vec<u8>> {
+    if name.eq(b"Crypt") { return .Some(data.to_vec()) }
+    let room = PDF_MAX_BYTES - doc.unpacked
+    let out: Vec<u8> = []
+    let good = true
+    let predicted = false
+    if name.eq(b"FlateDecode") || name.eq(b"Fl") {
+        let cut = false
+        good = pdf_flate(data, room, mut out, mut cut)
+        if cut { doc.torn += 1 }
+        predicted = true
+    } else if name.eq(b"LZWDecode") || name.eq(b"LZW") {
+        let early = pdf_count(mut doc, setting, b"EarlyChange") != 0
+        good = pdf_lzw(data, early, room, mut out)
+        predicted = true
+    } else if name.eq(b"ASCIIHexDecode") || name.eq(b"AHx") {
+        out = pdf_hex_bytes(data)
+    } else if name.eq(b"ASCII85Decode") || name.eq(b"A85") {
+        out = pdf_ascii85(data)
+    } else if name.eq(b"RunLengthDecode") || name.eq(b"RL") {
+        pdf_run_length(data, room, mut out)
+    } else {
+        return .None
+    }
+    if out.len() >= room {
+        doc.unpacked = PDF_MAX_BYTES
+        doc.fail_with("over 200 MB unpacked")
+        return .None
+    }
+    doc.unpacked += out.len()
+    if !good {
+        doc.torn += 1
+        return .None
+    }
+    if predicted { return .Some(pdf_unpredict(mut doc, setting, move out)) }
+    .Some(out)
+}
+
+fn pdf_flate(data: [u8], room: u64, mut out: Vec<u8>, mut cut: bool) -> bool {
+    let options = std.compress.deflate.Options { max_out: room }
+    let framed = data.len() >= 2 && data[0] % 16 == 8 && (data[0].to_u32() * 256 + data[1].to_u32()) % 31 == 0
+    try {
+        let state = if framed {
+            std.compress.deflate.inflate_zlib_prefix_into(data, options, mut out)?
+        } else {
+            std.compress.deflate.inflate_prefix_into(data, options, std.compress.deflate.WINDOW, mut out)?
+        }
+        if state is .NeedInput { .. } { cut = true }
+        true
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => {
+            out.resize_u8(room, 0)
+            true
+        },
+        std.compress.deflate.Error.Malformed => false,
+        std.compress.deflate.Error.Truncated => false,
+        std.compress.deflate.Error.ChecksumMismatch => false,
+        std.compress.deflate.Error.BlockLimit => false,
+        std.compress.deflate.Error.UnsupportedDictionary => false,
+    }
+}
+
+fn pdf_lzw(data: [u8], early: bool, room: u64, mut out: Vec<u8>) -> bool {
+    let prefix: Vec<u16> = Vec.filled(4096, 0)
+    let last: Vec<u8> = Vec.filled(4096, 0)
+    let size: Vec<u32> = Vec.filled(4096, 1)
+    for i in 0..256 { last[i] = i.to_u8() }
+    let next: u64 = 258
+    let width: u64 = 9
+    let held: u64 = 0
+    let bits: u64 = 0
+    let before: u64 = 256
+    let ahead: u64 = if early { 1 } else { 0 }
+    for b in data {
+        held = ((held << 8) | b.to_u64()) & 0xffff_ffff
+        bits += 8
+        if bits < width { continue }
+        bits -= width
+        let code = (held >> bits) & ((1 << width) - 1)
+        if code == 257 { return true }
+        if code == 256 {
+            next = 258
+            width = 9
+            before = 256
+            continue
+        }
+        if code > next || (code == next && before == 256) || (before == 256 && code > 255) { return false }
+        let from = if code == next { before } else { code }
+        let count = size[from].to_u64()
+        let at = out.len()
+        if at + count + 1 >= room {
+            out.resize_u8(room, 0)
+            return true
+        }
+        out.resize_u8(at + count, 0)
+        let walk = from
+        let place = at + count
+        while place > at {
+            place -= 1
+            out[place] = last[walk]
+            walk = prefix[walk].to_u64()
+        }
+        let head = out[at]
+        if code == next { out.push(head) }
+        if before != 256 && next < 4096 {
+            prefix[next] = before.to_u16()
+            last[next] = head
+            size[next] = size[before] + 1
+            next += 1
+        }
+        before = code
+        if next + ahead >= 2048 {
+            width = 12
+        } else if next + ahead >= 1024 {
+            width = 11
+        } else if next + ahead >= 512 {
+            width = 10
+        }
+    }
+    true
+}
+
+fn pdf_ascii85(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() / 5 * 4 + 4)
+    let group: u64 = 0
+    let count: u64 = 0
+    for b in data {
+        if b == '~' { break }
+        if b == 'z' && count == 0 {
+            out.push_u32_be(0)
+            continue
+        }
+        if b < '!' || b > 'u' { continue }
+        group = group * 85 + (b - '!').to_u64()
+        count += 1
+        if count == 5 {
+            out.push_u32_be(group.to_u32())
+            group = 0
+            count = 0
+        }
+    }
+    if count > 1 {
+        for _ in count..5 { group = group * 85 + 84 }
+        for i in 1..count { out.push((group >> (32 - 8 * i)).to_u8()) }
+    }
+    out
+}
+
+fn pdf_run_length(data: [u8], room: u64, mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < data.len() && data[i] != 128 {
+        let n = data[i].to_u64()
+        i += 1
+        if out.len() + 128 >= room {
+            out.resize_u8(room, 0)
+            return
+        }
+        if n < 128 {
+            let end = std.num.min<u64>(i + n + 1, data.len())
+            out.push_bytes(data[i..end])
+            i = end
+        } else if i < data.len() {
+            out.resize_u8(out.len() + 257 - n, data[i])
+            i += 1
+        }
+    }
+}
+
+fn pdf_setting(mut doc: PdfDoc, setting: PdfVal, key: [u8], usual: u64, limit: u64) -> u64 {
+    let n = pdf_count(mut doc, setting, key)
+    if n == PDF_NO || n == 0 { usual } else { std.num.min<u64>(n, limit) }
+}
+
+fn pdf_unpredict(mut doc: PdfDoc, setting: PdfVal, move data: Vec<u8>) -> Vec<u8> {
+    let predictor = pdf_setting(mut doc, setting, b"Predictor", 1, 100)
+    if predictor < 2 { return data }
+    let colors = pdf_setting(mut doc, setting, b"Colors", 1, 64)
+    let depth = pdf_setting(mut doc, setting, b"BitsPerComponent", 8, 16)
+    let columns = pdf_setting(mut doc, setting, b"Columns", 1, 10_000_000)
+    let row = (colors * depth * columns + 7) / 8
+    let pixel = std.num.max<u64>(1, colors * depth / 8)
+    if predictor > 2 { return pdf_png(data, row, pixel) }
+    if depth != 8 { return data }
+    let i: u64 = 0
+    while i < data.len() {
+        if i % row >= pixel { data[i] = data[i].wrapping_add(data[i - pixel]) }
+        i += 1
+    }
+    data
+}
+
+fn pdf_png(data: [u8], row: u64, pixel: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let i: u64 = 0
+    let line: u64 = 0
+    while i < data.len() {
+        let kind = data[i]
+        i += 1
+        let end = std.num.min<u64>(i + row, data.len())
+        let start = line * row
+        while i < end {
+            let at = out.len()
+            let left: u8 = if at >= start + pixel { out[at - pixel] } else { 0 }
+            let up: u8 = if line > 0 { out[at - row] } else { 0 }
+            let corner: u8 = if line > 0 && at >= start + pixel { out[at - row - pixel] } else { 0 }
+            out.push(data[i].wrapping_add(pdf_guess(kind, left, up, corner)))
+            i += 1
+        }
+        line += 1
+    }
+    out
+}
+
+fn pdf_guess(kind: u8, left: u8, up: u8, corner: u8) -> u8 {
+    if kind == 1 { return left }
+    if kind == 2 { return up }
+    if kind == 3 { return ((left.to_u32() + up.to_u32()) / 2).to_u8() }
+    if kind != 4 { return 0 }
+    let a = left.to_i32()
+    let b = up.to_i32()
+    let c = corner.to_i32()
+    let pa = pdf_apart(b, c)
+    let pb = pdf_apart(a, c)
+    let pc = pdf_apart(a + b, c + c)
+    if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { corner }
+}
+
+fn pdf_apart(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+fn pdf_set(mut doc: PdfDoc, number: u64, e: PdfEntry, over_free: bool) {
+    if number > PDF_MAX_NUMBER || (number > 100_000 && number > doc.bufs[0].len()) { return }
+    while doc.entries.len() <= number {
+        doc.entries.push(PdfEntry { kind: PDF_UNSET, first: 0, second: 0 })
+        doc.pack_of.push(0)
+    }
+    let now = doc.entries[number].kind
+    if now == PDF_UNSET || (over_free && now == PDF_FREE) { doc.entries[number] = e }
+}
+
+fn pdf_trailer(mut doc: PdfDoc, dict: PdfVal, mut queue: Vec<(u64, bool)>) {
+    let root = pdf_field(mut doc, dict, b"Root")
+    if doc.root == PDF_NULL { doc.root = root }
+    let encrypt = pdf_field(mut doc, dict, b"Encrypt")
+    if doc.encrypt == PDF_NULL { doc.encrypt = encrypt }
+    let previous = pdf_count(mut doc, dict, b"Prev")
+    if previous != PDF_NO { queue.push((previous, false)) }
+    let hybrid = pdf_count(mut doc, dict, b"XRefStm")
+    if hybrid != PDF_NO { queue.push((hybrid, true)) }
+}
+
+fn pdf_table(mut doc: PdfDoc, from: u64, mut queue: Vec<(u64, bool)>) -> bool {
+    let at = from
+    while true {
+        at = pdf_next(doc.bufs[0], at)
+        let first = pdf_digits(doc.bufs[0], mut at)
+        if first == PDF_NO { break }
+        at = pdf_next(doc.bufs[0], at)
+        let count = pdf_digits(doc.bufs[0], mut at)
+        if count == PDF_NO { return false }
+        for i in 0..count {
+            at = pdf_next(doc.bufs[0], at)
+            let offset = pdf_digits(doc.bufs[0], mut at)
+            at = pdf_next(doc.bufs[0], at)
+            let generation = pdf_digits(doc.bufs[0], mut at)
+            at = pdf_next(doc.bufs[0], at)
+            if offset == PDF_NO || generation == PDF_NO || at >= doc.bufs[0].len() { return false }
+            let used = doc.bufs[0][at] == 'n'
+            if !used && doc.bufs[0][at] != 'f' { return false }
+            at += 1
+            if i == 0 && first == 1 && !used && offset == 0 && generation == 65535 { first = 0 }
+            let kind = if used { PDF_PLAIN } else { PDF_FREE }
+            if offset < PDF_MAX_FILE { pdf_set(mut doc, first + i, PdfEntry { kind, first: offset.to_u32(), second: 0 }, false) }
+        }
+    }
+    let b = doc.bufs[0].view_of()
+    if at + 7 > b.len() || !std.bytes.eq(b[at..at + 7], b"trailer") { return false }
+    let dict = pdf_value_at(mut doc, 0, at + 7)
+    if !doc.is_dict(dict) { return false }
+    pdf_trailer(mut doc, dict, mut queue)
+    true
+}
+
+fn pdf_cell(data: [u8], at: u64, width: u64, usual: u64) -> u64 {
+    if width == 0 { return usual }
+    let value: u64 = 0
+    for i in at..at + width { value = ((value & 0xff_ffff_ffff) << 8) | data[i].to_u64() }
+    value
+}
+
+fn pdf_table_stream(mut doc: PdfDoc, from: u64, over_free: bool, mut queue: Vec<(u64, bool)>) -> bool {
+    let head = pdf_header(doc.bufs[0], from)
+    if head.0 == PDF_NO { return false }
+    let dict = pdf_value_at(mut doc, 0, head.1)
+    let shape = pdf_at(mut doc, dict, b"W")
+    let widths: Vec<u64> = []
+    for w in pdf_items(mut doc, shape, 3) { widths.push(pdf_whole(doc, w)) }
+    if widths.len() < 3 || widths[0] > 8 || widths[1] > 8 || widths[2] > 8 { return false }
+    let row = widths[0] + widths[1] + widths[2]
+    let .Some(data) = pdf_stream(mut doc, dict) else { return false }
+    let ranges: Vec<u64> = []
+    let index = pdf_at(mut doc, dict, b"Index")
+    for v in pdf_items(mut doc, index, 200_000) { ranges.push(pdf_whole(doc, v)) }
+    if ranges.len() < 2 { ranges = [0, PDF_MAX_NUMBER] }
+    let at: u64 = 0
+    for r in 0..ranges.len() / 2 {
+        let first = ranges[r * 2]
+        let count = ranges[r * 2 + 1]
+        if first > PDF_MAX_NUMBER || row == 0 { break }
+        let i: u64 = 0
+        while i < count && at + row <= data.len() {
+            let kind = pdf_cell(data, at, widths[0], 1)
+            let second = pdf_cell(data, at + widths[0], widths[1], 0)
+            let third = pdf_cell(data, at + widths[0] + widths[1], widths[2], 0)
+            at += row
+            if second < PDF_MAX_FILE && third < PDF_MAX_FILE {
+                let sort = if kind == 1 { PDF_PLAIN } else if kind == 2 { PDF_PACKED } else { PDF_FREE }
+                pdf_set(mut doc, first + i, PdfEntry { kind: sort, first: second.to_u32(), second: third.to_u32() }, over_free)
+            }
+            i += 1
+        }
+    }
+    pdf_trailer(mut doc, dict, mut queue)
+    true
+}
+
+fn pdf_section(mut doc: PdfDoc, offset: u64, over_free: bool, mut queue: Vec<(u64, bool)>) -> bool {
+    let n = doc.bufs[0].len()
+    if offset >= n { return false }
+    let at = pdf_next(doc.bufs[0], offset)
+    if at + 4 < n && std.bytes.eq(doc.bufs[0].view_of()[at..at + 4], b"xref") {
+        return pdf_table(mut doc, at + 4, mut queue)
+    }
+    pdf_table_stream(mut doc, at, over_free, mut queue)
+}
+
+fn pdf_load(mut doc: PdfDoc) -> bool {
+    let b = doc.bufs[0].view_of()
+    let head = std.bytes.find(b, 0, std.num.min<u64>(b.len(), 4096), b"%PDF-")
+    if head < std.num.min<u64>(b.len(), 4096) { doc.shift = head }
+    let .Some(mark) = std.bytes.rfind(b, b"startxref") else { return false }
+    let at = pdf_next(b, mark + 9)
+    let offset = pdf_digits(b, mut at)
+    let queue: Vec<(u64, bool)> = [(offset, false)]
+    let seen: Vec<u64> = []
+    doc.flat = true
+    let good = true
+    while good && queue.try_pop() is .Some(section) {
+        if seen.contains(section.0) { continue }
+        if seen.len() > 4096 { break }
+        seen.push(section.0)
+        if section.0 >= PDF_MAX_FILE {
+            good = false
+        } else if !pdf_section(mut doc, section.0, section.1, mut queue) {
+            good = doc.shift > 0 && pdf_section(mut doc, section.0 + doc.shift, section.1, mut queue)
+        }
+    }
+    doc.flat = false
+    good && doc.root != PDF_NULL
+}
+
+fn pdf_found_before(b: [u8], word: u64) -> Option<PdfFound> {
+    let i = word
+    while i > 0 && pdf_blank(b[i - 1]) { i -= 1 }
+    let generation = i
+    while i > 0 && pdf_digit(b[i - 1]) { i -= 1 }
+    if i == generation || i == 0 || !pdf_blank(b[i - 1]) { return .None }
+    while i > 0 && pdf_blank(b[i - 1]) { i -= 1 }
+    let end = i
+    while i > 0 && pdf_digit(b[i - 1]) && end - i < 12 { i -= 1 }
+    let at = i
+    let number = pdf_digits(b, mut at)
+    if number > PDF_MAX_NUMBER { return .None }
+    .Some(PdfFound { start: i, number, body: word + 3 })
+}
+
+fn pdf_rebuild(mut doc: PdfDoc) {
+    doc.bufs.truncate(1)
+    doc.entries = []
+    doc.packs = []
+    doc.pack_of = []
+    doc.root = PDF_NULL
+    doc.encrypt = PDF_NULL
+    doc.unpacked = 0
+    doc.work = 0
+    doc.torn = 0
+    let n = doc.bufs[0].len()
+    let holders: Vec<(u64, u64)> = []
+    let catalog = PDF_NULL
+    let at: u64 = 0
+    let object_end: u64 = 0
+    let stream_end: u64 = 0
+    while at < n && doc.fault.len() == 0 {
+        let word = std.bytes.find(doc.bufs[0], at, n, b"obj")
+        if word == n { break }
+        at = word + 3
+        let .Some(found) = pdf_found_before(doc.bufs[0], word) else { continue }
+        if object_end < at { object_end = std.bytes.find(doc.bufs[0], at, n, b"endobj") }
+        let limited = doc.bufs[0].view_of()[..object_end]
+        let from = pdf_next(limited, found.body)
+        let end = pdf_value_end(limited, from, true)
+        doc.charge(end - std.num.min<u64>(from, end) + 16)
+        let body = PdfVal { buf: 0, at: from.to_u32(), end: end.to_u32() }
+        pdf_set(mut doc, found.number, PdfEntry { kind: PDF_PLAIN, first: 0, second: 0 }, true)
+        if found.number >= doc.entries.len() { continue }
+        doc.entries[found.number] = PdfEntry { kind: PDF_PLAIN, first: found.start.to_u32(), second: 0 }
+        at = std.num.max<u64>(at, end)
+        let kind = pdf_field(mut doc, body, b"Type")
+        if pdf_named(doc, kind, b"Catalog") { catalog = body }
+        if pdf_named(doc, kind, b"ObjStm") { holders.push((found.number, found.start)) }
+        if pdf_named(doc, kind, b"XRef") { pdf_adopt(mut doc, body) }
+        if pdf_stream_start(doc.bufs[0], body) != PDF_NO {
+            if stream_end < at { stream_end = std.bytes.find(doc.bufs[0], at, n, b"endstream") }
+            if stream_end < n { at = stream_end }
+        }
+    }
+    pdf_old_trailers(mut doc)
+    if doc.root == PDF_NULL { doc.root = catalog }
+    if !pdf_encrypted(mut doc) { pdf_spread(mut doc, holders) }
+    if doc.root == PDF_NULL { doc.root = pdf_catalog(mut doc) }
+    doc.stale = false
+    doc.rebuilt = true
+}
+
+fn pdf_catalog(mut doc: PdfDoc) -> PdfVal {
+    for number in 0..doc.entries.len() {
+        if doc.entries[number].kind != PDF_PACKED { continue }
+        let v = pdf_object(mut doc, number)
+        if pdf_is(mut doc, v, b"Type", b"Catalog") { return v }
+    }
+    PDF_NULL
+}
+
+fn pdf_adopt(mut doc: PdfDoc, dict: PdfVal) {
+    let root = pdf_field(mut doc, dict, b"Root")
+    if root != PDF_NULL { doc.root = root }
+    let encrypt = pdf_field(mut doc, dict, b"Encrypt")
+    if encrypt != PDF_NULL { doc.encrypt = encrypt }
+}
+
+fn pdf_old_trailers(mut doc: PdfDoc) {
+    let n = doc.bufs[0].len()
+    let at: u64 = 0
+    while at < n && doc.fault.len() == 0 {
+        at = std.bytes.find(doc.bufs[0], at, n, b"trailer")
+        if at == n { break }
+        at += 7
+        let dict = pdf_value_at(mut doc, 0, at)
+        if doc.is_dict(dict) { pdf_adopt(mut doc, dict) }
+    }
+}
+
+fn pdf_spread(mut doc: PdfDoc, holders: [(u64, u64)]) {
+    for h in holders {
+        let holder = doc.entries[h.0]
+        if holder.kind != PDF_PLAIN || holder.first.to_u64() != h.1 { continue }
+        let slot = pdf_open_pack(mut doc, h.0)
+        if slot == NONE { continue }
+        let count = doc.packs[slot.to_u64()].numbers.len()
+        for i in 0..count {
+            let number = doc.packs[slot.to_u64()].numbers[i].to_u64()
+            pdf_set(mut doc, number, PdfEntry { kind: PDF_FREE, first: 0, second: 0 }, true)
+            if number >= doc.entries.len() { continue }
+            let now = doc.entries[number]
+            if now.kind == PDF_PLAIN && now.first.to_u64() > h.1 { continue }
+            doc.entries[number] = PdfEntry { kind: PDF_PACKED, first: h.0.to_u32(), second: i.to_u32() }
+        }
+    }
+}
+
+fn pdf_encrypted(mut doc: PdfDoc) -> bool {
+    if doc.encrypt == PDF_NULL { return false }
+    let encrypt = doc.encrypt
+    let dict = pdf_resolve(mut doc, encrypt)
+    let version = pdf_count(mut doc, dict, b"V")
+    if version != 4 && version != 5 { return true }
+    let streams = pdf_at(mut doc, dict, b"StmF")
+    streams != PDF_NULL && !pdf_named(doc, streams, b"Identity")
+}
+
+fn pdf_pages(mut doc: PdfDoc) -> Vec<PdfPage> {
+    let pages: Vec<PdfPage> = []
+    let root = doc.root
+    let catalog = pdf_resolve(mut doc, root)
+    let top = pdf_field(mut doc, catalog, b"Pages")
+    let seen: Vec<bool> = Vec.filled(doc.entries.len(), false)
+    let stack: Vec<PdfNode> = [PdfNode { value: top, resources: PDF_NULL, depth: 0 }]
+    while doc.fault.len() == 0 && stack.try_pop() is .Some(node) {
+        doc.charge(16)
+        let number = pdf_reference_of(doc, node.value)
+        let dict = pdf_resolve(mut doc, node.value)
+        if !doc.is_dict(dict) { continue }
+        let own = pdf_at(mut doc, dict, b"Resources")
+        let resources = if own == PDF_NULL { node.resources } else { own }
+        let kids = pdf_at(mut doc, dict, b"Kids")
+        if kids == PDF_NULL {
+            if !pdf_is(mut doc, dict, b"Type", b"Pages") { pages.push(PdfPage { value: dict, resources }) }
+            if pages.len() > PDF_MAX_PAGES { doc.fail_with("over 20,000 pages") }
+            continue
+        }
+        if node.depth >= PDF_MAX_DEPTH {
+            doc.fail_with("page tree too deep")
+            continue
+        }
+        if number < seen.len() {
+            if seen[number] { continue }
+            seen[number] = true
+        }
+        let items = pdf_items(mut doc, kids, 100_000)
+        items.reverse()
+        for kid in items { stack.push(PdfNode { value: kid, resources, depth: node.depth + 1 }) }
+    }
+    pages
+}
+
+fn pdf_loose_pages(mut doc: PdfDoc) -> Vec<PdfPage> {
+    let pages: Vec<PdfPage> = []
+    for number in 0..doc.entries.len() {
+        if doc.fault.len() > 0 || pages.len() >= PDF_MAX_PAGES { break }
+        let v = pdf_object(mut doc, number)
+        if !doc.is_dict(v) || !pdf_is(mut doc, v, b"Type", b"Page") { continue }
+        let resources = PDF_NULL
+        let holder = v
+        for _ in 0..PDF_MAX_DEPTH {
+            resources = pdf_at(mut doc, holder, b"Resources")
+            if resources != PDF_NULL { break }
+            holder = pdf_at(mut doc, holder, b"Parent")
+            if holder == PDF_NULL { break }
+        }
+        pages.push(PdfPage { value: v, resources })
+    }
+    pages
+}
+
+fn pdf_contents(mut doc: PdfDoc, page: PdfVal) -> Vec<u8> {
+    let contents = pdf_at(mut doc, page, b"Contents")
+    let parts: Vec<PdfVal> = if doc.is_dict(contents) { [contents] } else { pdf_items(mut doc, contents, 100_000) }
+    let joined: Vec<u8> = []
+    for part in parts {
+        let v = pdf_resolve(mut doc, part)
+        if pdf_stream(mut doc, v) is .Some(data) {
+            if joined.len() + data.len() >= PDF_MAX_BYTES {
+                doc.fail_with("over 200 MB unpacked")
+                break
+            }
+            joined.push_bytes(data)
+            joined.push('\n')
+        } else if part != PDF_NULL && v == PDF_NULL {
+            doc.torn += 1
+        }
+    }
+    joined
+}
+
+fn pdf_read(mut doc: PdfDoc, loose: bool) -> PdfText {
+    let out = PdfText { lines: [], pages: 0, shown: 0, lost: 0, bytes: 0 }
+    if pdf_encrypted(mut doc) {
+        doc.fail_with("encrypted")
+        return out
+    }
+    let pages = pdf_pages(mut doc)
+    if pages.len() == 0 && loose { pages = pdf_loose_pages(mut doc) }
+    let fonts = PdfFonts { fonts: [], by_object: Vec.filled(doc.entries.len(), 0), by_place: [], glyphs: pdf_glyph_table(), quiet: Vec.filled(doc.entries.len(), false) }
+    for page in pages {
+        if doc.fault.len() > 0 { break }
+        let content = pdf_contents(mut doc, page.value)
+        pdf_page_text(mut doc, mut fonts, move content, page.resources, mut out)
+    }
+    out
+}
+
+fn pdf_verdict(doc: PdfDoc, found: PdfText) -> str {
+    if doc.fault.len() > 0 { return doc.fault.clone() }
+    let mapped = found.lost * 5 <= found.shown
+    if mapped && found.lines.len() > 0 { return "" }
+    if found.pages == 0 || doc.torn > 0 || doc.rebuilt { return "damaged" }
+    if mapped { "no text layer" } else { "fonts without a Unicode map" }
+}
+
+pub fn extract_pdf(src: [u8]) -> Facts {
+    let facts = facts_new(.Pdf)
+    if src.len() >= PDF_MAX_FILE {
+        facts.unreadable = "too large"
+        return facts
+    }
+    facts.symbols[0].end_byte = src.len().to_u32()
+    let doc = PdfDoc {
+        bufs: [src.to_vec()]
+        entries: []
+        packs: []
+        pack_of: []
+        root: PDF_NULL
+        encrypt: PDF_NULL
+        shift: 0
+        unpacked: 0
+        work: 0
+        torn: 0
+        stale: false
+        rebuilt: false
+        flat: false
+        fault: ""
+    }
+    let loaded = pdf_load(mut doc)
+    let found = PdfText { lines: [], pages: 0, shown: 0, lost: 0, bytes: 0 }
+    if loaded { found = pdf_read(mut doc, false) }
+    if doc.fault.len() == 0 && (!loaded || doc.stale || found.pages == 0) {
+        pdf_rebuild(mut doc)
+        let again = pdf_read(mut doc, true)
+        if doc.fault.len() > 0 || again.shown >= found.shown { found = again }
+    }
+    facts.parse_errors = doc.torn + (if doc.rebuilt { 1 } else { 0 })
+    facts.unreadable = pdf_verdict(doc, found)
+    if facts.unreadable.len() == 0 { pdf_fill(mut facts, move found) }
+    facts
+}
+
+fn pdf_fill(mut facts: Facts, move found: PdfText) {
+    let line: u32 = 0
+    let owner: u32 = 0
+    for l in move found.lines {
+        line += 1
+        while owner <= l.page {
+            owner += 1
+            facts.symbols.push(pdf_section_named(owner, line))
+        }
+        facts.symbols[owner.to_u64()].end_line = line
+        facts.passages.push(PassageFact { symbol: owner, line, text: l.text })
+    }
+    while owner < found.pages {
+        owner += 1
+        facts.symbols.push(pdf_section_named(owner, std.num.max<u32>(line, 1)))
+    }
+    facts.lines = line
+    facts.symbols[0].end_line = std.num.max<u32>(line, 1)
+}
+
+fn pdf_section_named(page: u32, line: u32) -> SymbolFact {
+    SymbolFact {
+        kind: .Section
+        name: "Page ${page}"
+        owner: 0
+        start_byte: 0
+        end_byte: 0
+        start_line: line
+        end_line: line
+        signature: ""
+        returns: ""
+        min_args: 0
+        max_args: ANY_ARGS
+        exported: true
+        body_hash: 0
+        body_tokens: 0
+    }
+}

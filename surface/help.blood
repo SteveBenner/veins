@@ -1,0 +1,74 @@
+namespace veins
+
+struct PaVerb {
+    verb: str
+    form: str
+    about: str
+    flags: Vec<str>
+    example: str
+}
+
+fn pa_verb(verb: str, form: str, about: str, flags: [str], example: str) -> PaVerb {
+    PaVerb { verb: verb.clone(), form: form.clone(), about: about.clone(), flags: flags.to_vec(), example: example.clone() }
+}
+
+fn pa_what(what: str) -> Vec<str> {
+    ["WHAT: $what; without it, every one is listed by what it acts on", "--places: name every place, not one for each different thing", "--limit N: at most N lines, 30 by default"]
+}
+
+fn pa_verbs() -> Vec<PaVerb> {
+    let limit = "--limit N: at most N lines per list, 30 by default"
+    [
+        pa_verb("find", "NAME, or find NAME ...", "definition, signature, callers, and callees", ["find takes up to $LK_BATCH names in one checkout with a limit per name", "--all: one name in every repository of the workspace", limit.clone()], "veins find open_session close_session")
+        pa_verb("ask", "ask find NAME -- impact NAME -- trace A B -- pack NAME", "up to 64 questions on the same checkout snapshot", ["separate independent questions with --", "use each verb's normal limits for its section"], "veins ask find open_session -- impact open_session -- pack open_session --tokens 600")
+        pa_verb("changes", "changes [--since ID | A B]", "changes to callers, imports, and certainty since a saved graph", ["--since ID: compare with the printed checkout checkpoint", "A B: from A to B, each a checkpoint, a worktree, its branch, or another checkout by path", limit.clone()], "veins changes")
+        pa_verb("outline", "outline FILE", "the symbols of a file with line numbers", ["FILE: a path, a unique end of a path, or a folder", limit.clone()], "veins outline state/refresh.blood")
+        pa_verb("links", "links [FOLDER or FILE]", "which files call or import which others, strongest first", ["FOLDER: only files in it, with paths from the root of the checkout", "FILE: who calls or imports it, and what it calls or imports", "--groups: the parts of the checkout by folder, and how they depend on each other", "--files: also list every file with its lines and symbols", "(inferred): no call or import behind the link is proven", limit.clone()], "veins links lib --limit 60")
+        pa_verb("cycles", "cycles [FOLDER]", "files that import each other in a circle", ["FOLDER: only circles inside it", limit.clone()], "veins cycles lib")
+        pa_verb("hot", "hot", "the functions with the most distinct callers", [limit.clone()], "veins hot --limit 10")
+        pa_verb("query", "query KIND [FIELD=VALUE ...]", "symbols or edges of the graph that fit every condition", ["KIND: function, class, file, symbol, call, import, edge, or another from --schema", "FIELD=A,B or FIELD~TEXT or FIELD=5..9: != and !~ turn it around", "--sort FIELD: largest first", "--count FIELD: how many for each value", "--schema: the kinds and fields", limit.clone()], "veins query function callers=20.. path!~test --sort callers")
+        pa_verb("context", "context TASK", "code files and symbols that share words with a task", ["TASK: one sentence in quotes; it matches words, not meaning", "--limit N: at most N files, 10 by default"], "veins context 'refuse an upload over the size limit'")
+        pa_verb("search", "search TEXT", "text in code and documents, with the enclosing function or section", ["TEXT: an upper-case letter makes the search case-sensitive", "--regex: TEXT is a regular expression", "--in PART: only paths that contain PART", "--all: every repository of the workspace", "--first: stop at the first matching path and line, without totals", limit.clone()], "veins search 'timed out' --in lib/")
+        pa_verb("impact", "impact [NAME]", "what reaches NAME; without NAME, what reaches the symbols you changed since HEAD", ["--in PART: only a NAME whose path contains PART", limit.clone()], "veins impact open_session")
+        pa_verb("tests", "tests [FILE or NAME]", "test files that reach it; without a name, those that reach what you changed since HEAD", ["FILE or NAME: a path, a unique end of a path, or a symbol", limit.clone()], "veins tests open_session")
+        pa_verb("trace", "trace A B", "how A reaches B through calls", [], "veins trace main write_atomic")
+        pa_verb("resolve", "resolve FILE LINE COLUMN", "ask the trusted local TypeScript compiler about an uncertain target", ["--refresh: skip cached evidence", "LINE and COLUMN start at 1, COLUMN counts UTF-16 units", "set VEINS_TS_NODE and VEINS_TYPESCRIPT to absolute, trusted tools"], "veins resolve src/project.ts 42 12")
+        pa_verb("pack", "pack NAME or pack FILE:LINE", "source and adjacent signatures for one definition", ["--tokens N: token budget, default 2000", "several matches: choose an owner or a definition location before reading source"], "veins pack state/refresh.blood:343 --tokens 1500")
+        pa_verb("status", "status [FILE] [--deep]", "check source coverage, graph freshness, and skipped files", ["--deep: read parser facts across the checkout instead of selecting one file", "FILE: inspect one path in this checkout", "an empty caller list covers indexed links only"], "veins status main.blood")
+        pa_verb("size", "size", "bytes and lines by folder and file type, and the size of the veins store", ["--graph: count nodes, edges by kind, call pairs, ambiguous candidates, and loose references", "--clean: delete store files that no existing checkout uses", "--clean CHECKOUT: delete the store of one checkout, by path or folder name; its own files stay", limit.clone()], "veins size")
+        pa_verb("repos", "repos", "the checkouts that have a veins store", [limit.clone()], "veins repos")
+        pa_verb("clash", "clash", "functions that two or more worktrees changed, and changes in one that break callers in another", ["--same: also list the functions that worktrees changed in the same way", limit.clone()], "veins clash")
+        pa_verb("dedupe", "dedupe", "the same function in several places, even when names or layout differ", ["--near: also functions that make the same calls in the same order and differ by at most 10% in length", "--all: copies across every repository of the workspace", limit.clone()], "veins dedupe --near")
+        pa_verb("break", "break", "calls to missing members, wrong argument counts, imports of missing files, and code that nothing calls", ["--possible: also what is only inferred", "--exported: also list exported functions that nothing here calls", limit.clone()], "veins break")
+        pa_verb("drift", "drift", "documents that name missing code, copied modules that fell behind, and functions that changed on main", [limit.clone()], "veins drift")
+        pa_verb("forgot", "forgot", "files that usually change together with the ones you changed", [limit.clone()], "veins forgot")
+        pa_verb("risk", "risk", "files that change most often; advice only", ["--commits: every commit counts the same, over the whole history", limit.clone()], "veins risk --limit 10")
+        pa_verb("reads", "reads [WHAT]", "code that reads files or data", pa_what("part of a path, table, or key"), "veins reads config.yml")
+        pa_verb("writes", "writes [WHAT]", "code that writes files or data", pa_what("part of a path, table, or key"), "veins writes sessions")
+        pa_verb("sends", "sends [WHAT]", "code that sends requests", pa_what("part of a URL, host, or path"), "veins sends /api/")
+        pa_verb("deletes", "deletes [WHAT]", "code that deletes files or data", pa_what("part of a path or table"), "veins deletes tmp")
+        pa_verb("spawns", "spawns [WHAT]", "code that starts programs", pa_what("part of a command"), "veins spawns git")
+        pa_verb("raises", "raises [WHAT]", "code that raises errors", pa_what("part of an error name"), "veins raises NotFound")
+    ]
+}
+
+pub fn cmd_help(args: [str]) -> Answer {
+    let a = answer_new()
+    let verbs = pa_verbs()
+    if args.len() == 0 {
+        a.lines.push("veins answers questions about the code of the repository you are in. It checks for changes before answering.")
+        a.lines.push("Large local Linux checkouts use a watcher that exits after 60 idle seconds. Set VEINS_WATCH=0 for full checks, including memory-mapped writes.")
+        for v in verbs { a.lines.push("veins ${v.form}: ${v.about}") }
+        a.lines.push("veins help VERB: the flags of a verb and an example")
+        a.lines.push("(inferred) and (ambiguous, N candidates) mark what is not proven. Exit status: 0 answered, 1 nothing found, 2 wrong usage, 3 not readable.")
+        return a
+    }
+    for v in verbs {
+        if v.verb != args[0] { continue }
+        a.lines.push("veins ${v.form}: ${v.about}")
+        for f in v.flags { a.lines.push("  $f") }
+        a.lines.push("example: ${v.example}")
+        return a
+    }
+    usage("help [${std.text.join([v.verb.clone() for v in verbs], "|")}]")
+}

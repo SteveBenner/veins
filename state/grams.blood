@@ -1,0 +1,706 @@
+namespace veins
+
+const GM_MAGIC: u32 = 1296126806
+const GM_VERSION: u32 = 1
+const GM_HEADER: u64 = 72
+const GM_LEADS: u64 = 4096
+const GM_RUN_FILES: u64 = 256
+const GM_RUN_BYTES: u64 = 4194304
+const GM_SCAN_LIMIT: u64 = 67108864
+const GM_POSTS_LIMIT: u64 = 4294967295
+
+const GM_SEARCHED: u8 = 1
+const GM_LOG: u8 = 2
+const GM_UNREADABLE: u8 = 4
+const GM_INDEXED: u8 = 8
+
+pub linear struct Grams {
+    priv map: std.ReadMap
+    priv files: u64
+    priv keys: u64
+    priv leads_at: u64
+    priv lows_at: u64
+    priv sums_at: u64
+    priv ends_at: u64
+    priv oids_at: u64
+    priv paths_at: u64
+    priv pool_at: u64
+    priv posts_at: u64
+}
+
+struct GmRun {
+    ids: Vec<u32>
+    leads: Vec<u32>
+    bytes: Vec<u8>
+    lost: Vec<u32>
+}
+
+struct GmPart {
+    lows: Vec<u16>
+    ends: Vec<u32>
+    bytes: Vec<u8>
+}
+
+struct GmCarried {
+    first: Vec<u32>
+    next: Vec<u32>
+    fresh: Vec<u32>
+}
+
+enum GmFound {
+    Every
+    Files(Vec<u32>)
+}
+
+pub fn grams_path(root: str, c: Checkout) -> str { "${graph_path(root, c)}.grams" }
+
+fn gm_flags(f: SourceFile) -> u8 {
+    let out: u8 = 0
+    let log = is_session_log(f.path)
+    if log { out |= GM_LOG }
+    if f.unreadable.len() > 0 { out |= GM_UNREADABLE }
+    if !re_is_searched(f, true) { return out }
+    out |= GM_SEARCHED
+    let shut = f.unreadable.len() > 0 && f.language != .Unknown
+    if !shut && !re_has_passages(f.language) && f.oid.len() >= 40 && f.size <= GM_SCAN_LIMIT { out |= GM_INDEXED }
+    out
+}
+
+fn gm_raw_oid(oid: str) -> Vec<u8> {
+    let raw = std.enc.hex_decode_vec(if oid.len() >= 40 { oid[..40] } else { "" }) catch { std.Malformed { .. } => [] }
+    raw.resize_u8(20, 0)
+    raw
+}
+
+fn gm_is_content(src: [u8], oid: str) -> bool {
+    let format: git.ObjectFormat = if oid.len() == 64 { .Sha256 } else { .Sha1 }
+    git.Oid.hash_object(format, .Blob, src).to_hex() == oid
+}
+
+fn gm_put_gap(mut out: Vec<u8>, size: u32) {
+    let gap = size
+    while gap >= 128 {
+        out.push(((gap & 127) | 128).to_u8())
+        gap = gap >> 7
+    }
+    out.push(gap.to_u8())
+}
+
+fn gm_gap_size(gap: u32) -> u32 {
+    if gap < 128 { 1 } else if gap < 16384 { 2 } else if gap < 2097152 { 3 } else if gap < 268435456 { 4 } else { 5 }
+}
+
+fn gm_gap(bytes: [u8], mut at: u64) -> u64 {
+    let x: u64 = 0
+    let shift: u64 = 0
+    while at < bytes.len() && shift < 35 {
+        let b = bytes[at].to_u64()
+        at += 1
+        x |= (b & 127) << shift
+        if b < 128 { return x }
+        shift += 7
+    }
+    GM_POSTS_LIMIT
+}
+
+fn gm_map_size(files: u64) -> u64 { (files + 7) / 8 }
+
+fn gm_sum(bytes: [u8]) -> u16 { (std.hash.xxh64(bytes, 0) & 65535).to_u16() }
+
+fn gm_run(c: Checkout, files: [SourceFile], ids: [u32]) -> GmRun needs { std.sys.Fs } {
+    let out = GmRun { ids: Vec.with_capacity(ids.len()), leads: Vec.with_capacity(257), bytes: [], lost: [] }
+    let seen = gram_seen_new()
+    let pairs: Vec<u32> = []
+    for i in 0..ids.len() {
+        let f = files[ids[i].to_u64()]
+        out.ids.push(ids[i])
+        let src = try read_file(c, f.path)
+        if src is .Ok(text) && gm_is_content(text, f.oid) {
+            collect_grams(text, mut seen)
+            pairs.reserve(seen.grams.len())
+            for g in seen.grams { pairs.push((g << 8) | i.to_u32()) }
+            forget_grams(mut seen)
+        } else {
+            out.lost.push(ids[i])
+        }
+    }
+    std.slice.sort_u32(mut pairs.view_of_mut())
+    out.bytes.reserve(pairs.len() * 2)
+    let at: u64 = 0
+    out.leads.push(0)
+    while at < pairs.len() {
+        let gram = pairs[at] >> 8
+        let lead = (gram >> 16).to_u64()
+        while out.leads.len() <= lead { out.leads.push(out.bytes.len().to_u32()) }
+        let end = at + 1
+        while end < pairs.len() && pairs[end] >> 8 == gram { end += 1 }
+        out.bytes.push_u16_le((gram & 65535).to_u16())
+        out.bytes.push((end - at - 1).to_u8())
+        for k in at..end { out.bytes.push((pairs[k] & 255).to_u8()) }
+        at = end
+    }
+    while out.leads.len() < 257 { out.leads.push(out.bytes.len().to_u32()) }
+    out
+}
+
+fn gm_part_new() -> GmPart { GmPart { lows: [], ends: [], bytes: [] } }
+
+fn gm_lead(runs: [GmRun], lead: u64, files: u64) -> GmPart {
+    let out = gm_part_new()
+    let total: u64 = 0
+    for r in runs { total += (r.leads[lead + 1] - r.leads[lead]).to_u64() }
+    if total == 0 { return out }
+    let after: Vec<u32> = Vec.filled(65536, 0)
+    let sizes: Vec<u32> = Vec.filled(65536, 0)
+    for r in runs {
+        let bytes = r.bytes.view_of()[r.leads[lead].to_u64()..r.leads[lead + 1].to_u64()]
+        let at: u64 = 0
+        while at < bytes.len() {
+            let low = std.bytes.load_u16_le(bytes, at).to_u64()
+            let last = at + 3 + bytes[at + 2].to_u64()
+            let next = after[low]
+            let size = sizes[low]
+            for k in at + 3..=last {
+                let id = r.ids[bytes[k].to_u64()]
+                size += gm_gap_size(id - next)
+                next = id + 1
+            }
+            after[low] = next
+            sizes[low] = size
+            at = last + 1
+        }
+    }
+    let map_size = gm_map_size(files).to_u32()
+    let starts: Vec<u32> = Vec.filled(65536, 0)
+    let end: u32 = 0
+    for low in 0..65536 {
+        if sizes[low] == 0 { continue }
+        starts[low] = end
+        end += std.num.min(sizes[low], map_size)
+        out.lows.push(low.to_u16())
+        out.ends.push(end)
+        after[low] = 0
+    }
+    out.bytes = Vec.filled(end.to_u64(), 0)
+    for r in runs {
+        let bytes = r.bytes.view_of()[r.leads[lead].to_u64()..r.leads[lead + 1].to_u64()]
+        let at: u64 = 0
+        while at < bytes.len() {
+            let low = std.bytes.load_u16_le(bytes, at).to_u64()
+            let last = at + 3 + bytes[at + 2].to_u64()
+            let to = starts[low].to_u64()
+            if sizes[low] >= map_size {
+                for k in at + 3..=last {
+                    let id = r.ids[bytes[k].to_u64()].to_u64()
+                    out.bytes[to + id / 8] |= 1 << (id & 7).to_u8()
+                }
+            } else {
+                let next = after[low]
+                for k in at + 3..=last {
+                    let id = r.ids[bytes[k].to_u64()]
+                    let gap = id - next
+                    next = id + 1
+                    while gap >= 128 {
+                        out.bytes[to] = ((gap & 127) | 128).to_u8()
+                        to += 1
+                        gap = gap >> 7
+                    }
+                    out.bytes[to] = gap.to_u8()
+                    to += 1
+                }
+                after[low] = next
+                starts[low] = to.to_u32()
+            }
+            at = last + 1
+        }
+    }
+    out
+}
+
+fn gm_ids(bytes: [u8], files: u64) -> Option<Vec<u32>> {
+    let out: Vec<u32> = Vec.with_capacity(bytes.len())
+    if bytes.len() == gm_map_size(files) {
+        for i in 0..bytes.len() {
+            let left = bytes[i]
+            while left != 0 {
+                let id = i * 8 + left.trailing_zeros().to_u64()
+                if id >= files { return .None }
+                out.push(id.to_u32())
+                left &= left - 1
+            }
+        }
+        return .Some(out)
+    }
+    let next: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let id = next + gm_gap(bytes, mut at)
+        if id >= files { return .None }
+        out.push(id.to_u32())
+        next = id + 1
+    }
+    .Some(out)
+}
+
+fn gm_put_list(mut out: GmPart, low: u16, ids: [u32], files: u64) {
+    if ids.len() == 0 { return }
+    let size: u32 = 0
+    let next: u32 = 0
+    for id in ids {
+        size += gm_gap_size(id - next)
+        next = id + 1
+    }
+    let from = out.bytes.len()
+    if size.to_u64() >= gm_map_size(files) {
+        out.bytes.resize_u8(from + gm_map_size(files), 0)
+        for id in ids { out.bytes[from + (id >> 3).to_u64()] |= 1 << (id & 7).to_u8() }
+    } else {
+        next = 0
+        for id in ids {
+            gm_put_gap(mut out.bytes, id - next)
+            next = id + 1
+        }
+    }
+    out.lows.push(low)
+    out.ends.push(out.bytes.len().to_u32())
+}
+
+fn gm_moved(ids: [u32], carried: GmCarried) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    let sorted = true
+    for old in ids {
+        let id = carried.first[old.to_u64()]
+        while id != NONE {
+            if out.len() > 0 && out[out.len() - 1] >= id { sorted = false }
+            out.push(id)
+            id = carried.next[id.to_u64()]
+        }
+    }
+    if !sorted { std.slice.sort_u32(mut out.view_of_mut()) }
+    out
+}
+
+fn gm_merged(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() || k < b.len() {
+        if k == b.len() || (i < a.len() && a[i] < b[k]) {
+            out.push(a[i])
+            i += 1
+        } else {
+            if i < a.len() && a[i] == b[k] { i += 1 }
+            out.push(b[k])
+            k += 1
+        }
+    }
+    out
+}
+
+fn gm_part_list(p: GmPart, i: u64) -> [u8] {
+    let from: u64 = if i == 0 { 0 } else { p.ends[i - 1].to_u64() }
+    p.bytes.view_of()[from..p.ends[i].to_u64()]
+}
+
+fn gm_with_old(g: Grams, carried: GmCarried, part: GmPart, lead: u64, files: u64) -> Option<GmPart> {
+    let out = gm_part_new()
+    let slot = gm_lead_from(g, lead << 4)
+    let end = gm_lead_from(g, (lead + 1) << 4)
+    let k: u64 = 0
+    while slot < end || k < part.lows.len() {
+        let old_low = if slot < end { gm_gram_at(g, slot) & 65535 } else { NONE }
+        let new_low = if k < part.lows.len() { part.lows[k].to_u32() } else { NONE }
+        let low = std.num.min(old_low, new_low)
+        let ids: Vec<u32> = []
+        if old_low == low {
+            ids = gm_moved(gm_ids(gm_list(g, slot)?, g.files)?, carried)
+            slot += 1
+        }
+        if new_low == low {
+            let fresh = gm_ids(gm_part_list(part, k), files)?
+            ids = if ids.len() == 0 { fresh } else { gm_merged(ids, fresh) }
+            k += 1
+        }
+        if low > 65535 { return .None }
+        gm_put_list(mut out, low.to_u16(), ids, files)
+    }
+    .Some(out)
+}
+
+fn gm_carry(g: Grams, oids: [u8], flags: [u8]) -> Option<GmCarried> {
+    let bytes = g.map.view_of()
+    let old = bytes[g.oids_at..g.oids_at + g.files * 20]
+    if std.hash.xxh64(old, 0) != std.bytes.load_u64_le(bytes, 56) { return .None }
+    let out = GmCarried { first: Vec.filled(g.files, NONE), next: Vec.filled(flags.len(), NONE), fresh: [] }
+    let known: Map<u64, u32> = Map.with_capacity(g.files)
+    let was = gram_flags(g)
+    for i in 0..g.files {
+        if was[i] & GM_INDEXED != 0 { known.insert(std.bytes.load_u64_le(old, i * 20), i.to_u32()) }
+    }
+    for i in 0..flags.len() {
+        if flags[i] & GM_INDEXED == 0 { continue }
+        let own = oids[i * 20..i * 20 + 20]
+        let at = known.get(std.bytes.load_u64_le(own, 0)) ?? NONE
+        if at == NONE || !std.bytes.eq(old[at.to_u64() * 20..at.to_u64() * 20 + 20], own) {
+            out.fresh.push(i.to_u32())
+            continue
+        }
+        out.next[i] = out.first[at.to_u64()]
+        out.first[at.to_u64()] = i.to_u32()
+    }
+    .Some(out)
+}
+
+fn gm_cut(files: [SourceFile], ids: [u32]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let size: u64 = 0
+    for i in 0..ids.len() {
+        size += files[ids[i].to_u64()].size
+        if size >= GM_RUN_BYTES || i + 1 - from == GM_RUN_FILES || i + 1 == ids.len() {
+            out.push((from, i + 1))
+            from = i + 1
+            size = 0
+        }
+    }
+    out
+}
+
+fn gm_fresh_parts(c: Checkout, files: [SourceFile], ids: [u32], mut flags: Vec<u8>) -> Vec<GmPart> needs { std.sys.Fs, std.tasks.Tasks } {
+    let cuts = gm_cut(files, ids)
+    let runs = std.tasks.par_map_dynamic(cuts, 1, { cut => gm_run(c, files, ids[cut.0..cut.1]) })
+    for r in runs { for id in r.lost { flags[id.to_u64()] &= GM_SEARCHED | GM_LOG | GM_UNREADABLE } }
+    let leads: Vec<u64> = [i for i in 0..256]
+    std.tasks.par_map_dynamic(leads, 1, { lead => gm_lead(runs, lead, files.len()) })
+}
+
+fn gm_encode(files: [SourceFile], flags: [u8], oids: [u8], parts: [GmPart], base_id: u64) -> Vec<u8> {
+    let keys: u64 = 0
+    let posts: u64 = 0
+    let pool: u64 = 0
+    for p in parts {
+        keys += p.lows.len()
+        posts += p.bytes.len()
+    }
+    for f in files { pool += f.path.len() + 1 }
+    if posts >= GM_POSTS_LIMIT || pool >= GM_POSTS_LIMIT { return [] }
+    let room = GM_HEADER + files.len() * 25 + (GM_LEADS + 1) * 4 + keys * 8 + 8 + pool + posts
+    let out: Vec<u8> = Vec.with_capacity(room)
+    out.resize_u8(GM_HEADER, 0)
+    out.push_bytes(flags)
+    let slot: u32 = 0
+    let cell: u32 = 0
+    for lead in 0..parts.len() {
+        for low in parts[lead].lows {
+            let own = ((lead.to_u32() << 16) | low.to_u32()) >> 12
+            while cell <= own {
+                out.push_u32_le(slot)
+                cell += 1
+            }
+            slot += 1
+        }
+    }
+    while cell <= GM_LEADS.to_u32() {
+        out.push_u32_le(slot)
+        cell += 1
+    }
+    for p in parts { for low in p.lows { out.push_u16_le(low & 4095) } }
+    for p in parts { for i in 0..p.lows.len() { out.push_u16_le(gm_sum(gm_part_list(p, i))) } }
+    let before: u32 = 0
+    for p in parts {
+        for end in p.ends { out.push_u32_le(before + end) }
+        before += p.bytes.len().to_u32()
+    }
+    let core = out.len()
+    out.push_bytes(oids)
+    let paths = out.len()
+    let end: u32 = 0
+    for f in files {
+        end += f.path.len().to_u32() + 1
+        out.push_u32_le(end)
+    }
+    for f in files {
+        out.push_str(f.path)
+        out.push(0)
+    }
+    let posts_at = out.len()
+    for p in parts { out.push_bytes(p.bytes) }
+    let head = std.bytes.Bytes.with_capacity(GM_HEADER)
+    head.push_u64_le(base_id)
+    head.push_u64_le(files.len())
+    head.push_u64_le(keys)
+    head.push_u64_le(std.hash.xxh64(out.view_of()[paths..posts_at], 0))
+    head.push_u64_le(std.hash.xxh64(oids, 0))
+    head.push_u64_le(pool)
+    for i in 0..head.len() { out[24 + i] = head.view_of()[i] }
+    let sum = std.hash.xxh64(out.view_of()[24..core], 0)
+    let first = std.bytes.Bytes.with_capacity(24)
+    first.push_u32_le(GM_MAGIC)
+    first.push_u32_le(GM_VERSION)
+    first.push_u64_le(out.len())
+    first.push_u64_le(sum)
+    for i in 0..first.len() { out[i] = first.view_of()[i] }
+    out
+}
+
+fn gm_from_old(c: Checkout, files: [SourceFile], mut flags: Vec<u8>, oids: [u8], g: Grams) -> Option<Vec<GmPart>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let carried = gm_carry(g, oids, flags)?
+    let fresh = gm_fresh_parts(c, files, carried.fresh, mut flags)
+    let leads: Vec<u64> = [i for i in 0..256]
+    let merged = std.tasks.par_map_dynamic(leads, 1, { lead => gm_with_old(g, carried, fresh[lead], lead, files.len()) })
+    let out: Vec<GmPart> = Vec.with_capacity(256)
+    for m in move merged { out.push(m?) }
+    .Some(out)
+}
+
+pub fn build_grams(c: Checkout, files: [SourceFile], base_id: u64, previous: str) -> Vec<u8> needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let flags = [gm_flags(f) for f in files]
+    let oids: Vec<u8> = Vec.with_capacity(files.len() * 20)
+    for f in files { oids.push_bytes(gm_raw_oid(f.oid)) }
+    if previous.len() > 0 && gm_open(previous) is .Some(g) {
+        let kept = flags.clone()
+        let parts = gm_from_old(c, files, mut kept, oids, g)
+        close_grams(move g)
+        if move parts is .Some(done) { return gm_encode(files, kept, oids, done, base_id) }
+    }
+    let ids = [i.to_u32() for i in 0..files.len() if flags[i] & GM_INDEXED != 0]
+    let parts = gm_fresh_parts(c, files, ids, mut flags)
+    gm_encode(files, flags, oids, parts, base_id)
+}
+
+fn gm_placed(bytes: [u8]) -> Option<[u64; 10]> {
+    let size = bytes.len()
+    if size < GM_HEADER + (GM_LEADS + 1) * 4 { return .None }
+    if std.bytes.load_u32_le(bytes, 0) != GM_MAGIC || std.bytes.load_u32_le(bytes, 4) != GM_VERSION { return .None }
+    if std.bytes.load_u64_le(bytes, 8) != size { return .None }
+    let files = std.bytes.load_u64_le(bytes, 32)
+    let keys = std.bytes.load_u64_le(bytes, 40)
+    let pool = std.bytes.load_u64_le(bytes, 64)
+    if files >= NONE.to_u64() || files > size || keys > size || pool > size { return .None }
+    let leads_at = GM_HEADER + files
+    let lows_at = leads_at + (GM_LEADS + 1) * 4
+    let sums_at = lows_at + keys * 2
+    let ends_at = sums_at + keys * 2
+    let oids_at = ends_at + keys * 4
+    let paths_at = oids_at + files * 20
+    let pool_at = paths_at + files * 4
+    let posts_at = pool_at + pool
+    if posts_at > size { return .None }
+    if std.hash.xxh64(bytes[24..oids_at], 0) != std.bytes.load_u64_le(bytes, 16) { return .None }
+    .Some([files, keys, leads_at, lows_at, sums_at, ends_at, oids_at, paths_at, pool_at, posts_at])
+}
+
+fn gm_open(path: str) -> Option<Grams> needs { std.sys.Stdio, std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    let placed = gm_placed(map.view_of())
+    let .Some(p) = placed else {
+        store_unmap(move map)
+        return .None
+    }
+    .Some(Grams {
+        map: move map
+        files: p[0]
+        keys: p[1]
+        leads_at: p[2]
+        lows_at: p[3]
+        sums_at: p[4]
+        ends_at: p[5]
+        oids_at: p[6]
+        paths_at: p[7]
+        pool_at: p[8]
+        posts_at: p[9]
+    })
+}
+
+pub fn open_grams(path: str, base_id: u64) -> Option<Grams> needs { std.sys.Stdio, std.sys.Fs } {
+    let opened = gm_open(path)
+    let .Some(g) = move opened else { return .None }
+    if std.bytes.load_u64_le(g.map.view_of(), 24) != base_id {
+        close_grams(move g)
+        return .None
+    }
+    .Some(move g)
+}
+
+pub fn close_grams(move g: Grams) needs { std.sys.Stdio } {
+    let Grams { map, .. } = move g
+    store_unmap(move map)
+}
+
+pub fn gram_file_count(g: Grams) -> u32 { g.files.to_u32() }
+
+pub fn gram_flags(g: Grams) -> [u8] { g.map.view_of()[GM_HEADER..GM_HEADER + g.files] }
+
+fn gm_lead_from(g: Grams, cell: u64) -> u64 {
+    std.num.min(std.bytes.load_u32_le(g.map.view_of(), g.leads_at + cell * 4).to_u64(), g.keys)
+}
+
+fn gm_low(g: Grams, slot: u64) -> u32 { std.bytes.load_u16_le(g.map.view_of(), g.lows_at + slot * 2).to_u32() }
+
+fn gm_gram_at(g: Grams, slot: u64) -> u32 {
+    let low: u64 = 0
+    let high = GM_LEADS
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if gm_lead_from(g, middle) <= slot { low = middle } else { high = middle }
+    }
+    (low.to_u32() << 12) | gm_low(g, slot)
+}
+
+fn gm_slot(g: Grams, gram: u32) -> u64 {
+    let cell = (gram >> 12).to_u64()
+    let low = gm_lead_from(g, cell)
+    let end = gm_lead_from(g, cell + 1)
+    let high = end
+    while low < high {
+        let middle = (low + high) / 2
+        if gm_low(g, middle) < gram & 4095 { low = middle + 1 } else { high = middle }
+    }
+    if low < end && gm_low(g, low) == gram & 4095 { low } else { g.keys }
+}
+
+fn gm_span(g: Grams, slot: u64) -> (u64, u64) {
+    let bytes = g.map.view_of()
+    let from: u64 = if slot == 0 { 0 } else { std.bytes.load_u32_le(bytes, g.ends_at + slot * 4 - 4).to_u64() }
+    (from, std.bytes.load_u32_le(bytes, g.ends_at + slot * 4).to_u64())
+}
+
+fn gm_list(g: Grams, slot: u64) -> Option<[u8]> {
+    let bytes = g.map.view_of()
+    let (from, to) = gm_span(g, slot)
+    if from >= to || g.posts_at + to > bytes.len() { return .None }
+    let list = bytes[g.posts_at + from..g.posts_at + to]
+    if gm_sum(list) != std.bytes.load_u16_le(bytes, g.sums_at + slot * 2) { return .None }
+    .Some(list)
+}
+
+fn gm_narrow(mut ids: Vec<u32>, list: [u8], files: u64) {
+    let kept: u64 = 0
+    if list.len() == gm_map_size(files) {
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if (list[(id >> 3).to_u64()] >> (id & 7).to_u8()) & 1 == 1 {
+                ids[kept] = id
+                kept += 1
+            }
+        }
+        ids.truncate(kept)
+        return
+    }
+    let at: u64 = 0
+    let here: u64 = 0
+    let read = false
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        while (!read || here < id) && at < list.len() {
+            here = (if read { here + 1 } else { 0 }) + gm_gap(list, mut at)
+            read = true
+        }
+        if here < id { break }
+        if here == id {
+            ids[kept] = id.to_u32()
+            kept += 1
+        }
+    }
+    ids.truncate(kept)
+}
+
+fn gm_each_found(g: Grams, parts: [GramQuery]) -> Option<GmFound> {
+    let slots: Vec<(u64, u64)> = []
+    for p in parts {
+        if p is .Gram(gram) {
+            let slot = gm_slot(g, gram)
+            if slot >= g.keys { return .Some(.Files([])) }
+            let (from, to) = gm_span(g, slot)
+            slots.push((if to > from { to - from } else { 0 }, slot))
+        }
+    }
+    slots.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let ids: Vec<u32> = []
+    for i in 0..slots.len() {
+        if i > 0 && slots[i].1 == slots[i - 1].1 { continue }
+        let list = gm_list(g, slots[i].1)?
+        if i == 0 { ids = gm_ids(list, g.files)? } else { gm_narrow(mut ids, list, g.files) }
+        if ids.len() == 0 { return .Some(.Files([])) }
+    }
+    let open = slots.len() == 0
+    for p in parts {
+        if p is .Gram(_) { continue }
+        match gm_look(g, p)? {
+            .Every => ()
+            .Files(more) => {
+                ids = if open { more } else { gm_common(ids, more) }
+                open = false
+            }
+        }
+        if !open && ids.len() == 0 { break }
+    }
+    .Some(if open { .Every } else { .Files(ids) })
+}
+
+fn gm_common(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let k: u64 = 0
+    for id in a {
+        while k < b.len() && b[k] < id { k += 1 }
+        if k < b.len() && b[k] == id { out.push(id) }
+    }
+    out
+}
+
+fn gm_look(g: Grams, q: GramQuery) -> Option<GmFound> {
+    match q {
+        .All => .Some(.Every)
+        .Gram(_) => gm_each_found(g, [q.clone()])
+        .Each(parts) => gm_each_found(g, parts)
+        .Any(arms) => {
+            let marks: Vec<u64> = Vec.filled(g.files / 64 + 1, 0)
+            for a in arms {
+                match gm_look(g, a)? {
+                    .Every => return .Some(.Every)
+                    .Files(ids) => for id in ids { marks[(id >> 6).to_u64()] |= 1 << (id & 63).to_u64() }
+                }
+            }
+            let out: Vec<u32> = []
+            for i in 0..marks.len() {
+                let left = marks[i]
+                while left != 0 {
+                    out.push((i * 64 + left.trailing_zeros()).to_u32())
+                    left &= left - 1
+                }
+            }
+            .Some(.Files(out))
+        }
+    }
+}
+
+pub fn gram_candidates(g: Grams, q: GramQuery) -> Option<Vec<u32>> {
+    let found = gm_look(g, q)?
+    let .Files(ids) = found else { return .None }
+    let loose: Vec<u32> = []
+    let flags = gram_flags(g)
+    for i in 0..flags.len() {
+        if flags[i] & GM_INDEXED == 0 && flags[i] & (GM_SEARCHED | GM_LOG) != 0 { loose.push(i.to_u32()) }
+    }
+    .Some(if loose.len() == 0 { ids } else { gm_merged(ids, loose) })
+}
+
+pub fn gram_paths_with(g: Grams, fragment: str) -> Option<Vec<u32>> {
+    let bytes = g.map.view_of()
+    if std.hash.xxh64(bytes[g.paths_at..g.posts_at], 0) != std.bytes.load_u64_le(bytes, 48) { return .None }
+    let pool = bytes[g.pool_at..g.posts_at]
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    let file: u64 = 0
+    while at < pool.len() {
+        let hit = std.bytes.find(pool, at, pool.len(), fragment)
+        if hit >= pool.len() { break }
+        while file < g.files && std.bytes.load_u32_le(bytes, g.paths_at + file * 4).to_u64() <= hit { file += 1 }
+        if file >= g.files { break }
+        out.push(file.to_u32())
+        at = std.num.max(std.bytes.load_u32_le(bytes, g.paths_at + file * 4).to_u64(), hit + 1)
+        at = std.num.min(at, pool.len())
+        file += 1
+    }
+    .Some(out)
+}

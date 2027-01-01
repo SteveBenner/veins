@@ -1,0 +1,105 @@
+namespace veins
+
+fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("veins: $line")
+}
+
+fn refusal_line(r: Refusal) -> str {
+    match r {
+        .NotFound => "not found: this folder, its git data, or a file that was asked for"
+        .Corrupt => "the store is damaged; delete it, and it is rebuilt"
+        .WrongVersion => "the store is from another version; delete it, and it is rebuilt"
+        .NotReadable => "a file could not be read"
+        .NotWritable => "the store could not be written; VEINS_HOME, when set, must be an absolute path to a folder you can write to"
+        .BadGit => "the git data could not be read"
+        .TooLarge => "too many files or symbols"
+    }
+}
+
+fn run_verb(verb: str, rest: [str], start: str) -> Answer needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    match verb {
+        "find" => cmd_find(rest, start, true)?
+        "ask" => cmd_ask(rest, start)?
+        "changes" => cmd_changes(rest, start)?
+        "resolve" => cmd_resolve(rest, start)?
+        "outline" => cmd_outline(rest, start)?
+        "links" => cmd_links(rest, start)?
+        "cycles" => cmd_cycles(rest, start)?
+        "hot" => cmd_hot(rest, start)?
+        "query" => cmd_query(rest, start)?
+        "context" => cmd_context(rest, start)?
+        "tests" => cmd_tests(rest, start)?
+        "repos" => cmd_repos(rest)?
+        "pack" => cmd_pack(rest, start)?
+        "search" => cmd_search(rest, start)?
+        "impact" => cmd_impact(rest, start)?
+        "trace" => cmd_trace(rest, start)?
+        "status" => cmd_status(rest, start)?
+        "size" => cmd_size(rest, start)?
+        "clash" => cmd_clash(rest, start)?
+        "drift" => cmd_drift(rest, start)?
+        "break" => cmd_break(rest, start)?
+        "dedupe" => cmd_dedupe(rest, start)?
+        "forgot" => cmd_forgot(rest, start)?
+        "risk" => cmd_risk(rest, start)?
+        "reads" => cmd_action(.Reads, rest, start)?
+        "writes" => cmd_action(.Writes, rest, start)?
+        "sends" => cmd_action(.Sends, rest, start)?
+        "deletes" => cmd_action(.Deletes, rest, start)?
+        "spawns" => cmd_action(.Spawns, rest, start)?
+        "raises" => cmd_action(.Raises, rest, start)?
+        _ => {
+            let all: Vec<str> = [verb.clone()]
+            for r in rest { all.push(r.clone()) }
+            cmd_find(all, start, false)?
+        }
+    }
+}
+
+fn answer_text(a: Answer) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    for l in a.lines {
+        out.push_str(l)
+        out.push_byte('\n')
+    }
+    if a.next.len() > 0 {
+        out.push_str("next: ")
+        out.push_str(a.next)
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+const VERSION: str = "0.14.0"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, TreeSitter } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--watch-local" {
+            return if watch_enabled() && watch_serve() { 0 } else { 3 }
+        }
+        let helped = args.len() == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h"
+        if args.len() == 1 && args[0] == "--version" {
+            std.sys.Stdio.write_out("veins $VERSION\n") catch { std.sys.IoError { .. } => return 3 }
+            return 0
+        }
+        let done = try {
+            if helped {
+                cmd_help(args[std.num.min(args.len(), 1)..])
+            } else {
+                run_verb(args[0], args[1..], ".")?
+            }
+        }
+        match done {
+            .Ok(a) => {
+                std.sys.Stdio.write_out(answer_text(a)) catch { std.sys.IoError { .. } => return 3 }
+                if !helped && a.status < 2 && watch_enabled() { watch_start() }
+                a.status
+            }
+            .Err(e) => {
+                say(refusal_line(e))
+                3
+            }
+        }
+    }
+}

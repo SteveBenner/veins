@@ -1,0 +1,1539 @@
+namespace veins
+
+const RB_NORMAL: u8 = 0
+const RB_SKIP: u8 = 1
+const RB_DECLARE: u8 = 2
+const RB_PATTERN: u8 = 3
+const RB_TYPES: u8 = 4
+const RB_PARENT: u8 = 5
+const RB_SHAPE: u8 = 6
+const RB_BODY: u8 = 7
+const RB_UPDATE: u8 = 8
+const RB_ASSIGN: u8 = 9
+const RB_INHERIT: u8 = 255
+
+@derive(Copy, Eq)
+priv enum RbTag {
+    Other
+    Identifier
+    Constant
+    Sigil
+    Itself
+    Path
+    Call
+    Arguments
+    Method
+    Singleton
+    Class
+    Module
+    Eigen
+    Block
+    Lambda
+    Optional
+    Splat
+    HashSplat
+    BlockArgument
+    Forward
+    Assign
+    OperatorAssign
+    LeftList
+    RightList
+    Index
+    Pair
+    HashKey
+    Symbol
+    Text
+    HeredocStart
+    HeredocBody
+    Superclass
+    Super
+    Shell
+    Alias
+    Undef
+    For
+    Rescue
+    Exceptions
+    ExceptionVariable
+    Clause
+    KeywordPattern
+    Pinned
+    Binary
+    Regex
+    Statements
+    Comment
+}
+
+@derive(Copy)
+priv struct RbScope {
+    parent: u32
+    hard: bool
+    block: bool
+    eigen: bool
+    hidden: bool
+}
+
+@derive(Copy)
+priv struct RbFields {
+    name: u16
+    scope: u16
+    receiver: u16
+    method: u16
+    arguments: u16
+    block: u16
+    parameters: u16
+    body: u16
+    left: u16
+    right: u16
+    operator: u16
+    value: u16
+    key: u16
+    object: u16
+    alias: u16
+    pattern: u16
+    exceptions: u16
+    variable: u16
+    superclass: u16
+}
+
+priv struct RbWalk {
+    tags: Vec<RbTag>
+    fields: RbFields
+    names: Vec<u16>
+    own: Vec<u32>
+    scope: Vec<u32>
+    mode: Vec<u8>
+    scopes: Vec<RbScope>
+    locals: Set<u64>
+    things: Map<u64, u8>
+    members: Map<u64, u32>
+    parents: Map<u32, str>
+    forced: Map<u32, bool>
+    heredocs: Map<u32, u32>
+    given: Set<u64>
+    held: Vec<(u32, str, u32)>
+    out: Facts
+}
+
+priv struct RbValue {
+    type_name: str
+    call: str
+    receiver: str
+}
+
+priv fn rb_tag_table(g: Grammar) -> Vec<RbTag> {
+    let v: Vec<RbTag> = Vec.filled(2048, RbTag.Other)
+    let rows: Vec<(str, RbTag)> = [
+        ("identifier", .Identifier), ("constant", .Constant), ("instance_variable", .Sigil), ("class_variable", .Sigil),
+        ("global_variable", .Sigil), ("self", .Itself), ("scope_resolution", .Path), ("call", .Call),
+        ("argument_list", .Arguments), ("method", .Method), ("singleton_method", .Singleton), ("class", .Class),
+        ("module", .Module), ("singleton_class", .Eigen), ("block", .Block), ("do_block", .Block), ("lambda", .Lambda),
+        ("optional_parameter", .Optional), ("keyword_parameter", .Optional), ("splat_argument", .Splat),
+        ("hash_splat_argument", .HashSplat), ("block_argument", .BlockArgument), ("forward_argument", .Forward),
+        ("assignment", .Assign), ("operator_assignment", .OperatorAssign), ("left_assignment_list", .LeftList),
+        ("right_assignment_list", .RightList), ("element_reference", .Index), ("pair", .Pair),
+        ("hash_key_symbol", .HashKey), ("simple_symbol", .Symbol), ("string", .Text), ("heredoc_beginning", .HeredocStart),
+        ("heredoc_body", .HeredocBody), ("superclass", .Superclass), ("super", .Super), ("subshell", .Shell),
+        ("alias", .Alias), ("undef", .Undef), ("for", .For), ("rescue", .Rescue), ("exceptions", .Exceptions),
+        ("exception_variable", .ExceptionVariable), ("in_clause", .Clause), ("test_pattern", .Clause),
+        ("match_pattern", .Clause), ("keyword_pattern", .KeywordPattern), ("variable_reference_pattern", .Pinned),
+        ("binary", .Binary), ("regex", .Regex), ("body_statement", .Statements), ("block_body", .Statements),
+        ("begin", .Statements), ("parenthesized_statements", .Statements), ("comment", .Comment),
+    ]
+    for r in rows {
+        let k = kind_of(g, r.0).to_u64()
+        if k < v.len() { v[k] = r.1 }
+    }
+    v
+}
+
+priv fn rb_field_table(g: Grammar) -> RbFields {
+    RbFields {
+        name: field_of(g, "name")
+        scope: field_of(g, "scope")
+        receiver: field_of(g, "receiver")
+        method: field_of(g, "method")
+        arguments: field_of(g, "arguments")
+        block: field_of(g, "block")
+        parameters: field_of(g, "parameters")
+        body: field_of(g, "body")
+        left: field_of(g, "left")
+        right: field_of(g, "right")
+        operator: field_of(g, "operator")
+        value: field_of(g, "value")
+        key: field_of(g, "key")
+        object: field_of(g, "object")
+        alias: field_of(g, "alias")
+        pattern: field_of(g, "pattern")
+        exceptions: field_of(g, "exceptions")
+        variable: field_of(g, "variable")
+        superclass: field_of(g, "superclass")
+    }
+}
+
+priv fn rb_key(id: u32, name: [u8]) -> u64 { std.hash.fnv1a_from(std.hash.mix64(id.to_u64() + 1), name) }
+
+priv fn rb_node(t: SyntaxTree, at: u32) -> SyntaxNode { t.nodes[at.to_u64()] }
+
+priv fn rb_bytes(t: SyntaxTree, src: [u8], at: u32) -> [u8] from { src } { node_text(src, t.nodes[at.to_u64()]) }
+
+priv fn rb_str(t: SyntaxTree, src: [u8], at: u32) -> str { node_str(src, t.nodes[at.to_u64()]) }
+
+priv fn rb_first(text: [u8]) -> u8 { if text.len() == 0 { 0 } else { text[0] } }
+
+priv fn rb_blank(t: SyntaxTree, at: u32) -> bool { at == NONE || t.nodes[at.to_u64()].end <= t.nodes[at.to_u64()].start }
+
+priv fn rb_tag(w: RbWalk, t: SyntaxTree, at: u32) -> RbTag {
+    if at == NONE { return .Other }
+    let k = t.nodes[at.to_u64()].kind.to_u64()
+    if k < w.tags.len() { w.tags[k] } else { .Other }
+}
+
+priv fn rb_file(mut out: Facts, src: [u8], errors: u32) {
+    out.lines = line_count(src)
+    out.parse_errors = errors
+    out.symbols[0].end_byte = src.len().to_u32()
+    out.symbols[0].end_line = if out.lines == 0 { 1 } else { out.lines }
+}
+
+priv fn rb_symbol(mut out: Facts, kind: SymbolKind, move name: str, owner: u32, n: SyntaxNode, move signature: str) -> u32 {
+    let id = out.symbols.len().to_u32()
+    out.symbols.push(SymbolFact {
+        kind: kind
+        name: name
+        owner: owner
+        start_byte: n.start
+        end_byte: n.end
+        start_line: n.line
+        end_line: n.end_line
+        signature: signature
+        returns: ""
+        min_args: 0
+        max_args: ANY_ARGS
+        exported: true
+        body_hash: 0
+        body_tokens: 0
+    })
+    id
+}
+
+priv fn rb_ref(mut out: Facts, kind: RefKind, move name: str, move receiver: str, owner: u32, line: u32, args: u16) {
+    if name.len() == 0 { return }
+    out.refs.push(RefFact {
+        kind: kind
+        name: name
+        receiver: receiver
+        owner: owner
+        line: line
+        args: args
+        action: .Nothing
+        operand: ""
+    })
+}
+
+priv fn rb_act(mut out: Facts, move name: str, move receiver: str, owner: u32, line: u32, args: u16, action: Action, move operand: str) {
+    out.refs.push(RefFact {
+        kind: .Call
+        name: name
+        receiver: receiver
+        owner: owner
+        line: line
+        args: args
+        action: action
+        operand: operand
+    })
+}
+
+priv fn rb_small(n: u32) -> u16 { if n >= 65534 { 65534 } else { n.to_u16() } }
+
+priv fn rb_between(t: SyntaxTree, src: [u8], at: u32) -> [u8] from { src } {
+    let n = t.nodes[at.to_u64()]
+    if n.child == NONE { return src[n.start.to_u64()..n.end.to_u64()] }
+    let first = t.nodes[n.child.to_u64()]
+    let last = first
+    let c = first.next
+    while c != NONE {
+        last = t.nodes[c.to_u64()]
+        c = last.next
+    }
+    let from = if first.named { first.start } else { first.end }
+    let to = if last.named { last.end } else { last.start }
+    if to < from { return src[n.start.to_u64()..n.start.to_u64()] }
+    src[from.to_u64()..to.to_u64()]
+}
+
+priv fn rb_word_in(text: [u8], word: [u8]) -> bool {
+    let end = if text.len() > 2000 { 2000 } else { text.len() }
+    let i: u64 = 0
+    while i < end {
+        let from = i
+        while i < end && is_word_byte(text[i]) { i += 1 }
+        if i - from == word.len() {
+            let same = true
+            for k in 0..word.len() {
+                if (text[from + k] | 32) != word[k] { same = false }
+            }
+            if same { return true }
+        }
+        if i == from { i += 1 }
+    }
+    false
+}
+
+priv fn rb_sql(callee: str, text: [u8]) -> (Action, str) {
+    let i: u64 = 0
+    while i < text.len() && !is_word_byte(text[i]) { i += 1 }
+    if i + 6 > text.len() { return (.Nothing, "") }
+    let loud = text[i] < 'a' && text[i + 1] < 'a'
+    let runner = match callee {
+        "execute" | "exec" | "exec_params" | "exec_query" | "query" | "prepare" | "execute_batch" | "executemany" | "executescript" => true
+        "select_all" | "select_value" | "select_rows" | "get_first_row" | "get_first_value" | "fetch" | "fetchrow" | "fetchval" => true
+        _ => false
+    }
+    if !loud && !runner { return (.Nothing, "") }
+    let first = text[i] | 32
+    if first == 'u' && !rb_word_in(text, b"set") { return (.Nothing, "") }
+    sql_action(text)
+}
+
+priv fn rb_operand(t: SyntaxTree, src: [u8], at: u32) -> str {
+    if at == NONE { return "" }
+    collapse_space(rb_bytes(t, src, at), 80)
+}
+
+priv fn rb_is_path(text: [u8]) -> bool {
+    if text.len() == 0 || text.len() > 200 { return false }
+    let start = true
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if b == ':' {
+            if i + 1 >= text.len() || text[i + 1] != ':' { return false }
+            i += 2
+            start = true
+            continue
+        }
+        if start && (b < 'A' || b > 'Z') { return false }
+        if !is_word_byte(b) { return false }
+        start = false
+        i += 1
+    }
+    !start
+}
+
+priv fn rb_split(path: [u8]) -> (str, str) {
+    let from: u64 = 0
+    if path.len() > 2 && path[0] == ':' && path[1] == ':' { from = 2 }
+    let cut: u64 = from
+    let i = from
+    while i + 1 < path.len() {
+        if path[i] == ':' && path[i + 1] == ':' {
+            cut = i + 2
+            i += 1
+        }
+        i += 1
+    }
+    let head = if cut > from { std.text.from_utf8_lossy(path[from..cut - 2]) } else { "" }
+    (head, std.text.from_utf8_lossy(path[cut..]))
+}
+
+priv fn rb_loud(path: [u8]) -> bool {
+    let i = path.len()
+    let letters: u64 = 0
+    while i > 0 && path[i - 1] != ':' && path[i - 1] != '.' {
+        let b = path[i - 1]
+        if b >= 'a' && b <= 'z' { return false }
+        if b >= 'A' && b <= 'Z' { letters += 1 }
+        i -= 1
+    }
+    letters > 1
+}
+
+priv fn rb_known_loud(name: str) -> bool {
+    match name {
+        "IO" | "JSON" | "YAML" | "CSV" | "ENV" | "URI" | "ERB" | "ARGV" | "PTY" | "GC" | "HTTPX" | "ARGF" | "DATA" | "PP" | "OK" => true
+        _ => false
+    }
+}
+
+priv fn rb_receiver(w: RbWalk, t: SyntaxTree, src: [u8], at: u32) -> str {
+    if at == NONE { return "" }
+    let n = rb_node(t, at)
+    if n.end - n.start > 240 { return "?" }
+    let c = at
+    let plain = false
+    while !plain {
+        match rb_tag(w, t, c) {
+            .Identifier | .Constant | .Sigil | .Itself => plain = true
+            .Path => {
+                c = field_child(t, c, w.fields.scope)
+                if c == NONE { plain = true }
+            }
+            .Call => {
+                if field_child(t, c, w.fields.arguments) != NONE || field_child(t, c, w.fields.block) != NONE { return "?" }
+                c = field_child(t, c, w.fields.receiver)
+                if c == NONE { return "?" }
+            }
+            _ => return "?"
+        }
+    }
+    rb_chain(rb_bytes(t, src, at))
+}
+
+priv fn rb_chain(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in text {
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == '&' { continue }
+        if !(is_word_byte(b) || b >= 128 || b == '.' || b == ':' || b == '@' || b == '$' || b == '?' || b == '!') { return "?" }
+        out.push_byte(b)
+    }
+    if out.len() == 0 || out.len() > 80 { return "?" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rb_type_owner(w: RbWalk, from: u32) -> u32 {
+    let o = from
+    while o != 0 {
+        match w.out.symbols[o.to_u64()].kind {
+            .Class | .Module | .Struct => return o
+            _ => o = w.out.symbols[o.to_u64()].owner
+        }
+    }
+    0
+}
+
+priv fn rb_is_local(w: RbWalk, from: u32, name: [u8]) -> bool {
+    let s = from
+    for _ in 0..64 {
+        if w.locals.contains(rb_key(s, name)) { return true }
+        if w.scopes[s.to_u64()].hard { return false }
+        s = w.scopes[s.to_u64()].parent
+    }
+    false
+}
+
+priv fn rb_thing(w: RbWalk, from: u32, name: [u8]) -> u8 {
+    let s = from
+    for _ in 0..64 {
+        if w.things.lookup(rb_key(s, name)) is .Some(v) { return v }
+        if w.scopes[s.to_u64()].hard { return 0 }
+        s = w.scopes[s.to_u64()].parent
+    }
+    0
+}
+
+priv fn rb_declare(mut w: RbWalk, scope: u32, name: [u8]) {
+    if rb_is_local(w, scope, name) { return }
+    let _ = w.locals.insert(rb_key(scope, name))
+}
+
+priv fn rb_open_scope(mut w: RbWalk, parent: u32, hard: bool, block: bool, eigen: bool) -> u32 {
+    let id = w.scopes.len().to_u32()
+    w.scopes.push(RbScope { parent: parent, hard: hard, block: block, eigen: eigen, hidden: false })
+    id
+}
+
+priv fn rb_mark(mut w: RbWalk, at: u32, mode: u8) { if at != NONE { w.mode[at.to_u64()] = mode } }
+
+priv fn rb_path_owner(mut w: RbWalk, t: SyntaxTree, src: [u8], name_at: u32, holder: u32, outer: u32, signature: str) -> (u32, str) {
+    let (head, last) = rb_split(rb_bytes(t, src, name_at))
+    let owner = if rb_first(rb_bytes(t, src, name_at)) == ':' { 0 } else { outer }
+    if head.len() == 0 { return (owner, last) }
+    for part in head.split("::") {
+        let key = rb_key(owner, part)
+        if w.members.lookup(key) is .Some(found) {
+            owner = found
+            continue
+        }
+        let id = rb_symbol(mut w.out, .Module, part.clone(), owner, rb_node(t, holder), signature.clone())
+        w.members.insert(key, id)
+        owner = id
+    }
+    (owner, last)
+}
+
+priv fn rb_first_text(w: RbWalk, t: SyntaxTree, src: [u8], arguments: u32) -> str {
+    let first = rb_argument(w, t, arguments, 0)
+    rb_literal(w, t, src, first)
+}
+
+priv fn rb_argument(w: RbWalk, t: SyntaxTree, arguments: u32, index: u32) -> u32 {
+    if arguments == NONE { return NONE }
+    let c = rb_node(t, arguments).child
+    let seen: u32 = 0
+    while c != NONE {
+        let n = rb_node(t, c)
+        if n.named && rb_tag(w, t, c) != .Comment && rb_tag(w, t, c) != .HeredocBody {
+            if seen == index { return c }
+            seen += 1
+        }
+        c = n.next
+    }
+    NONE
+}
+
+priv fn rb_literal(w: RbWalk, t: SyntaxTree, src: [u8], at: u32) -> str {
+    match rb_tag(w, t, at) {
+        .Symbol => if rb_first(rb_bytes(t, src, at)) == ':' { std.text.from_utf8_lossy(rb_bytes(t, src, at)[1..]) } else { "" }
+        .Text => std.text.from_utf8_lossy(rb_between(t, src, at))
+        _ => ""
+    }
+}
+
+priv fn rb_count_arguments(w: RbWalk, t: SyntaxTree, arguments: u32) -> u16 {
+    if arguments == NONE { return 0 }
+    let c = rb_node(t, arguments).child
+    let count: u32 = 0
+    let keyed = false
+    while c != NONE {
+        let n = rb_node(t, c)
+        if n.named {
+            match rb_tag(w, t, c) {
+                .Splat | .HashSplat | .Forward => return ANY_ARGS
+                .BlockArgument | .Comment | .HeredocBody => ()
+                .Pair => keyed = true
+                _ => count += 1
+            }
+        }
+        c = n.next
+    }
+    rb_small(if keyed { count + 1 } else { count })
+}
+
+priv fn rb_arity(w: RbWalk, g: RbKinds, t: SyntaxTree, parameters: u32) -> (u16, u16) {
+    if parameters == NONE { return (0, 0) }
+    let c = rb_node(t, parameters).child
+    let need: u32 = 0
+    let most: u32 = 0
+    let open = false
+    let needs_key = false
+    let takes_key = false
+    while c != NONE {
+        let n = rb_node(t, c)
+        if n.named && n.field != g.locals {
+            if n.kind == g.splat || n.kind == g.forward {
+                open = true
+            } else if n.kind == g.optional {
+                most += 1
+            } else if n.kind == g.keyword {
+                takes_key = true
+                if field_child(t, c, w.fields.value) == NONE { needs_key = true }
+            } else if n.kind == g.hash_splat {
+                takes_key = true
+            } else if rb_tag(w, t, c) == .Identifier || n.kind == g.destructured {
+                need += 1
+                most += 1
+            }
+        }
+        c = n.next
+    }
+    if needs_key { need += 1 }
+    if takes_key { most += 1 }
+    (rb_small(need), if open { ANY_ARGS } else { rb_small(most) })
+}
+
+@derive(Copy)
+priv struct RbKinds {
+    splat: u16
+    forward: u16
+    optional: u16
+    keyword: u16
+    hash_splat: u16
+    destructured: u16
+    locals: u16
+}
+
+pub fn extract_ruby(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let out = facts_new(.Ruby)
+    rb_file(mut out, src, t.errors)
+    let w = RbWalk {
+        tags: rb_tag_table(g)
+        fields: rb_field_table(g)
+        names: [
+            kind_of(g, "identifier"),
+            kind_of(g, "constant"),
+            kind_of(g, "instance_variable"),
+            kind_of(g, "class_variable"),
+            kind_of(g, "global_variable"),
+        ]
+        own: Vec.filled(t.nodes.len(), 0u32)
+        scope: Vec.filled(t.nodes.len(), 0u32)
+        mode: Vec.filled(t.nodes.len(), RB_INHERIT)
+        scopes: [RbScope { parent: 0, hard: true, block: false, eigen: false, hidden: false }]
+        locals: Set.new()
+        things: Map.new()
+        members: Map.new()
+        parents: Map.new()
+        forced: Map.new()
+        heredocs: Map.new()
+        given: Set.new()
+        held: []
+        out: out
+    }
+    let kinds = RbKinds {
+        splat: kind_of(g, "splat_parameter")
+        forward: kind_of(g, "forward_parameter")
+        optional: kind_of(g, "optional_parameter")
+        keyword: kind_of(g, "keyword_parameter")
+        hash_splat: kind_of(g, "hash_splat_parameter")
+        destructured: kind_of(g, "destructured_parameter")
+        locals: field_of(g, "locals")
+    }
+    rb_pair_heredocs(mut w, t)
+    for i in 0..t.nodes.len() { rb_visit(mut w, kinds, t, src, i.to_u32()) }
+    rb_release(mut w)
+    move w.out
+}
+
+priv fn rb_pair_heredocs(mut w: RbWalk, t: SyntaxTree) {
+    let starts: Vec<u32> = []
+    let used: u64 = 0
+    for i in 0..t.nodes.len() {
+        match rb_tag(w, t, i.to_u32()) {
+            .HeredocStart => starts.push(i.to_u32())
+            .HeredocBody => if used < starts.len() {
+                w.heredocs.insert(starts[used], i.to_u32())
+                used += 1
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn rb_visit(mut w: RbWalk, kinds: RbKinds, t: SyntaxTree, src: [u8], at: u32) {
+    let i = at.to_u64()
+    let n = t.nodes[i]
+    let o: u32 = 0
+    let s: u32 = 0
+    let m = w.mode[i]
+    if n.parent != NONE {
+        let p = n.parent.to_u64()
+        o = w.own[p]
+        s = w.scope[p]
+        if m == RB_INHERIT { m = w.mode[p] }
+    } else if m == RB_INHERIT {
+        m = RB_NORMAL
+    }
+    w.own[i] = o
+    w.scope[i] = s
+    w.mode[i] = m
+    if !n.named { return }
+    match rb_tag(w, t, at) {
+        .Identifier => rb_identifier(mut w, src, n, o, s, m)
+        .Constant | .Path => rb_constant(mut w, t, src, at, n, o, m)
+        .Call => rb_call(mut w, kinds, t, src, at, n, o, s, m)
+        .Method | .Singleton => rb_method(mut w, kinds, t, src, at, n, o, s)
+        .Class | .Module => rb_class(mut w, t, src, at, n, o, s)
+        .Eigen => {
+            w.scope[i] = rb_open_scope(mut w, s, true, false, true)
+            w.mode[i] = RB_NORMAL
+        }
+        .Block => {
+            w.scope[i] = rb_open_scope(mut w, s, false, m != RB_BODY, false)
+            w.mode[i] = RB_NORMAL
+            rb_mark(mut w, field_child(t, at, w.fields.parameters), RB_DECLARE)
+        }
+        .Lambda => {
+            w.scope[i] = rb_open_scope(mut w, s, false, false, false)
+            w.mode[i] = RB_NORMAL
+            rb_mark(mut w, field_child(t, at, w.fields.parameters), RB_DECLARE)
+        }
+        .Optional => {
+            let value = field_child(t, at, w.fields.value)
+            rb_mark(mut w, value, RB_NORMAL)
+            let name = field_child(t, at, w.fields.name)
+            if value != NONE && name != NONE { rb_bind(mut w, t, src, name, value, o, s, false) }
+        }
+        .Assign => rb_assign(mut w, t, src, at, n, o, s, false)
+        .OperatorAssign => rb_assign(mut w, t, src, at, n, o, s, true)
+        .Index => {
+            w.mode[i] = RB_NORMAL
+            if m == RB_PARENT { rb_mark(mut w, field_child(t, at, w.fields.object), RB_PARENT) }
+        }
+        .Pair => rb_pair(mut w, t, src, at, n, o, s)
+        .Superclass => w.mode[i] = RB_PARENT
+        .Super => if m != RB_SKIP { rb_super(mut w, o, n.line, ANY_ARGS) }
+        .Shell => rb_act(mut w.out, "`", "", o, n.line, 0, .Spawns, collapse_space(rb_between(t, src, at), 80))
+        .Alias => rb_alias(mut w, t, src, at, n, o, s)
+        .Undef => w.mode[i] = RB_SKIP
+        .Sigil => if m == RB_ASSIGN { rb_unknown(mut w, node_text(src, n), o, n.line) }
+        .For => rb_mark(mut w, field_child(t, at, w.fields.pattern), RB_ASSIGN)
+        .Rescue => rb_rescue(mut w, t, src, at, o)
+        .Exceptions => w.mode[i] = RB_TYPES
+        .ExceptionVariable => w.mode[i] = RB_ASSIGN
+        .Clause => {
+            w.mode[i] = RB_NORMAL
+            rb_mark(mut w, field_child(t, at, w.fields.pattern), RB_PATTERN)
+        }
+        .KeywordPattern => if field_child(t, at, w.fields.value) == NONE {
+            let key = field_child(t, at, w.fields.key)
+            if key != NONE {
+                rb_declare(mut w, s, rb_bytes(t, src, key))
+                rb_unknown(mut w, rb_bytes(t, src, key), o, n.line)
+            }
+        }
+        .Pinned => w.mode[i] = RB_NORMAL
+        .Binary => rb_captures(mut w, t, src, at, o, s)
+        .BlockArgument => if m != RB_SKIP { rb_block_argument(mut w, t, src, n, o) }
+        _ => ()
+    }
+}
+
+priv fn rb_identifier(mut w: RbWalk, src: [u8], n: SyntaxNode, o: u32, s: u32, m: u8) {
+    let text = node_text(src, n)
+    if m == RB_DECLARE || m == RB_PATTERN || m == RB_ASSIGN {
+        rb_declare(mut w, s, text)
+        if m != RB_DECLARE { rb_unknown(mut w, text, o, n.line) }
+        return
+    }
+    if m == RB_SKIP || rb_is_local(w, s, text) { return }
+    let name = std.text.from_utf8_lossy(text)
+    match name {
+        "private" | "protected" => w.scopes[s.to_u64()].hidden = true
+        "public" | "module_function" => w.scopes[s.to_u64()].hidden = false
+        "raise" | "fail" => rb_act(mut w.out, name, "", o, n.line, 0, .Raises, "")
+        "__dir__" | "__method__" | "__callee__" | "_1" | "_2" => ()
+        "it" => if !w.scopes[s.to_u64()].block { rb_ref(mut w.out, .Call, name, "", o, n.line, 0) }
+        _ => rb_ref(mut w.out, .Call, name, "", o, n.line, 0)
+    }
+}
+
+priv fn rb_constant(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, m: u8) {
+    if m == RB_SKIP { return }
+    let path = rb_bytes(t, src, at)
+    let pure = rb_is_path(path)
+    let kind: RefKind = if m == RB_PARENT { .Inherit } else if m == RB_TYPES || m == RB_PATTERN { .TypeUse } else { .ValueUse }
+    if (m == RB_DECLARE || m == RB_ASSIGN) && pure {
+        let (_, name) = rb_split(path)
+        let owner = rb_type_owner(w, o)
+        let id = rb_symbol(mut w.out, .Constant, name.clone(), owner, n, name)
+        w.members.insert(rb_key(owner, path), id)
+        if m == RB_ASSIGN { rb_unknown(mut w, path, owner, n.line) }
+        w.mode[at.to_u64()] = RB_SKIP
+        return
+    }
+    if pure {
+        let (receiver, name) = rb_split(path)
+        if !(name == "ENV") { rb_ref(mut w.out, kind, name, receiver, o, n.line, 0) }
+        w.mode[at.to_u64()] = RB_SKIP
+        return
+    }
+    w.mode[at.to_u64()] = RB_NORMAL
+    let last = field_child(t, at, w.fields.name)
+    if last != NONE {
+        let receiver = rb_receiver(w, t, src, field_child(t, at, w.fields.scope))
+        rb_ref(mut w.out, kind, rb_str(t, src, last), receiver, o, n.line, 0)
+        rb_mark(mut w, last, RB_SKIP)
+    }
+}
+
+priv fn rb_super(mut w: RbWalk, o: u32, line: u32, args: u16) {
+    let owner = rb_type_owner(w, o)
+    let method = o != 0 && w.out.symbols[o.to_u64()].kind == .Method
+    if method && w.parents.lookup(owner) is .Some(parent) {
+        rb_ref(mut w.out, .Call, w.out.symbols[o.to_u64()].name.clone(), parent, o, line, args)
+    } else {
+        rb_ref(mut w.out, .Call, "super", "super", o, line, args)
+    }
+}
+
+priv fn rb_header(t: SyntaxTree, src: [u8], from: u32, last: u32) -> str {
+    let a = rb_node(t, from)
+    let end = if last == NONE { a.end } else { rb_node(t, last).end }
+    if end <= a.start { return "" }
+    collapse_space(src[a.start.to_u64()..end.to_u64()], 240)
+}
+
+priv fn rb_class(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32) {
+    let name_at = field_child(t, at, w.fields.name)
+    if rb_blank(t, name_at) { return }
+    let parent = field_child(t, at, w.fields.superclass)
+    let signature = rb_header(t, src, at, if parent == NONE { name_at } else { parent })
+    let outer = rb_type_owner(w, o)
+    let (owner, name) = rb_path_owner(mut w, t, src, name_at, at, outer, signature)
+    let kind: SymbolKind = if rb_tag(w, t, at) == .Module { .Module } else { .Class }
+    if name.len() == 0 { return }
+    let key = rb_key(owner, name)
+    let id = rb_symbol(mut w.out, kind, name, owner, n, signature)
+    w.members.insert(key, id)
+    rb_mark(mut w, name_at, RB_SKIP)
+    if parent != NONE {
+        let c = rb_node(t, parent).child
+        while c != NONE {
+            if rb_node(t, c).named && rb_is_path(rb_bytes(t, src, c)) { w.parents.insert(id, rb_str(t, src, c)) }
+            c = rb_node(t, c).next
+        }
+    }
+    w.own[at.to_u64()] = id
+    w.scope[at.to_u64()] = rb_open_scope(mut w, s, true, false, false)
+    w.mode[at.to_u64()] = RB_NORMAL
+}
+
+priv fn rb_method(mut w: RbWalk, kinds: RbKinds, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32) {
+    let name_at = field_child(t, at, w.fields.name)
+    if rb_blank(t, name_at) { return }
+    let parameters = field_child(t, at, w.fields.parameters)
+    let object = field_child(t, at, w.fields.object)
+    let body = field_child(t, at, w.fields.body)
+    let end = rb_node(t, if parameters == NONE { name_at } else { parameters }).end
+    let named = rb_node(t, name_at).start
+    let own_class = rb_tag(w, t, at) == .Singleton || w.scopes[s.to_u64()].eigen
+    let rest = collapse_space(src[named.to_u64()..end.to_u64()], 230)
+    let signature = if own_class { "def self.${rest}" } else { "def ${rest}" }
+    let owner = rb_type_owner(w, o)
+    let kind: SymbolKind = if owner == 0 && object == NONE { .Function } else { .Method }
+    let name = rb_str(t, src, name_at)
+    let hidden = w.scopes[s.to_u64()].hidden && object == NONE
+    let shown = if w.forced.lookup(at) is .Some(v) { v } else { !hidden }
+    let key = rb_key(owner, name)
+    let id = rb_symbol(mut w.out, kind, name, owner, n, signature)
+    w.members.insert(key, id)
+    let (need, most) = rb_arity(w, kinds, t, parameters)
+    let k = id.to_u64()
+    w.out.symbols[k].min_args = need
+    w.out.symbols[k].max_args = most
+    w.out.symbols[k].exported = shown
+    if body != NONE && rb_shallow(w, o) {
+        let (hash, tokens) = body_fingerprint(t, src, body, w.names)
+        w.out.symbols[k].body_hash = hash
+        w.out.symbols[k].body_tokens = tokens
+    }
+    let made = rb_value(w, t, src, rb_last(w, t, body), id, s)
+    let plain = !(w.out.symbols[k].name == "initialize") && !w.out.symbols[k].name.ends_with("=")
+    if plain && made.type_name.len() > 0 { w.out.symbols[k].returns = made.type_name.clone() }
+    rb_mark(mut w, name_at, RB_SKIP)
+    rb_mark(mut w, object, RB_SKIP)
+    rb_mark(mut w, parameters, RB_DECLARE)
+    w.own[at.to_u64()] = id
+    w.scope[at.to_u64()] = rb_open_scope(mut w, s, true, false, false)
+    w.mode[at.to_u64()] = RB_NORMAL
+}
+
+priv fn rb_shallow(w: RbWalk, o: u32) -> bool {
+    match w.out.symbols[o.to_u64()].kind {
+        .Method | .Function => false
+        _ => true
+    }
+}
+
+priv fn rb_last(w: RbWalk, t: SyntaxTree, body: u32) -> u32 {
+    let at = body
+    for _ in 0..8 {
+        if rb_tag(w, t, at) != .Statements { return at }
+        let c = rb_node(t, at).child
+        let last = NONE
+        while c != NONE {
+            let n = rb_node(t, c)
+            if n.named {
+                match rb_tag(w, t, c) {
+                    .Rescue => c = NONE
+                    .Comment | .HeredocBody => ()
+                    _ => last = c
+                }
+            }
+            if c != NONE { c = n.next }
+        }
+        at = last
+    }
+    NONE
+}
+
+priv fn rb_value(w: RbWalk, t: SyntaxTree, src: [u8], from: u32, o: u32, s: u32) -> RbValue {
+    let at = from
+    let nothing = RbValue { type_name: "", call: "", receiver: "" }
+    for _ in 0..8 {
+        match rb_tag(w, t, at) {
+            .Assign | .OperatorAssign => at = field_child(t, at, w.fields.right)
+            .Statements => at = rb_last(w, t, at)
+            .Binary => {
+                let sign = field_child(t, at, w.fields.operator)
+                if sign == NONE || rb_bytes(t, src, sign) != b"||" { return nothing }
+                at = field_child(t, at, w.fields.right)
+            }
+            .Identifier => {
+                let text = rb_bytes(t, src, at)
+                if rb_is_local(w, s, text) || text == b"private" { return nothing }
+                return RbValue { type_name: "", call: std.text.from_utf8_lossy(text), receiver: "" }
+            }
+            .Call => {
+                let name_at = field_child(t, at, w.fields.method)
+                if name_at == NONE || rb_tag(w, t, name_at) == .Super { return nothing }
+                let name = rb_str(t, src, name_at)
+                let receiver_at = field_child(t, at, w.fields.receiver)
+                if name == "new" {
+                    if receiver_at == NONE { return RbValue { type_name: rb_enclosing(w, o), call: "", receiver: "" } }
+                    let text = rb_bytes(t, src, receiver_at)
+                    if rb_is_path(text) {
+                        let (head, last) = rb_split(text)
+                        return RbValue { type_name: if head.len() > 0 { "${head}::${last}" } else { last }, call: "", receiver: "" }
+                    }
+                    if text == b"self" || text == b"self.class" { return RbValue { type_name: rb_enclosing(w, o), call: "", receiver: "" } }
+                }
+                return RbValue { type_name: "", call: name, receiver: rb_receiver(w, t, src, receiver_at) }
+            }
+            _ => return nothing
+        }
+    }
+    nothing
+}
+
+priv fn rb_enclosing(w: RbWalk, o: u32) -> str {
+    let owner = rb_type_owner(w, o)
+    if owner == 0 || w.out.symbols[owner.to_u64()].kind == .Module { return "" }
+    w.out.symbols[owner.to_u64()].name.clone()
+}
+
+priv fn rb_bind(mut w: RbWalk, t: SyntaxTree, src: [u8], left: u32, right: u32, o: u32, s: u32, loud: bool) {
+    let text = rb_bytes(t, src, left)
+    let skip: u64 = 0
+    while skip < text.len() && text[skip] == '@' { skip += 1 }
+    let value = rb_value(w, t, src, right, o, s)
+    if skip == 0 {
+        let thing: u8 = if value.type_name == "Pathname" || value.call == "Pathname" { 1 } else if value.type_name == "Net::HTTP" { 2 } else { 0 }
+        if thing > 0 { w.things.insert(rb_key(s, text), thing) }
+    }
+    let empty = value.type_name.len() == 0 && value.call.len() == 0
+    if skip == text.len() || (empty && (!loud || rb_bytes(t, src, right) == b"nil")) { return }
+    let owner = if skip > 0 { rb_type_owner(w, o) } else { o }
+    let line = rb_node(t, left).line
+    if skip > 0 && empty && rb_passes(w, t, src, right, o, text[skip..]) {
+        w.held.push((owner, std.text.from_utf8_lossy(text[skip..]), line))
+        return
+    }
+    if !loud { let _ = w.given.insert(rb_key(o, text)) }
+    let RbValue { type_name, call, receiver } = move value
+    w.out.bindings.push(BindingFact {
+        owner: owner
+        name: std.text.from_utf8_lossy(text[skip..])
+        type_name: type_name
+        from_call: call
+        from_receiver: receiver
+        line: line
+    })
+}
+
+priv fn rb_unknown(mut w: RbWalk, text: [u8], o: u32, line: u32) {
+    let skip: u64 = 0
+    while skip < text.len() && text[skip] == '@' { skip += 1 }
+    if skip == text.len() || rb_first(text) == '$' { return }
+    rb_push_unknown(mut w, if skip > 0 { rb_type_owner(w, o) } else { o }, std.text.from_utf8_lossy(text[skip..]), line)
+}
+
+priv fn rb_passes(w: RbWalk, t: SyntaxTree, src: [u8], right: u32, o: u32, name: [u8]) -> bool {
+    if rb_tag(w, t, right) != .Identifier || !(rb_bytes(t, src, right) == name) { return false }
+    if !(w.out.symbols[o.to_u64()].name == "initialize") { return false }
+    w.given.contains(rb_key(o, name)) || !w.parents.contains(rb_type_owner(w, o))
+}
+
+priv fn rb_release(mut w: RbWalk) {
+    if w.held.len() == 0 { return }
+    let count: Map<u64, u32> = Map.new()
+    for b in w.out.bindings {
+        let key = rb_key(b.owner, b.name)
+        count.insert(key, (count.lookup(key) ?? 0) + 1)
+    }
+    for h in w.held {
+        let key = rb_key(h.0, h.1)
+        count.insert(key, (count.lookup(key) ?? 0) + 1)
+    }
+    for h in w.held.clone() {
+        if (count.lookup(rb_key(h.0, h.1)) ?? 0) > 1 { rb_push_unknown(mut w, h.0, h.1.clone(), h.2) }
+    }
+}
+
+priv fn rb_push_unknown(mut w: RbWalk, owner: u32, move name: str, line: u32) {
+    w.out.bindings.push(BindingFact { owner: owner, name: name, type_name: "", from_call: "", from_receiver: "", line: line })
+}
+
+priv fn rb_mixes(w: RbWalk, t: SyntaxTree, src: [u8], at: u32) -> bool {
+    let sign = field_child(t, at, w.fields.operator)
+    sign != NONE && !(rb_bytes(t, src, sign) == b"||=") && !(rb_bytes(t, src, sign) == b"&&=")
+}
+
+priv fn rb_assign(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32, update: bool) {
+    let left = field_child(t, at, w.fields.left)
+    let right = field_child(t, at, w.fields.right)
+    w.mode[at.to_u64()] = RB_NORMAL
+    let mixed = update && rb_mixes(w, t, src, at)
+    match rb_tag(w, t, left) {
+        .Identifier => {
+            rb_declare(mut w, s, rb_bytes(t, src, left))
+            rb_mark(mut w, left, RB_SKIP)
+            if mixed || right == NONE { rb_unknown(mut w, rb_bytes(t, src, left), o, n.line) } else { rb_bind(mut w, t, src, left, right, o, s, true) }
+        }
+        .Sigil => if mixed || right == NONE {
+            rb_unknown(mut w, rb_bytes(t, src, left), o, n.line)
+        } else if rb_first(rb_bytes(t, src, left)) == '@' {
+            rb_bind(mut w, t, src, left, right, o, s, true)
+        }
+        .Constant | .Path => if rb_is_path(rb_bytes(t, src, left)) { rb_assign_constant(mut w, t, src, at, n, left, right, o) }
+        .LeftList => {
+            rb_mark(mut w, left, RB_ASSIGN)
+            if rb_tag(w, t, right) == .RightList { rb_bind_lists(mut w, t, src, left, right, o, s) }
+        }
+        .Call => rb_mark(mut w, left, if update { RB_UPDATE } else { RB_DECLARE })
+        _ => ()
+    }
+}
+
+priv fn rb_bind_lists(mut w: RbWalk, t: SyntaxTree, src: [u8], left: u32, right: u32, o: u32, s: u32) {
+    let a = rb_named(t, rb_node(t, left).child)
+    let b = rb_named(t, rb_node(t, right).child)
+    while a != NONE && b != NONE {
+        let kind = rb_tag(w, t, a)
+        if rb_tag(w, t, b) == .Splat { return }
+        if kind == .Identifier || (kind == .Sigil && rb_first(rb_bytes(t, src, a)) == '@') {
+            rb_bind(mut w, t, src, a, b, o, s, true)
+            rb_mark(mut w, a, RB_DECLARE)
+        } else if kind == .Other {
+            return
+        }
+        a = rb_named(t, rb_node(t, a).next)
+        b = rb_named(t, rb_node(t, b).next)
+    }
+}
+
+priv fn rb_named(t: SyntaxTree, from: u32) -> u32 {
+    let c = from
+    while c != NONE && !rb_node(t, c).named { c = rb_node(t, c).next }
+    c
+}
+
+priv fn rb_assign_constant(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, left: u32, right: u32, o: u32) {
+    let kind: SymbolKind = .Constant
+    let shape = NONE
+    if rb_tag(w, t, right) == .Call {
+        let method = field_child(t, right, w.fields.method)
+        let maker = field_child(t, right, w.fields.receiver)
+        if method != NONE && maker != NONE {
+            let made = rb_str(t, src, method)
+            let by = rb_str(t, src, maker)
+            if (by == "Struct" && made == "new") || (by == "Data" && made == "define") {
+                kind = .Struct
+            } else if by == "Class" && made == "new" {
+                kind = .Class
+            } else if by == "Module" && made == "new" {
+                kind = .Module
+            }
+            if kind != .Constant { shape = right }
+        }
+    }
+    let last = at
+    if shape != NONE {
+        let arguments = field_child(t, right, w.fields.arguments)
+        if arguments != NONE { last = arguments }
+    }
+    let signature = rb_header(t, src, at, last)
+    let outer = rb_type_owner(w, o)
+    let (owner, name) = rb_path_owner(mut w, t, src, left, at, outer, signature)
+    let key = rb_key(owner, name)
+    let id = rb_symbol(mut w.out, kind, name.clone(), owner, n, signature)
+    w.members.insert(key, id)
+    if shape == NONE {
+        let value = rb_value(w, t, src, right, o, w.scope[at.to_u64()])
+        if value.type_name.len() > 0 {
+            w.out.bindings.push(BindingFact {
+                owner: owner
+                name: w.out.symbols[id.to_u64()].name.clone()
+                type_name: value.type_name.clone()
+                from_call: ""
+                from_receiver: ""
+                line: n.line
+            })
+        } else if right != NONE && !(rb_bytes(t, src, right) == b"nil") {
+            rb_unknown(mut w, std.bytes.of_str(name), owner, n.line)
+        }
+    }
+    w.own[at.to_u64()] = id
+    rb_mark(mut w, left, RB_SKIP)
+    if shape != NONE { rb_mark(mut w, shape, RB_SHAPE) }
+}
+
+priv fn rb_alias(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32) {
+    w.mode[at.to_u64()] = RB_SKIP
+    let fresh = field_child(t, at, w.fields.name)
+    let old = field_child(t, at, w.fields.alias)
+    if fresh == NONE || old == NONE || rb_tag(w, t, fresh) == .Sigil { return }
+    rb_push_alias(mut w, rb_bare(rb_str(t, src, fresh)), rb_bare(rb_str(t, src, old)), n, rb_operand(t, src, at), o, s)
+}
+
+priv fn rb_bare(move name: str) -> str { if name.starts_with(":") { name[1..].clone() } else { name } }
+
+priv fn rb_push_alias(mut w: RbWalk, move fresh: str, move old: str, n: SyntaxNode, move signature: str, o: u32, s: u32) {
+    if fresh.len() == 0 || old.len() == 0 { return }
+    let owner = rb_type_owner(w, o)
+    let key = rb_key(owner, fresh)
+    let hidden = w.scopes[s.to_u64()].hidden
+    let id = rb_symbol(mut w.out, .Alias, fresh, owner, n, signature)
+    w.out.symbols[id.to_u64()].exported = !hidden
+    w.members.insert(key, id)
+    rb_ref(mut w.out, .ValueUse, old, "", id, n.line, 0)
+}
+
+priv fn rb_pair(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32) {
+    if field_child(t, at, w.fields.value) != NONE { return }
+    let key = field_child(t, at, w.fields.key)
+    if rb_tag(w, t, key) != .HashKey { return }
+    let text = rb_bytes(t, src, key)
+    if text.len() == 0 || rb_is_local(w, s, text) { return }
+    let name = std.text.from_utf8_lossy(text)
+    if text[0] >= 'A' && text[0] <= 'Z' {
+        rb_ref(mut w.out, .ValueUse, name, "", o, n.line, 0)
+    } else {
+        rb_ref(mut w.out, .Call, name, "", o, n.line, 0)
+    }
+}
+
+priv fn rb_rescue(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, o: u32) {
+    let list = field_child(t, at, w.fields.exceptions)
+    let variable = field_child(t, at, w.fields.variable)
+    if list == NONE || variable == NONE { return }
+    let only = rb_named(t, rb_node(t, list).child)
+    let name = rb_named(t, rb_node(t, variable).child)
+    if only == NONE || name == NONE || rb_named(t, rb_node(t, only).next) != NONE { return }
+    if rb_tag(w, t, name) != .Identifier || rb_blank(t, name) || !rb_is_path(rb_bytes(t, src, only)) { return }
+    w.out.bindings.push(BindingFact {
+        owner: o
+        name: rb_str(t, src, name)
+        type_name: rb_str(t, src, only)
+        from_call: ""
+        from_receiver: ""
+        line: rb_node(t, name).line
+    })
+    rb_mark(mut w, name, RB_DECLARE)
+}
+
+priv fn rb_captures(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, o: u32, s: u32) {
+    let left = field_child(t, at, w.fields.left)
+    let sign = field_child(t, at, w.fields.operator)
+    if sign == NONE || rb_tag(w, t, left) != .Regex || !(rb_bytes(t, src, sign) == b"=~") { return }
+    let text = rb_bytes(t, src, left)
+    let i: u64 = 0
+    while i + 3 < text.len() {
+        if text[i] == '(' && text[i + 1] == '?' && text[i + 2] == '<' {
+            let from = i + 3
+            let to = from
+            while to < text.len() && is_word_byte(text[to]) { to += 1 }
+            if to > from && to < text.len() && text[to] == '>' {
+                rb_declare(mut w, s, text[from..to])
+                rb_unknown(mut w, text[from..to], o, rb_node(t, at).line)
+            }
+            i = to
+        }
+        i += 1
+    }
+}
+
+priv fn rb_block_argument(mut w: RbWalk, t: SyntaxTree, src: [u8], n: SyntaxNode, o: u32) {
+    let value = rb_named(t, n.child)
+    if rb_tag(w, t, value) == .Symbol { rb_ref(mut w.out, .Call, rb_literal(w, t, src, value), "?", o, n.line, ANY_ARGS) }
+}
+
+priv fn rb_call(mut w: RbWalk, kinds: RbKinds, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32, m: u8) {
+    let receiver_at = field_child(t, at, w.fields.receiver)
+    let method_at = field_child(t, at, w.fields.method)
+    let arguments = field_child(t, at, w.fields.arguments)
+    let block = field_child(t, at, w.fields.block)
+    w.mode[at.to_u64()] = RB_NORMAL
+    rb_mark(mut w, method_at, RB_SKIP)
+    if m == RB_SKIP {
+        w.mode[at.to_u64()] = RB_SKIP
+        return
+    }
+    let line = if method_at == NONE { n.line } else { rb_node(t, method_at).line }
+    let name = if method_at == NONE { "call" } else { rb_str(t, src, method_at) }
+    let receiver = rb_receiver(w, t, src, receiver_at)
+    let pure = receiver_at != NONE && rb_is_path(rb_bytes(t, src, receiver_at))
+    let args = rb_count_arguments(w, t, arguments)
+    if receiver == "self.class" && !(name == "new") {
+        let enclosing = rb_enclosing(w, o)
+        if enclosing.len() > 0 { receiver = enclosing }
+    }
+    if m == RB_DECLARE || m == RB_UPDATE || m == RB_ASSIGN {
+        if pure { rb_mark(mut w, receiver_at, RB_SKIP) }
+        if m == RB_UPDATE { rb_ref(mut w.out, .Call, name.clone(), receiver.clone(), o, line, args) }
+        rb_ref(mut w.out, .Call, "${name}=", receiver, o, line, 1)
+        return
+    }
+    let shaped = m == RB_SHAPE || (m == RB_PARENT && (receiver == "Struct" || receiver == "Data"))
+    if shaped {
+        rb_shape(mut w, t, src, receiver, arguments, o, m)
+        rb_mark(mut w, receiver_at, RB_SKIP)
+        rb_mark(mut w, block, RB_BODY)
+        return
+    }
+    if method_at != NONE && rb_tag(w, t, method_at) == .Super {
+        rb_super(mut w, o, line, args)
+        return
+    }
+    if receiver_at == NONE && rb_directive(mut w, kinds, t, src, at, n, name, arguments, block, o, s) { return }
+    if name == "new" {
+        if pure {
+            let (head, last) = rb_split(rb_bytes(t, src, receiver_at))
+            rb_mark(mut w, receiver_at, RB_SKIP)
+            let action = rb_action(w, name, receiver, s)
+            if action == .Nothing {
+                rb_ref(mut w.out, .Construct, last, head, o, line, args)
+            } else {
+                rb_ref(mut w.out, .Construct, last, head, o, line, args)
+                let k = w.out.refs.len() - 1
+                w.out.refs[k].action = rb_open_mode(w, t, src, receiver, name, arguments, action)
+                w.out.refs[k].operand = rb_target(w, t, src, arguments)
+            }
+            return
+        }
+        let enclosing = rb_enclosing(w, o)
+        if enclosing.len() > 0 && (receiver_at == NONE || receiver == "self" || receiver == "self.class") {
+            if receiver_at != NONE { rb_mark(mut w, receiver_at, RB_SKIP) }
+            rb_ref(mut w.out, .Construct, enclosing, "", o, line, args)
+            return
+        }
+    }
+    match name {
+        "send" | "public_send" | "__send__" | "method" | "instance_method" | "public_method" => {
+            let target = rb_first_text(w, t, src, arguments)
+            if target.len() > 0 {
+                if pure { rb_mark(mut w, receiver_at, RB_SKIP) }
+                rb_ref(mut w.out, .Call, target, receiver, o, line, ANY_ARGS)
+                return
+            }
+        }
+        _ => ()
+    }
+    if pure {
+        rb_mark(mut w, receiver_at, RB_SKIP)
+        let path = rb_bytes(t, src, receiver_at)
+        if rb_loud(path) && !rb_known_loud(receiver) {
+            let (head, last) = rb_split(path)
+            rb_ref(mut w.out, .ValueUse, last, head, o, line, 0)
+        }
+    }
+    let action = rb_action(w, name, receiver, s)
+    if receiver == "?" && action == .Nothing { action = rb_deep_action(w, t, src, receiver_at, name) }
+    if action != .Nothing {
+        action = rb_open_mode(w, t, src, receiver, name, arguments, action)
+        let bound = arguments == NONE || action == .Deletes && args == 0 || rb_acts_on_receiver(w, receiver, s)
+        let operand = if action == .Raises {
+            rb_raised(w, t, src, arguments)
+        } else if bound && receiver_at != NONE {
+            rb_operand(t, src, receiver_at)
+        } else {
+            rb_target(w, t, src, arguments)
+        }
+        rb_act(mut w.out, name, receiver, o, line, args, action, operand)
+        return
+    }
+    let first = rb_argument(w, t, arguments, 0)
+    let sql: (Action, str) = match rb_tag(w, t, first) {
+        .Text => rb_sql(name, rb_between(t, src, first))
+        .HeredocStart => if w.heredocs.lookup(first) is .Some(body) { rb_sql(name, rb_bytes(t, src, body)) } else { (.Nothing, "") }
+        _ => (.Nothing, "")
+    }
+    if sql.0 != .Nothing {
+        rb_act(mut w.out, name, receiver, o, line, args, sql.0, sql.1.clone())
+        return
+    }
+    rb_ref(mut w.out, .Call, name, receiver, o, line, args)
+}
+
+priv fn rb_target(w: RbWalk, t: SyntaxTree, src: [u8], arguments: u32) -> str {
+    if arguments == NONE { return "" }
+    let c = rb_node(t, arguments).child
+    while c != NONE {
+        if rb_tag(w, t, c) == .Text { return collapse_space(rb_between(t, src, c), 80) }
+        c = rb_node(t, c).next
+    }
+    rb_operand(t, src, rb_argument(w, t, arguments, 0))
+}
+
+priv fn rb_raised(w: RbWalk, t: SyntaxTree, src: [u8], arguments: u32) -> str {
+    let first = rb_argument(w, t, arguments, 0)
+    match rb_tag(w, t, first) {
+        .Text | .HeredocStart => "RuntimeError"
+        .Call => {
+            let receiver = field_child(t, first, w.fields.receiver)
+            if receiver != NONE && rb_is_path(rb_bytes(t, src, receiver)) { rb_str(t, src, receiver) } else { rb_operand(t, src, first) }
+        }
+        _ => rb_operand(t, src, first)
+    }
+}
+
+priv fn rb_acts_on_receiver(w: RbWalk, receiver: str, s: u32) -> bool { receiver == "?" || rb_thing(w, s, receiver) == 1 }
+
+priv fn rb_deep_action(w: RbWalk, t: SyntaxTree, src: [u8], receiver_at: u32, name: str) -> Action {
+    if rb_tag(w, t, receiver_at) != .Call { return .Nothing }
+    let value = rb_value(w, t, src, receiver_at, 0, 0)
+    if value.type_name == "Pathname" || value.call == "Pathname" { return rb_path_action(name) }
+    if name == "open" && value.call == "URI" { return .Sends }
+    .Nothing
+}
+
+priv fn rb_path_action(name: str) -> Action {
+    match name {
+        "read" | "binread" | "readlines" | "each_line" | "children" | "each_child" | "entries" | "glob" | "open" => .Reads
+        "write" | "binwrite" | "mkdir" | "mkpath" | "rename" | "make_symlink" | "chmod" => .Writes
+        "delete" | "unlink" | "rmtree" | "rmdir" => .Deletes
+        _ => .Nothing
+    }
+}
+
+priv fn rb_action(w: RbWalk, name: str, receiver: str, s: u32) -> Action {
+    match receiver {
+        "" | "Kernel" => match name {
+            "system" | "exec" | "spawn" | "sh" | "`" => return .Spawns
+            "raise" | "fail" => return .Raises
+            "open" => return .Reads
+            _ => return .Nothing
+        }
+        "File" | "IO" | "::File" | "::IO" => match name {
+            "read" | "readlines" | "foreach" | "binread" | "open" | "new" => return .Reads
+            "write" | "binwrite" | "copy_stream" | "rename" | "link" | "symlink" | "chmod" | "chown" | "truncate" | "utime" | "mkfifo" => return .Writes
+            "delete" | "unlink" => return .Deletes
+            "popen" => return .Spawns
+            _ => return .Nothing
+        }
+        "Dir" => match name {
+            "glob" | "children" | "entries" | "each_child" | "foreach" | "open" => return .Reads
+            "mkdir" | "mktmpdir" => return .Writes
+            "delete" | "rmdir" | "unlink" => return .Deletes
+            _ => return .Nothing
+        }
+        "Pathname" => match name {
+            "glob" => return .Reads
+            _ => return .Nothing
+        }
+        "FileUtils" => {
+            if name.starts_with("rm") || name.starts_with("remove") { return .Deletes }
+            match name {
+                "pwd" | "cd" | "chdir" | "compare_file" | "identical?" | "uptodate?" => return .Nothing
+                _ => return .Writes
+            }
+        }
+        "Tempfile" => match name {
+            "create" | "new" | "open" => return .Writes
+            _ => return .Nothing
+        }
+        "YAML" | "JSON" | "Psych" => match name {
+            "load_file" | "safe_load_file" | "unsafe_load_file" | "load_file!" => return .Reads
+            _ => return .Nothing
+        }
+        "CSV" => match name {
+            "read" | "foreach" | "open" | "table" => return .Reads
+            _ => return .Nothing
+        }
+        "Net::HTTP" | "Faraday" | "HTTPX" | "HTTParty" | "RestClient" | "Excon" | "Typhoeus" => match name {
+            "get" | "get_response" | "post" | "post_form" | "put" | "patch" | "delete" | "head" | "options" | "request" | "start" | "new" => return .Sends
+            _ => return .Nothing
+        }
+        "URI" | "OpenURI" => return if name == "open" { .Sends } else { .Nothing }
+        "Socket" | "TCPSocket" | "UNIXSocket" | "UDPSocket" => match name {
+            "new" | "open" | "tcp" | "unix" => return .Sends
+            _ => return .Nothing
+        }
+        "Open3" | "PTY" => return if name.starts_with("capture") || name.starts_with("popen") || name.starts_with("pipeline") || name == "spawn" { .Spawns } else { .Nothing }
+        "Process" => return if name == "spawn" || name == "exec" { .Spawns } else { .Nothing }
+        _ => ()
+    }
+    match rb_thing(w, s, receiver) {
+        1 => rb_path_action(name)
+        2 => match name {
+            "request" | "get" | "post" | "put" | "patch" | "delete" | "head" | "start" => .Sends
+            _ => .Nothing
+        }
+        _ => .Nothing
+    }
+}
+
+priv fn rb_open_mode(w: RbWalk, t: SyntaxTree, src: [u8], receiver: str, name: str, arguments: u32, action: Action) -> Action {
+    if action != .Reads || (name != "open" && name != "new") || receiver == "Dir" { return action }
+    let index: u32 = if receiver == "?" || rb_receiver_is_name(receiver) { 0 } else { 1 }
+    let given = rb_argument(w, t, arguments, index)
+    if given == NONE { return action }
+    let text = rb_operand(t, src, given)
+    if rb_tag(w, t, given) == .Text {
+        let mode = rb_literal(w, t, src, given)
+        return if mode.starts_with("w") || mode.starts_with("a") || mode.contains("+") { .Writes } else { .Reads }
+    }
+    if text.contains("WRONLY") || text.contains("RDWR") || text.contains("CREAT") || text.contains("APPEND") { return .Writes }
+    if text.starts_with("mode:") && (text.contains("w") || text.contains("\"a") || text.contains("'a")) { return .Writes }
+    .Reads
+}
+
+priv fn rb_receiver_is_name(receiver: str) -> bool {
+    if receiver.len() == 0 { return false }
+    let b = receiver.byte(0)
+    (b >= 'a' && b <= 'z') || b == '_' || b == '@'
+}
+
+priv fn rb_shape(mut w: RbWalk, t: SyntaxTree, src: [u8], maker: str, arguments: u32, o: u32, m: u8) {
+    if m == RB_PARENT { rb_ref(mut w.out, .Inherit, maker.clone(), "", o, w.out.symbols[o.to_u64()].start_line, 0) }
+    if arguments == NONE { return }
+    if maker == "Class" {
+        rb_mark(mut w, rb_argument(w, t, arguments, 0), RB_PARENT)
+        let parent = rb_argument(w, t, arguments, 0)
+        if parent != NONE && rb_is_path(rb_bytes(t, src, parent)) { w.parents.insert(o, rb_str(t, src, parent)) }
+        return
+    }
+    let c = rb_node(t, arguments).child
+    while c != NONE {
+        let n = rb_node(t, c)
+        if rb_tag(w, t, c) == .Symbol {
+            let name = rb_literal(w, t, src, c)
+            rb_field(mut w, name, n, "${name}", o, true, maker == "Struct", true)
+        }
+        c = n.next
+    }
+}
+
+priv fn rb_field(mut w: RbWalk, name: str, n: SyntaxNode, signature: str, owner: u32, reads: bool, writes: bool, shown: bool) {
+    if name.len() == 0 { return }
+    if reads {
+        let id = rb_symbol(mut w.out, .Field, name.clone(), owner, n, signature.clone())
+        w.members.insert(rb_key(owner, name), id)
+        w.out.symbols[id.to_u64()].max_args = 0
+        w.out.symbols[id.to_u64()].exported = shown
+    }
+    if writes {
+        let setter = "${name}="
+        let key = rb_key(owner, setter)
+        let id = rb_symbol(mut w.out, .Field, setter, owner, n, signature.clone())
+        w.members.insert(key, id)
+        w.out.symbols[id.to_u64()].min_args = 1
+        w.out.symbols[id.to_u64()].max_args = 1
+        w.out.symbols[id.to_u64()].exported = shown
+    }
+}
+
+priv fn rb_directive(
+    mut w: RbWalk, kinds: RbKinds, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, name: str, arguments: u32, block: u32, o: u32, s: u32
+) -> bool {
+    match name {
+        "private" | "protected" | "private_class_method" | "private_constant" => {
+            rb_show(mut w, t, src, arguments, o, false)
+            true
+        }
+        "public" | "public_class_method" | "module_function" => {
+            rb_show(mut w, t, src, arguments, o, true)
+            true
+        }
+        "include" | "extend" | "prepend" => {
+            if arguments == NONE { return false }
+            let c = rb_named(t, rb_node(t, arguments).child)
+            while c != NONE {
+                if rb_is_path(rb_bytes(t, src, c)) { rb_mark(mut w, c, RB_PARENT) }
+                c = rb_named(t, rb_node(t, c).next)
+            }
+            true
+        }
+        "attr_reader" | "attr_writer" | "attr_accessor" | "attr" | "mattr_accessor" | "mattr_reader" | "cattr_accessor" | "class_attribute" => {
+            let owner = rb_type_owner(w, o)
+            let hidden = w.scopes[s.to_u64()].hidden
+            let shown = if w.forced.lookup(at) is .Some(v) { v } else { !hidden }
+            let reads = name != "attr_writer"
+            let writes = name == "attr_writer" || name.ends_with("accessor") || name == "class_attribute"
+            if arguments == NONE { return true }
+            let c = rb_named(t, rb_node(t, arguments).child)
+            while c != NONE {
+                let field = rb_literal(w, t, src, c)
+                rb_field(mut w, field, rb_node(t, c), "${name} :${field}", owner, reads, writes, shown)
+                c = rb_named(t, rb_node(t, c).next)
+            }
+            true
+        }
+        "alias_method" => {
+            let fresh = rb_literal(w, t, src, rb_argument(w, t, arguments, 0))
+            let old = rb_literal(w, t, src, rb_argument(w, t, arguments, 1))
+            if fresh.len() == 0 || old.len() == 0 { return false }
+            rb_push_alias(mut w, fresh, old, n, rb_operand(t, src, at), o, s)
+            true
+        }
+        "def_delegators" | "def_delegator" | "delegate" => {
+            rb_delegates(mut w, t, src, at, n, name, arguments, o)
+            true
+        }
+        "define_method" | "define_singleton_method" => {
+            let fresh = rb_first_text(w, t, src, arguments)
+            if fresh.len() == 0 || arguments == NONE { return false }
+            let first = rb_argument(w, t, arguments, 0)
+            if rb_between(t, src, first).len() > 200 { return false }
+            let owner = rb_type_owner(w, o)
+            let key = rb_key(owner, fresh)
+            let hidden = w.scopes[s.to_u64()].hidden
+            let own_class = name == "define_singleton_method" || w.scopes[s.to_u64()].eigen
+            let signature = if own_class { "def self.${fresh} (${name})" } else { rb_header(t, src, at, arguments) }
+            let id = rb_symbol(mut w.out, .Method, fresh, owner, n, signature)
+            w.members.insert(key, id)
+            w.out.symbols[id.to_u64()].exported = !hidden
+            if block != NONE {
+                let (need, most) = rb_arity(w, kinds, t, field_child(t, block, w.fields.parameters))
+                w.out.symbols[id.to_u64()].min_args = need
+                w.out.symbols[id.to_u64()].max_args = most
+                let body = field_child(t, block, w.fields.body)
+                if body != NONE && rb_shallow(w, o) {
+                    let (hash, tokens) = body_fingerprint(t, src, body, w.names)
+                    w.out.symbols[id.to_u64()].body_hash = hash
+                    w.out.symbols[id.to_u64()].body_tokens = tokens
+                }
+            }
+            w.own[at.to_u64()] = id
+            true
+        }
+        "require" | "require_relative" | "load" | "autoload" => rb_import(mut w, t, src, n, name, arguments)
+        _ => {
+            let hook = name.starts_with("before_") || name.starts_with("after_") || name.starts_with("around_") || name == "validate" || name == "helper_method"
+            if hook && arguments != NONE {
+                let c = rb_named(t, rb_node(t, arguments).child)
+                while c != NONE {
+                    if rb_tag(w, t, c) == .Symbol { rb_ref(mut w.out, .ValueUse, rb_literal(w, t, src, c), "", o, rb_node(t, c).line, 0) }
+                    c = rb_named(t, rb_node(t, c).next)
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn rb_show(mut w: RbWalk, t: SyntaxTree, src: [u8], arguments: u32, o: u32, shown: bool) {
+    if arguments == NONE { return }
+    let owner = rb_type_owner(w, o)
+    let c = rb_named(t, rb_node(t, arguments).child)
+    while c != NONE {
+        match rb_tag(w, t, c) {
+            .Symbol | .Text => {
+                let name = rb_literal(w, t, src, c)
+                if w.members.lookup(rb_key(owner, name)) is .Some(id) { w.out.symbols[id.to_u64()].exported = shown }
+            }
+            .Method | .Singleton | .Call => w.forced.insert(c, shown)
+            _ => ()
+        }
+        c = rb_named(t, rb_node(t, c).next)
+    }
+}
+
+priv fn rb_delegates(mut w: RbWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, name: str, arguments: u32, o: u32) {
+    if arguments == NONE { return }
+    let owner = rb_type_owner(w, o)
+    let first = if name == "delegate" { rb_argument(w, t, arguments, 0) } else { rb_argument(w, t, arguments, 1) }
+    if name == "def_delegator" && rb_argument(w, t, arguments, 2) != NONE { first = rb_argument(w, t, arguments, 2) }
+    let c = first
+    while c != NONE {
+        let fresh = rb_literal(w, t, src, c)
+        if fresh.len() > 0 {
+            let key = rb_key(owner, fresh)
+            let id = rb_symbol(mut w.out, .Alias, fresh, owner, n, rb_operand(t, src, at))
+            w.members.insert(key, id)
+        }
+        c = rb_named(t, rb_node(t, c).next)
+    }
+}
+
+priv fn rb_import(mut w: RbWalk, t: SyntaxTree, src: [u8], n: SyntaxNode, name: str, arguments: u32) -> bool {
+    let index: u32 = if name == "autoload" { 1 } else { 0 }
+    let at = rb_argument(w, t, arguments, index)
+    if rb_tag(w, t, at) != .Text { return false }
+    let path = rb_literal(w, t, src, at)
+    if path.len() == 0 || path.contains("#{") { return false }
+    if name == "require_relative" && !path.starts_with(".") && !path.starts_with("/") { path = "./${path}" }
+    let constant = if name == "autoload" { rb_literal(w, t, src, rb_argument(w, t, arguments, 0)) } else { "" }
+    w.out.imports.push(ImportFact { path: path, name: constant, alias: "", line: n.line })
+    true
+}

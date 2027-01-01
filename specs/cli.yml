@@ -1,0 +1,27 @@
+schema: veins.cli/v1
+repository_environment: public
+commands:
+  find: "veins NAME, or veins find NAME: definition, signature, callers, and callees. Explicit find accepts up to 64 names in one checkout. --all takes one name and adds uses in every repository of the workspace."
+  outline: "veins outline FILE: the symbols of a file with line numbers."
+  search: "veins search TEXT: text in code and documents, with the enclosing function or section. --regex, --all."
+  impact: "veins impact NAME: everything that reaches NAME. Without NAME: the symbols changed by uncommitted edits, and what reaches them. --in."
+  trace: "veins trace A B: how A reaches B through calls."
+  links: "veins links [FOLDER or FILE]: directed file pairs with counts of call and import edges. For one file: who calls or imports it, and what it calls or imports. --groups: the parts by folder, and how they depend on each other. --files lists the files and their lines and symbols. Import counts include both module and symbol destinations."
+  status: "veins status [FILE] [--deep] checks the tree and can read parser diagnostics for all indexed source."
+  pack: "veins pack NAME --tokens N: return source and neighboring signatures for one match. When several independent choices remain, list their qualified owners and locations before returning any source. Allow an exact file:line selector to resolve collisions."
+  size: "veins size: bytes and lines by folder and file type, and the size of the veins store. --graph adds a census of the current graph. --clean deletes what no existing checkout uses and cannot be combined with --graph. --clean CHECKOUT deletes the store of that checkout and no file of the checkout."
+  clash: "veins clash: functions that two or more worktrees changed, and changes in one that break callers in another. Two branches that hold the same work give one line. --same."
+  dedupe: "veins dedupe: the same function in several places, even when names or layout differ. --near, --all."
+  break: "veins break: calls to missing members and calls with a wrong number of arguments, imports of missing files, and code that nothing calls. --possible, --exported."
+  drift: "veins drift: documents that name missing code, copied modules that fell behind, and worktrees whose functions changed on main."
+  forgot: "veins forgot: files that usually change together with the ones you changed."
+  risk: "veins risk: files that change most often. Advice only. --commits orders by the plain number of commits over the whole history."
+  query: "veins query KIND [FIELD=VALUE ...]: symbols or edges that fit every condition. --sort, --count, --schema. It takes no shell operator, so nothing needs quotes. Ambiguous edges are left out and counted unless asked for."
+  context: "veins context TASK: code files and symbols that share words with a task, by names and contents. No model. It says that it matches words and not meaning."
+  hot: "veins hot: functions and methods by the number of distinct callers. Ambiguous callers are shown apart and do not count. Third-party and generated code is left out."
+  cycles: "veins cycles [FOLDER]: groups of files that import each other in a circle, each with one shortest circle through its first file."
+  tests: "veins tests [FILE or NAME]: test files that reach it through calls, then those only linked to its file. Without a name: for the changes since HEAD."
+  repos: "veins repos: the checkouts that have a store, with its size, and the stores whose folder is gone."
+  actions: "veins reads|writes|sends|deletes|spawns|raises WHAT: code by what it does. --places names every place."
+
+exit_status: {0: "answered", 1: "nothing found", 2: "wrong usage", 3: "could not read or write what was needed"}

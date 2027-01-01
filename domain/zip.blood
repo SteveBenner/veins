@@ -1,0 +1,148 @@
+namespace veins
+
+const DOC_MAX_UNPACKED: u64 = 209_715_200
+const DOC_MAX_RATIO: u64 = 1000
+
+struct DocFault { why: str }
+
+struct DocEntry {
+    name: str
+    flags: u64
+    method: u64
+    crc: u64
+    packed: u64
+    size: u64
+    at: u64
+}
+
+struct DocZip {
+    entries: Vec<DocEntry>
+    spent: u64
+}
+
+fn doc_le(src: [u8], at: u64, count: u64) -> u64 fails { DocFault } {
+    if src.len() < count || at > src.len() - count { fail DocFault { why: "damaged zip file" } }
+    let value: u64 = 0
+    for i in 0..count { value |= src[at + i].to_u64() << (8 * i) }
+    value
+}
+
+fn doc_zip_tail(src: [u8]) -> u64 fails { DocFault } {
+    if src.starts_with(b"\xD0\xCF\x11\xE0") {
+        let mark = b"E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00P\x00a\x00c\x00k\x00a\x00g\x00e\x00"
+        if std.bytes.find(src, 0, src.len(), mark) < src.len() { fail DocFault { why: "encrypted" } }
+        fail DocFault { why: "old binary Office format" }
+    }
+    if !src.starts_with(b"PK") { fail DocFault { why: "not a zip file" } }
+    let back: u64 = 22
+    while back <= src.len() && back <= 65_557 {
+        let at = src.len() - back
+        if doc_le(src, at, 4)? == 0x0605_4b50 && doc_le(src, at + 20, 2)? + 22 <= back { return at }
+        back += 1
+    }
+    fail DocFault { why: "damaged zip file" }
+}
+
+fn doc_zip_open(src: [u8]) -> DocZip fails { DocFault } {
+    let tail = doc_zip_tail(src)?
+    let count = doc_le(src, tail + 10, 2)?
+    let at = doc_le(src, tail + 16, 4)?
+    if tail >= 20 && doc_le(src, tail - 20, 4)? == 0x0706_4b50 && (count == 65_535 || at == 0xFFFF_FFFF) {
+        let wide = doc_le(src, tail - 12, 8)?
+        if doc_le(src, wide, 4)? != 0x0606_4b50 { fail DocFault { why: "damaged zip file" } }
+        count = doc_le(src, wide + 32, 8)?
+        at = doc_le(src, wide + 48, 8)?
+    }
+    let z = DocZip { entries: [], spent: 0 }
+    for _ in 0..count {
+        if doc_le(src, at, 4)? != 0x0201_4b50 { fail DocFault { why: "damaged zip file" } }
+        let name_end = at + 46 + doc_le(src, at + 28, 2)?
+        let extra_end = name_end + doc_le(src, at + 30, 2)?
+        let next = extra_end + doc_le(src, at + 32, 2)?
+        if next > src.len() { fail DocFault { why: "damaged zip file" } }
+        let e = DocEntry {
+            name: doc_part_key(std.text.from_utf8_lossy(src[at + 46..name_end]))
+            flags: doc_le(src, at + 8, 2)?
+            method: doc_le(src, at + 10, 2)?
+            crc: doc_le(src, at + 16, 4)?
+            packed: doc_le(src, at + 20, 4)?
+            size: doc_le(src, at + 24, 4)?
+            at: doc_le(src, at + 42, 4)?
+        }
+        doc_zip_wide(src[name_end..extra_end], mut e)?
+        z.entries.push(e)
+        at = next
+    }
+    z.entries.sort_by { a, b => a.name.cmp(b.name) }
+    z
+}
+
+fn doc_zip_wide(extra: [u8], mut e: DocEntry) fails { DocFault } {
+    let at: u64 = 0
+    while at + 4 <= extra.len() {
+        let id = doc_le(extra, at, 2)?
+        let size = doc_le(extra, at + 2, 2)?
+        at += 4
+        if id == 1 {
+            let field = at
+            if e.size == 0xFFFF_FFFF {
+                e.size = doc_le(extra, field, 8)?
+                field += 8
+            }
+            if e.packed == 0xFFFF_FFFF {
+                e.packed = doc_le(extra, field, 8)?
+                field += 8
+            }
+            if e.at == 0xFFFF_FFFF { e.at = doc_le(extra, field, 8)? }
+            return
+        }
+        at += size
+    }
+}
+
+fn doc_part_key(name: str) -> str {
+    let raw: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let from: u64 = if raw.len() > 0 && raw[0] == '/' { 1 } else { 0 }
+    for b in raw[from..] { out.push_byte(if b == '\\' { '/' } else { lower_byte(b) }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn doc_zip_find(z: DocZip, name: str) -> Option<u64> {
+    let key = doc_part_key(name)
+    let low: u64 = 0
+    let high = z.entries.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if z.entries[middle].name.cmp(key) is .Less { low = middle + 1 } else { high = middle }
+    }
+    if low < z.entries.len() && z.entries[low].name == key { .Some(low) } else { .None }
+}
+
+fn doc_zip_read(src: [u8], mut z: DocZip, name: str) -> Vec<u8> fails { DocFault } {
+    let .Some(index) = doc_zip_find(z, name) else { fail DocFault { why: "missing part $name" } }
+    let packed = z.entries[index].packed
+    let size = z.entries[index].size
+    let head = z.entries[index].at
+    let method = z.entries[index].method
+    if z.entries[index].flags & 1 == 1 { fail DocFault { why: "encrypted" } }
+    if size > DOC_MAX_UNPACKED - z.spent || size / DOC_MAX_RATIO > packed { fail DocFault { why: "oversized" } }
+    if size > packed && (size + DOC_MAX_RATIO - 1) / DOC_MAX_RATIO > packed { fail DocFault { why: "oversized" } }
+    z.spent += size
+    if doc_le(src, head, 4)? != 0x0403_4b50 { fail DocFault { why: "damaged zip file" } }
+    let from = head + 30 + doc_le(src, head + 26, 2)? + doc_le(src, head + 28, 2)?
+    if from > src.len() || packed > src.len() - from { fail DocFault { why: "damaged zip file" } }
+    let raw = src[from..from + packed]
+    let out: Vec<u8> = []
+    if method == 0 {
+        out = raw.to_vec()
+    } else if method == 8 {
+        out = std.compress.deflate.inflate_raw(raw, size) catch { _ => fail DocFault { why: "damaged zip file" } }
+    } else {
+        fail DocFault { why: "zip method $method is not supported" }
+    }
+    if out.len() != size || std.hash.crc32(out).to_u64() != z.entries[index].crc {
+        fail DocFault { why: "damaged zip file" }
+    }
+    out
+}

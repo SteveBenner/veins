@@ -1,0 +1,694 @@
+namespace veins
+
+const RE_LINE_BYTES: u64 = 160
+const RE_FILE_LIMIT: u64 = 67108864
+const RE_NAMED_HITS: u64 = 2000
+const GM_WINDOW: u64 = 1048576
+const GM_FEW: u64 = 1024
+const GM_MARK_WORK: u64 = 65536
+const RE_SEARCH_USAGE: str = "search TEXT [--regex] [--in PATH_FRAGMENT] [--limit N] [--all] [--first]"
+
+struct ReQuery {
+    first: bool
+    text: str
+    matcher: regex.Matcher
+    literal: bool
+    folded: bool
+    by_line: bool
+    fragment: str
+    quiet: bool
+    limit: u64
+    grams: GramQuery
+}
+
+@derive(Copy)
+struct GmSpan {
+    from: u32
+    to: u32
+    id: u32
+}
+
+struct ReRows {
+    ids: Vec<u32>
+    files: Vec<SourceFile>
+}
+
+struct ReHit {
+    line: u32
+    symbol: u32
+    defines: bool
+    text: str
+}
+
+struct ReFound {
+    hits: Vec<ReHit>
+    total: u64
+    failed: str
+}
+
+@derive(Copy)
+struct ReSpot {
+    rank: u8
+    file: u32
+    hit: u32
+}
+
+struct ReRow {
+    rank: u8
+    text: str
+}
+
+struct ReCount {
+    name: str
+    lines: u64
+    files: u64
+}
+
+struct RePart {
+    rows: Vec<ReRow>
+    total: u64
+    searched: u64
+    unread: Vec<str>
+    most: str
+    most_hits: u64
+    heavy: Vec<ReCount>
+    skipped: u64
+}
+
+fn re_has_part(path: str, names: [str]) -> bool {
+    for part in std.text.split_views(path, "/") {
+        for n in names { if part == n { return true } }
+    }
+    false
+}
+
+fn re_is_vendored(path: str) -> bool { re_has_part(path, ["vendor", "node_modules", "third_party"]) }
+
+fn re_is_document(f: SourceFile) -> bool {
+    match f.language {
+        .Markdown | .Docx | .Pptx | .Xlsx | .Pdf | .Notebook => true
+        .Text | .Unknown => {
+            let name = std.path.file_name(f.path) ?? f.path.clone()
+            let ext = std.path.extension(name) ?? ""
+            match ext {
+                "md" | "markdown" | "txt" | "text" | "rst" | "adoc" | "org" | "tex" | "csv" | "tsv" | "patch" | "diff" => true
+                "" => !std.bytes.eq(name, std.text.ascii_lower_str(name)) && !name.ends_with("file")
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+fn re_code_rank(l: Language) -> u8 {
+    match l {
+        .Ruby | .Rust | .TypeScript | .Tsx | .JavaScript | .Svelte | .Python | .Starlark | .Lua | .Bash | .Blood | .C | .Cpp | .Go | .Java | .CSharp | .Php | .Kotlin | .Swift => 2
+        _ => 3
+    }
+}
+
+fn re_has_passages(l: Language) -> bool { l is .Docx | .Pptx | .Xlsx | .Pdf | .Notebook }
+
+fn re_is_searched(f: SourceFile, quiet: bool) -> bool {
+    if is_session_log(f.path) { return !quiet }
+    f.language != .Unknown || f.unreadable == "minified" || f.unreadable.starts_with("over ")
+}
+
+fn re_quote(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    let bytes: [u8] = text
+    let marks: [u8] = "\\.+*?()|[]{}^$"
+    for b in bytes {
+        if std.bytes.find_byte_opt(marks, b).is_some() { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn re_has_upper(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if b >= 'A' && b <= 'Z' { return true } }
+    false
+}
+
+fn re_query(a: Args, text: str) -> ReQuery fails { regex.Refused } {
+    let literal = !has_switch(a, "regex")
+    let source = if literal { re_quote(text) } else { text.clone() }
+    let folded = if literal { !re_has_upper(text) } else { !regex.analyze_runtime(text)?.has_upper_literal }
+    let options = regex.CompileOptions { budget: .Runtime }
+    let matcher = regex.Matcher.compile(if folded { "(?im:$source)" } else { "(?m:$source)" }, options)?
+    let fragment = value_of(a, "in")
+    ReQuery {
+        first: has_switch(a, "first")
+        text: text.clone()
+        matcher: matcher
+        literal: literal
+        folded: folded
+        by_line: has_switch(a, "first") || !literal && regex.parse_runtime(text)?.has_text_anchor()
+        fragment: std.text.strip_prefix(fragment, "./") ?? fragment
+        quiet: true
+        limit: list_limit(a)
+        grams: gram_query(GramText { text: text.clone(), literal: literal, folded: folded })
+    }
+}
+
+fn re_excerpt(line: [u8], from: u64) -> str {
+    let low: u64 = 0
+    let high = line.len()
+    while low < high && line[low] <= 32 { low += 1 }
+    while high > low && line[high - 1] <= 32 { high -= 1 }
+    if high - low <= RE_LINE_BYTES { return std.text.from_utf8_lossy(line[low..high]) }
+    let start = if from > low + RE_LINE_BYTES / 2 { from - RE_LINE_BYTES / 4 } else { low }
+    if start + RE_LINE_BYTES - 6 > high { start = high - (RE_LINE_BYTES - 6) }
+    while start > low && (line[start] & 192) == 128 { start -= 1 }
+    let end = std.num.min(start + RE_LINE_BYTES - 6, high)
+    while end > start && end < high && (line[end] & 192) == 128 { end -= 1 }
+    let lead = if start > low { "..." } else { "" }
+    let tail = if end < high { "..." } else { "" }
+    "$lead${std.text.from_utf8_lossy(line[start..end])}$tail"
+}
+
+fn re_scan(q: ReQuery, text: [u8], first: u32, counted: bool, keep: u64, mut out: ReFound) {
+    let scratch = q.matcher.scratch()
+    let at: u64 = 0
+    let line = first
+    let counted_to: u64 = 0
+    while at < text.len() {
+        let from = at
+        let to = at
+        let hit = at
+        if q.by_line {
+            to = std.bytes.find_byte(text, at, text.len(), '\n')
+            let .Some(s) = q.matcher.find_bytes_at_scratch(text[from..to], 0, mut scratch) else {
+                at = to + 1
+                continue
+            }
+            hit = from + s.lo
+        } else {
+            let .Some(s) = q.matcher.find_bytes_at_scratch(text, at, mut scratch) else { break }
+            if s.lo >= text.len() { break }
+            from = if std.bytes.rfind_byte(text[at..s.lo], '\n') is .Some(b) { at + b + 1 } else { at }
+            to = std.bytes.find_byte(text, s.lo, text.len(), '\n')
+            hit = s.lo
+            if s.hi > to {
+                let .Some(own) = q.matcher.find_bytes_at_scratch(text[from..to], 0, mut scratch) else {
+                    at = to + 1
+                    continue
+                }
+                hit = from + own.lo
+            }
+        }
+        out.total += 1
+        if out.hits.len() < keep {
+            if counted { line += std.bytes.count_byte(text[counted_to..from], '\n').to_u32() }
+            counted_to = from
+            out.hits.push(ReHit { line: line, symbol: NONE, defines: false, text: re_excerpt(text[from..to], hit - from) })
+        }
+        at = to + 1
+        if q.first { break }
+    }
+}
+
+fn gm_first_at(hits: [ReHit], line: u32) -> u64 {
+    let low: u64 = 0
+    let high = hits.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if hits[middle].line < line { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn gm_paint_symbols(g: Graph, f: SourceFile, mut hits: Vec<ReHit>) {
+    let spans: Vec<GmSpan> = []
+    for id in f.first_symbol..std.num.min(f.first_symbol.saturating_add(f.symbol_count), symbol_count(g)) {
+        let s = symbol_row(g, id)
+        if s.start_line <= s.end_line { spans.push(GmSpan { from: s.start_line, to: s.end_line, id: id }) }
+    }
+    spans.sort_by { a, b =>
+        let x = a.to - a.from
+        let y = b.to - b.from
+        if x != y { y.cmp(x) } else { a.id.cmp(b.id) }
+    }
+    for s in spans {
+        let i = gm_first_at(hits, s.from)
+        while i < hits.len() && hits[i].line <= s.to {
+            hits[i].symbol = s.id
+            i += 1
+        }
+    }
+}
+
+fn re_mark(g: Graph, q: ReQuery, file: u32, mut found: ReFound) {
+    let last = NONE
+    let named = false
+    let f = file_row(g, file)
+    let many = found.hits.len() * f.symbol_count.to_u64() > GM_MARK_WORK
+    if many { gm_paint_symbols(g, f, mut found.hits) }
+    for h in mut found.hits {
+        if !many { h.symbol = symbol_at(g, file, h.line) }
+        if !q.literal || h.symbol == NONE { continue }
+        if h.symbol != last {
+            last = h.symbol
+            let s = symbol_row(g, last)
+            let counts = !(s.kind is .File | .Section | .Key) && h.line - s.start_line <= 10
+            named = counts && (s.name == q.text || (q.folded && std.text.ascii_lower_str(s.name) == q.text))
+            h.defines = named
+        }
+    }
+}
+
+fn gm_scan_windows(c: Checkout, q: ReQuery, path: str, keep: u64, mut out: ReFound) -> bool needs { std.sys.Fs } {
+    let .Ok(full) = try co_real_path(c, path) else { return false }
+    try {
+        let fd = std.sys.Fs.open(full, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { return false }
+        let window = std.bytes.Bytes.with_capacity(GM_WINDOW * 2)
+        let at: u64 = 0
+        let line: u32 = 1
+        loop {
+            let got = std.sys.Fs.read_at(fd, at, GM_WINDOW, mut window)?
+            at += got
+            if at > RE_FILE_LIMIT { return false }
+            let text = window.view_of()
+            let held = text.len() - got
+            let end = if got == 0 { held } else if std.bytes.rfind_byte(text[held..], '\n') is .Some(cut) { held + cut + 1 } else { 0 }
+            if end > 0 {
+                re_scan(q, text[..end], line, true, keep, mut out)
+                line += std.bytes.count_byte(text[..end], '\n').to_u32()
+                window.consume(end)
+                if q.first && out.hits.len() > 0 { break }
+            }
+            if got == 0 { break }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn re_look(c: Checkout, g: Graph, q: ReQuery, file: u32, f: SourceFile) -> ReFound needs { std.sys.Fs } {
+    let out = ReFound { hits: [], total: 0, failed: "" }
+    if re_has_passages(f.language) {
+        if q.first {
+            for p in passage_rows(g, file) {
+                let one = ReFound { hits: [], total: 0, failed: "" }
+                re_scan(q, p.text, p.line, false, 1, mut one)
+                if one.hits.len() == 0 { continue }
+                let hit = one.hits[0].clone()
+                hit.symbol = p.symbol
+                if out.hits.len() == 0 { out.hits.push(hit) }
+                else if hit.line < out.hits[0].line { out.hits[0] = hit }
+            }
+            out.total = out.hits.len()
+            return out
+        }
+        for p in passage_rows(g, file) {
+            let before = out.hits.len()
+            re_scan(q, p.text, p.line, false, q.limit, mut out)
+            for i in before..out.hits.len() { out.hits[i].symbol = p.symbol }
+        }
+        return out
+    }
+    if f.size > RE_FILE_LIMIT {
+        out.failed = "over 64 MB"
+        return out
+    }
+    let keep = if re_is_document(f) { q.limit } else { std.num.max(q.limit, RE_NAMED_HITS) }
+    if q.literal && f.size > GM_WINDOW && gm_scan_windows(c, q, f.path, keep, mut out) {
+        re_mark(g, q, file, mut out)
+        return out
+    }
+    out = ReFound { hits: [], total: 0, failed: "" }
+    let src = read_file(c, f.path) catch {
+        e => {
+            out.failed = refusal_word(e)
+            return out
+        }
+    }
+    re_scan(q, src, 1, true, keep, mut out)
+    re_mark(g, q, file, mut out)
+    out
+}
+
+fn re_label(g: Graph, id: u32) -> str {
+    if id == NONE { return "" }
+    let s = symbol_row(g, id)
+    match s.kind {
+        .File => ""
+        .Section => "[${re_excerpt(s.name, 0)}] "
+        _ => if s.name.len() == 0 && s.qualified.len() == 0 { "" } else { "[${shown_name(s)}] " }
+    }
+}
+
+fn re_spot_rank(g: Graph, f: SourceFile, h: ReHit) -> u8 {
+    let vendored = re_is_vendored(f.path)
+    if h.defines {
+        if vendored { return 1 }
+        return if symbol_kind(g, h.symbol) is .Field | .Constant | .Variable | .Alias { 1 } else { 0 }
+    }
+    if re_is_document(f) { return if vendored { 6 } else { 5 } }
+    if vendored { 4 } else { re_code_rank(f.language) }
+}
+
+fn re_most(g: Graph, spots: [ReSpot], files: [SourceFile], found: [ReFound], mut out: RePart) {
+    let counts: Map<u32, u64> = Map.new()
+    for s in spots {
+        let id = found[s.file.to_u64()].hits[s.hit.to_u64()].symbol
+        if s.rank > 3 || id == NONE || files[s.file.to_u64()].language is .Css | .Html { continue }
+        if !(symbol_kind(g, id) is .Function | .Method | .Class | .Struct | .Enum | .Interface | .Trait | .Module) { continue }
+        let n = (counts.get(id) ?? 0) + 1
+        counts.insert(id, n)
+        if n > out.most_hits {
+            let name = shown_name(symbol_row(g, id))
+            if name.len() == 0 { continue }
+            out.most_hits = n
+            out.most = name
+        }
+    }
+}
+
+fn re_part_new() -> RePart {
+    RePart { rows: [], total: 0, searched: 0, unread: [], most: "", most_hits: 0, heavy: [], skipped: 0 }
+}
+
+fn re_all_rows(g: Graph, q: ReQuery, lead: str, mut out: RePart) -> ReRows {
+    let rows = ReRows { ids: [], files: [] }
+    for i in 0..file_count(g) {
+        let f = file_row(g, i)
+        if q.fragment.len() > 0 && !f.path.contains(q.fragment) { continue }
+        if re_is_searched(f, q.quiet) {
+            rows.ids.push(i)
+            rows.files.push(f)
+        } else if f.unreadable.len() > 0 {
+            if q.first {
+                rows.ids.push(i)
+                rows.files.push(f.clone())
+            } else {
+                out.unread.push("not read: $lead${f.path} (${f.unreadable})")
+            }
+            out.skipped += 1
+        } else {
+            out.skipped += 1
+        }
+    }
+    out.searched = rows.ids.len()
+    rows
+}
+
+fn gm_base_id(g: Graph) -> u64 { graph_id(g) }
+
+fn gm_live_id(g: Graph, base: u32) -> u32 { file_from_base(g, base) }
+
+fn gm_is_wanted(flags: u8, quiet: bool) -> bool {
+    if flags & GM_LOG != 0 { !quiet } else { flags & GM_SEARCHED != 0 }
+}
+
+fn gm_other_rows(g: Graph, live: [u32], fragment: str) -> ReRows {
+    let rows = ReRows { ids: [], files: [] }
+    let covered = Vec.filled(file_count(g).to_u64(), false)
+    for id in live { if id < file_count(g) { covered[id.to_u64()] = true } }
+    for i in 0..file_count(g) {
+        if covered[i.to_u64()] { continue }
+        let f = file_row(g, i)
+        if f.path.len() == 0 || !f.path.contains(fragment) { continue }
+        rows.ids.push(i)
+        rows.files.push(f)
+    }
+    rows
+}
+
+fn gm_scope(grams: Grams, live: [u32], fragment: str) -> Option<Vec<u32>> {
+    if fragment.len() == 0 { return .Some([i for i in 0..gram_file_count(grams) if live[i.to_u64()] != NONE]) }
+    let inside = gram_paths_with(grams, fragment)?
+    .Some([i for i in inside if live[i.to_u64()] != NONE])
+}
+
+fn gm_only_sessions(grams: Grams, scope: [u32], others: ReRows, fragment: str) -> bool {
+    if fragment.len() == 0 { return false }
+    if fragment.contains(".tellem") || fragment.contains(".specstory") { return true }
+    let flags = gram_flags(grams)
+    for i in scope { if flags[i.to_u64()] & GM_LOG == 0 { return false } }
+    for f in others.files { if !is_session_log(f.path) { return false } }
+    true
+}
+
+fn gm_by_path(move rows: ReRows) -> ReRows {
+    let order = [i for i in 0..rows.ids.len()]
+    order.sort_by { a, b => rows.files[a].path.cmp(rows.files[b].path) }
+    ReRows { ids: [rows.ids[i] for i in order], files: [rows.files[i].clone() for i in order] }
+}
+
+fn gm_rows(s: Session, q: ReQuery, grams: Grams, live: [u32], scope: [u32], others: ReRows, lead: str, mut out: RePart) -> ReRows {
+    let g = s.graph
+    let flags = gram_flags(grams)
+    let rows = ReRows { ids: [], files: [] }
+    let shut = ReRows { ids: [], files: [] }
+    let listed = gram_candidates(grams, q.grams)
+    let picked = if listed is .Some(ids) { ids } else { scope.to_vec() }
+    let doubted: Set<u32> = Set.new()
+    for p in s.unread { let _ = doubted.insert(file_named(g, p)) }
+    let k: u64 = 0
+    for i in scope {
+        while k < picked.len() && picked[k] < i { k += 1 }
+        let own = flags[i.to_u64()]
+        if gm_is_wanted(own, q.quiet) {
+            out.searched += 1
+            let id = live[i.to_u64()]
+            if k < picked.len() && picked[k] == i || doubted.contains(id) { rows.ids.push(id) }
+            continue
+        }
+        out.skipped += 1
+        if own & GM_UNREADABLE != 0 { shut.ids.push(live[i.to_u64()]) }
+    }
+    rows.files = [file_row(g, i) for i in rows.ids]
+    shut.files = [file_row(g, i) for i in shut.ids]
+    for i in 0..others.ids.len() {
+        let f = others.files[i]
+        if re_is_searched(f, q.quiet) {
+            out.searched += 1
+            rows.ids.push(others.ids[i])
+            rows.files.push(f.clone())
+            continue
+        }
+        out.skipped += 1
+        if f.unreadable.len() > 0 {
+            shut.ids.push(others.ids[i])
+            shut.files.push(f.clone())
+        }
+    }
+    if q.first {
+        for i in 0..shut.ids.len() {
+            rows.ids.push(shut.ids[i])
+            rows.files.push(shut.files[i].clone())
+        }
+    }
+    if others.ids.len() > 0 || q.first {
+        rows = gm_by_path(move rows)
+        shut = gm_by_path(move shut)
+    }
+    if !q.first { for f in shut.files { out.unread.push("not read: $lead${f.path} (${f.unreadable})") } }
+    rows
+}
+
+fn re_search(s: Session, q: ReQuery, lead: str, rows: ReRows, move part: RePart) -> RePart needs { std.sys.Fs, std.tasks.Tasks } {
+    let g = s.graph
+    let out = move part
+    let files = rows.files.view_of()
+    let order = [i for i in 0..files.len()]
+    let found = std.tasks.par_map_dynamic(order, if files.len() < GM_FEW { 1 } else { 4 }, { i => re_look(s.checkout, g, q, rows.ids[i], files[i]) })
+    let spots: Vec<ReSpot> = []
+    for i in 0..found.len() {
+        let f = files[i]
+        if found[i].failed.len() > 0 {
+            out.unread.push("not read: $lead${f.path} (${found[i].failed})")
+        } else if re_has_passages(f.language) && f.unreadable.len() > 0 {
+            out.unread.push("not read: $lead${f.path} (${f.unreadable})")
+        }
+        if found[i].total == 0 { continue }
+        out.total += found[i].total
+        out.heavy.push(ReCount { name: "$lead${f.path}", lines: found[i].total, files: 1 })
+        for k in 0..found[i].hits.len() {
+            spots.push(ReSpot { rank: re_spot_rank(g, f, found[i].hits[k]), file: i.to_u32(), hit: k.to_u32() })
+        }
+    }
+    re_most(g, spots, files, found, mut out)
+    if spots.len() == 0 && q.literal && symbols_named(g, q.text).len() > 0 { out.most = q.text.clone() }
+    spots.sort_by { a, b =>
+        if a.rank != b.rank {
+            a.rank.cmp(b.rank)
+        } else if a.file != b.file {
+            a.file.cmp(b.file)
+        } else {
+            a.hit.cmp(b.hit)
+        }
+    }
+    for i in 0..std.num.min(spots.len(), q.limit) {
+        let p = spots[i]
+        let h = found[p.file.to_u64()].hits[p.hit.to_u64()]
+        out.rows.push(ReRow { rank: p.rank, text: "$lead${files[p.file.to_u64()].path}:${h.line} ${re_label(g, h.symbol)}${h.text}" })
+    }
+    out
+}
+
+fn re_only_sessions(g: Graph, fragment: str) -> bool {
+    if fragment.len() == 0 { return false }
+    if fragment.contains(".tellem") || fragment.contains(".specstory") { return true }
+    for i in 0..file_count(g) {
+        let path = file_row(g, i).path
+        if path.contains(fragment) && !is_session_log(path) { return false }
+    }
+    true
+}
+
+fn gm_search(s: Session, mut q: ReQuery, lead: str, grams: Grams) -> Option<RePart> needs { std.sys.Fs, std.tasks.Tasks } {
+    let live = [gm_live_id(s.graph, i) for i in 0..gram_file_count(grams)]
+    let scope = gm_scope(grams, live, q.fragment)?
+    let others = gm_other_rows(s.graph, live, q.fragment)
+    q.quiet = !gm_only_sessions(grams, scope, others, q.fragment)
+    let out = re_part_new()
+    let rows = gm_rows(s, q, grams, live, scope, others, lead, mut out)
+    .Some(re_search(s, q, lead, rows, move out))
+}
+
+fn re_answer_from(s: Session, mut q: ReQuery, lead: str) -> RePart needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let path = grams_path(store_root() ?? "", s.checkout)
+    let opened = open_grams(path, gm_base_id(s.graph))
+    if move opened is .Some(grams) {
+        let done = gm_search(s, mut q, lead, grams)
+        close_grams(move grams)
+        if done is .Some(part) { return part }
+    }
+    q.quiet = !re_only_sessions(s.graph, q.fragment)
+    let out = re_part_new()
+    let rows = re_all_rows(s.graph, q, lead, mut out)
+    re_search(s, q, lead, rows, move out)
+}
+
+fn re_join_part(mut all: RePart, move p: RePart) {
+    if all.most.len() == 0 {
+        all.most_hits = p.most_hits
+        all.most = p.most
+    }
+    all.total += p.total
+    all.searched += p.searched
+    all.skipped += p.skipped
+    for h in move p.heavy { all.heavy.push(h) }
+    for r in move p.rows { all.rows.push(r) }
+    for u in move p.unread { all.unread.push(u) }
+}
+
+fn re_heaviest(list: [ReCount]) -> str {
+    let order: Vec<u64> = [i for i in 0..list.len()]
+    order.sort_by { a, b => list[b].lines.cmp(list[a].lines) }
+    order.truncate(3)
+    let names: Vec<str> = []
+    for i in order { names.push("${list[i].name} (${list[i].lines})") }
+    std.text.join(names, ", ")
+}
+
+fn re_search_answer(q: ReQuery, all: RePart, where: str) -> Answer {
+    let a = answer_new()
+    let shown = std.num.min(all.rows.len(), q.limit)
+    for i in 0..shown { a.lines.push(all.rows[i].text.clone()) }
+    if all.total > shown {
+        a.lines.push("  ${all.total - shown} more, use --limit ${all.total}")
+        if all.heavy.len() > 3 {
+            a.lines.push("  most in ${re_heaviest(all.heavy)}, of ${all.heavy.len()} files")
+        }
+    }
+    if a.lines.len() == 0 {
+        let inside = if q.fragment.len() > 0 { " with '${q.fragment}' in the path" } else { "" }
+        let left = if all.skipped > 0 { ", ${all.skipped} are not indexed" } else { "" }
+        let what = if q.literal { "contains" } else { "matches" }
+        a.lines.push("no line $what '${q.text}', searched ${re_many(all.searched, "file")}$inside of $where$left")
+        a.status = 1
+    }
+    for i in 0..std.num.min(all.unread.len(), 5) { a.lines.push(all.unread[i].clone()) }
+    if all.unread.len() > 5 { a.lines.push("not read: ${all.unread.len() - 5} more files") }
+    if all.most.len() > 0 { a.next = "veins find ${shell_word(all.most)}" }
+    a
+}
+
+fn re_first(s: Session, mut q: ReQuery) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let g = s.graph
+    let part = re_part_new()
+    let path = grams_path(store_root() ?? "", s.checkout)
+    let opened = open_grams(path, gm_base_id(g))
+    let picked: Option<ReRows> = .None
+    if move opened is .Some(grams) {
+        let live = [gm_live_id(g, i) for i in 0..gram_file_count(grams)]
+        if gm_scope(grams, live, q.fragment) is .Some(scope) {
+            let others = gm_other_rows(g, live, q.fragment)
+            q.quiet = !gm_only_sessions(grams, scope, others, q.fragment)
+            picked = .Some(gm_rows(s, q, grams, live, scope, others, "", mut part))
+        }
+        close_grams(move grams)
+    }
+    let rows = if move picked is .Some(found) { gm_by_path(move found) } else {
+        q.quiet = !re_only_sessions(g, q.fragment)
+        gm_by_path(re_all_rows(g, q, "", mut part))
+    }
+    let a = answer_new()
+    let unread: Vec<str> = []
+    for i in 0..rows.ids.len() {
+        let f = rows.files[i]
+        if !re_is_searched(f, q.quiet) {
+            if f.unreadable.len() > 0 { unread.push("not read: ${f.path} (${f.unreadable})") }
+            continue
+        }
+        let found = re_look(s.checkout, g, q, rows.ids[i], f)
+        if found.failed.len() > 0 { unread.push("not read: ${f.path} (${found.failed})") }
+        else if re_has_passages(f.language) && f.unreadable.len() > 0 { unread.push("not read: ${f.path} (${f.unreadable})") }
+        if found.hits.len() == 0 { continue }
+        let first: u64 = 0
+        for j in 1..found.hits.len() { if found.hits[j].line < found.hits[first].line { first = j } }
+        let h = found.hits[first]
+        a.lines.push("${f.path}:${h.line} ${re_label(g, h.symbol)}${h.text}")
+        a.lines.push("stopped after the first match")
+        a.next = "veins outline ${shell_word(f.path)}"
+        for u in unread { a.lines.push(u.clone()) }
+        return a
+    }
+    a.lines.push("no line ${if q.literal { "contains" } else { "matches" }} '${q.text}'")
+    a.status = 1
+    for u in unread { a.lines.push(u.clone()) }
+    a
+}
+
+pub fn cmd_search(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let a = read_args(args, ["regex", "all", "first"], ["in", "limit"])
+    let text = std.text.join(a.words, " ")
+    if a.wrong.len() > 0 || text.trim().len() == 0 || text.contains("\n") || has_switch(a, "first") && (has_switch(a, "all") || value_of(a, "limit").len() > 0) { return usage(RE_SEARCH_USAGE) }
+    let q = re_query(a, text) catch {
+        regex.Refused { why, from, .. } => {
+            let wrong = usage(RE_SEARCH_USAGE)
+            wrong.lines = ["the pattern is refused at byte $from: $why"]
+            return wrong
+        }
+    }
+    let own = find_checkout(start)?
+    if q.first {
+        let s = open_session(own)?
+        let out = re_first(s, mut q)
+        close_session(move s)
+        return out
+    }
+    let places: Vec<Checkout> = if has_switch(a, "all") { workspace(own) } else { [own.clone()] }
+    let all = re_part_new()
+    for c in places {
+        let lead = if c.root == own.root { "" } else { "${c.name}:" }
+        let opened = try open_session(c)
+        match move opened {
+            .Ok(s) => {
+                re_join_part(mut all, re_answer_from(s, mut q, lead))
+                close_session(move s)
+            }
+            .Err(e) => {
+                if c.root == own.root { fail e }
+                all.unread.push("not read: ${c.name} (${refusal_word(e)})")
+            }
+        }
+    }
+    all.rows.sort_by { x, y => x.rank.cmp(y.rank) }
+    re_search_answer(q, all, if places.len() > 1 { "${places.len()} repositories" } else { own.name })
+}

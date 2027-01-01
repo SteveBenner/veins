@@ -1,0 +1,833 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum TrDid {
+    Changed
+    Added
+    Removed
+}
+
+struct TrPart {
+    key: str
+    name: str
+    kind: SymbolKind
+    print: u64
+    from: u32
+    to: u32
+    min: u16
+    max: u16
+    body: u64
+    tokens: u32
+    id: u32
+}
+
+struct TrSource {
+    kind: SymbolKind
+    name: str
+    owner: u32
+    from: u64
+    to: u64
+    line: u32
+    last: u32
+    signature: str
+    min: u16
+    max: u16
+    body: u64
+    tokens: u32
+    id: u32
+}
+
+struct TrBefore {
+    parts: Map<str, TrPart>
+    calls: Set<str>
+}
+
+struct TrEdit {
+    path: str
+    key: str
+    shown: str
+    did: TrDid
+    print: u64
+    part: TrPart
+    was: (u16, u16)
+    loose: bool
+    moved: str
+}
+
+struct TrCall {
+    path: str
+    line: u32
+    caller: str
+    caller_key: str
+    caller_print: u64
+    to_path: str
+    to_key: str
+    shown: str
+    args: u16
+    certainty: Certainty
+    fresh_args: bool
+    fresh: bool
+    loose: bool
+}
+
+struct TrTree {
+    at: Checkout
+    edits: Vec<TrEdit>
+    calls: Vec<TrCall>
+    unread: Vec<str>
+    problem: str
+}
+
+struct TrFile {
+    path: str
+    before: str
+    now: u32
+    loose: bool
+}
+
+struct TrSites {
+    at: Map<str, u64>
+    rows: Vec<Vec<(u64, u64)>>
+}
+
+fn tr_site(mut s: TrSites, move key: str, row: (u64, u64)) {
+    let at = s.at.get(key) ?? s.rows.len()
+    if at == s.rows.len() {
+        s.at.insert(move key, at)
+        s.rows.push([])
+    }
+    s.rows[at].push(row)
+}
+
+struct TrForks {
+    bases: Map<str, str>
+    parts: Map<str, Map<str, TrPart>>
+}
+
+fn tr_is_leaf(k: SymbolKind) -> bool { k is .Function | .Method | .Constant | .Variable | .Field | .Alias }
+
+fn tr_print_of(src: [u8], from: u64, to: u64, holes: [(u64, u64)]) -> u64 {
+    let h: u64 = 14695981039346656037
+    let at = std.num.min(from, src.len())
+    let end = std.num.min(to, src.len())
+    for (a, b) in holes {
+        if a > at && a <= end { h = std.hash.fnv1a_from(h, src[at..a]) }
+        at = std.num.max(at, std.num.min(b, end))
+    }
+    if at < end { h = std.hash.fnv1a_from(h, std.bytes.trim_ascii_end(src[at..end])) }
+    h
+}
+
+fn tr_own_name(s: TrSource) -> str { if s.signature.starts_with("def self.") { "self.${s.name}" } else { s.name.clone() } }
+
+fn tr_parts(rows: [TrSource], src: [u8], l: Language) -> Vec<TrPart> {
+    let holes: Vec<Vec<(u64, u64)>> = [[] for _ in 0..rows.len()]
+    let keys: Vec<str> = Vec.with_capacity(rows.len())
+    let out: Vec<TrPart> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if i > 0 && r.owner < i { holes[r.owner.to_u64()].push((r.from, r.to)) }
+        let lead = if i > 0 && r.owner < i { keys[r.owner.to_u64()].clone() } else { "" }
+        let nameless = i == 0 || r.name.len() == 0 || (l == .Svelte && r.kind == .Class && r.owner == 0)
+        let own = tr_own_name(r)
+        keys.push(if nameless || lead.len() > 400 { lead } else if lead.len() == 0 { own } else { "$lead.$own" })
+    }
+    for h in mut holes { h.sort_by { a, b => a.0.cmp(b.0) } }
+    for i in 1..std.num.max(rows.len(), 1) {
+        let r = rows[i]
+        if r.name.len() == 0 || r.kind is .File | .Section | .Key || (l == .Svelte && r.kind == .Class && r.owner == 0) { continue }
+        let print = if tr_is_leaf(r.kind) { tr_print_of(src, r.from, r.to, holes[i]) } else { std.hash.xxh64(r.signature, 7) }
+        out.push(TrPart {
+            key: keys[i].clone()
+            name: r.name.clone()
+            kind: r.kind
+            print: print
+            from: r.line
+            to: r.last
+            min: r.min
+            max: r.max
+            body: r.body
+            tokens: r.tokens
+            id: r.id
+        })
+    }
+    out
+}
+
+fn tr_keyed(move parts: Vec<TrPart>) -> Map<str, TrPart> {
+    let out: Map<str, TrPart> = Map.new()
+    for p in move parts {
+        if out.get_view(p.key) is .Some(old) {
+            let both: TrPart = old.to_owned()
+            both.print = std.hash.mix64(both.print ^ p.print.wrapping_mul(1099511628211))
+            both.min = std.num.min(both.min, p.min)
+            both.max = std.num.max(both.max, p.max)
+            out.insert(p.key.clone(), both)
+        } else {
+            out.insert(p.key.clone(), p)
+        }
+    }
+    out
+}
+
+fn tr_fact_rows(f: Facts) -> Vec<TrSource> {
+    let out: Vec<TrSource> = Vec.with_capacity(f.symbols.len())
+    for i in 0..f.symbols.len() {
+        let s = f.symbols[i]
+        out.push(TrSource {
+            kind: s.kind
+            name: s.name.clone()
+            owner: s.owner
+            from: s.start_byte.to_u64()
+            to: s.end_byte.to_u64()
+            line: s.start_line
+            last: s.end_line
+            signature: s.signature.clone()
+            min: s.min_args
+            max: s.max_args
+            body: s.body_hash
+            tokens: s.body_tokens
+            id: i.to_u32()
+        })
+    }
+    out
+}
+
+fn tr_graph_rows(g: Graph, f: SourceFile) -> Vec<TrSource> {
+    let out: Vec<TrSource> = Vec.with_capacity(f.symbol_count.to_u64())
+    for i in 0..f.symbol_count {
+        let s = symbol_row(g, f.first_symbol + i)
+        out.push(TrSource {
+            kind: s.kind
+            name: s.name
+            owner: if s.owner >= f.first_symbol && s.owner != NONE { s.owner - f.first_symbol } else { NONE }
+            from: s.start_byte.to_u64()
+            to: s.end_byte.to_u64()
+            line: s.start_line
+            last: s.end_line
+            signature: s.signature
+            min: s.min_args
+            max: s.max_args
+            body: s.body_hash
+            tokens: s.body_tokens
+            id: s.id
+        })
+    }
+    out
+}
+
+fn tr_blob(mut s: CoStore, oid: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    try { s.store.read_blob(git.Oid.parse(oid)?)? } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        e => fail co_git(e)
+    }
+}
+
+fn tr_before(mut s: CoStore, root: str, gs: Grammars, path: str, oid: str) -> TrBefore needs { std.sys.Fs, TreeSitter } fails { Refusal } {
+    let out = TrBefore { parts: Map.new(), calls: Set.new() }
+    if oid.len() == 0 { return out }
+    let src = tr_blob(mut s, oid)?
+    let l = language_of(path, src)
+    if !tr_is_code(l) { return out }
+    let facts = if cached_facts(root, oid, l) is .Some(f) { f } else { learn(root, gs, l, oid, src) }
+    let rows = tr_fact_rows(facts)
+    let parts = tr_parts(rows, src, l)
+    let owners: Map<u32, str> = Map.new()
+    for p in parts { owners.insert(p.id, p.key.clone()) }
+    for r in facts.refs {
+        if !(r.kind is .Call | .Construct) { continue }
+        let owner = owners.get(r.owner) ?? ""
+        let _ = out.calls.insert("$owner\n${r.name}")
+        let _ = out.calls.insert("$owner\n${r.name}\n${r.args}")
+    }
+    out.parts = tr_keyed(move parts)
+    out
+}
+
+fn tr_local_key(g: Graph, id: u32) -> str {
+    let names: Vec<str> = []
+    let at = id
+    while at != NONE && names.len() < 32 {
+        let s = symbol_row(g, at)
+        if s.kind == .File { break }
+        let component = s.kind == .Class && s.file != NONE && symbol_kind(g, s.owner) == .File && file_row(g, s.file).language == .Svelte
+        if !component && s.name.len() > 0 { names.push(if s.signature.starts_with("def self.") { "self.${s.name}" } else { s.name.clone() }) }
+        at = s.owner
+    }
+    names.reverse()
+    std.text.join(names, ".")
+}
+
+fn tr_moved(g: Graph, part: TrPart) -> str {
+    for id in symbols_named(g, part.name) {
+        if tr_is_leaf(symbol_kind(g, id)) == tr_is_leaf(part.kind) && tr_local_key(g, id) == part.key { return place(g, id) }
+    }
+    ""
+}
+
+fn tr_changed_files(c: Checkout, g: Graph) -> Vec<TrFile> needs { std.sys.Fs } fails { Refusal } {
+    let bases: Map<str, str> = Map.new()
+    for ch in changes_since_main(c)? { bases.insert(ch.path.clone(), ch.before.clone()) }
+    let heads = head_blobs(c)?
+    let out: Vec<TrFile> = []
+    for i in 0..file_count(g) {
+        let f = file_row(g, i)
+        let head = heads.get(f.path) ?? ""
+        let _ = heads.remove(f.path)
+        let known = bases.get_view(f.path) is .Some(_)
+        if !known && head == f.oid { continue }
+        if !tr_is_code(f.language) { continue }
+        out.push(TrFile { path: f.path.clone(), before: if known { bases.get(f.path) ?? "" } else { head.clone() }, now: i, loose: head != f.oid })
+    }
+    for path in heads.keys_view() {
+        if file_named(g, path) != NONE || !tr_is_code(language_of(path, "")) { continue }
+        out.push(TrFile { path: path.clone(), before: bases.get(path) ?? heads.get(path) ?? "", now: NONE, loose: true })
+    }
+    for (path, before) in bases.entries() {
+        if before.len() == 0 || file_named(g, path) != NONE || heads.get_view(path) is .Some(_) { continue }
+        if tr_is_code(language_of(path, "")) { out.push(TrFile { path: path.clone(), before: before.clone(), now: NONE, loose: false }) }
+    }
+    out
+}
+
+fn tr_now(c: Checkout, g: Graph, f: TrFile) -> Vec<TrPart> needs { std.sys.Fs } fails { Refusal } {
+    if f.now == NONE { return [] }
+    let row = file_row(g, f.now)
+    tr_parts(tr_graph_rows(g, row), read_file(c, f.path)?, row.language)
+}
+
+fn tr_ignored(name: str) -> bool { name == "VERSION" || name == "__version__" }
+
+fn tr_new_calls(g: Graph, f: TrFile, p: TrPart, before: TrBefore, mut out: Vec<TrCall>) {
+    for e in edges_from(g, p.id) {
+        if !(e.kind is .Call | .Construct) || e.certainty == .Ambiguous || e.source == e.target { continue }
+        let t = symbol_row(g, e.target)
+        if t.file == NONE || t.kind == .File { continue }
+        let spot = "${p.key}\n${if e.kind == .Construct && before.calls.contains("${p.key}\nnew") { "new" } else { t.name }}"
+        let known = before.calls.contains(spot)
+        let same = before.calls.contains("$spot\n${e.args}") || before.calls.contains("$spot\n$ANY_ARGS")
+            || before.calls.contains("$spot\n${e.args.wrapping_add(1)}") || (e.args > 0 && before.calls.contains("$spot\n${e.args - 1}"))
+        if known && same { continue }
+        out.push(TrCall {
+            path: f.path.clone()
+            line: e.line
+            caller: shown_name(symbol_row(g, p.id))
+            caller_key: p.key.clone()
+            caller_print: p.print
+            to_path: file_row(g, t.file).path
+            to_key: tr_local_key(g, t.id)
+            shown: shown_name(t)
+            args: e.args
+            certainty: e.certainty
+            fresh: !known
+            fresh_args: !same
+            loose: f.loose
+        })
+    }
+}
+
+fn tr_compare(g: Graph, f: TrFile, before: TrBefore, main: Option<Map<str, TrPart>>, move now: Vec<TrPart>, mut t: TrTree) {
+    let loose_parts = [p.clone() for p in now]
+    let current = tr_keyed(move now)
+    for p in current.values_view() {
+        let old = before.parts.get_view(p.key)
+        if old is .Some(o) && o.print == p.print { continue }
+        if main is .Some(m) && m.get_view(p.key) is .Some(x) && x.print == p.print { continue }
+        if tr_ignored(p.name) { continue }
+        t.edits.push(TrEdit {
+            path: f.path.clone()
+            key: p.key.clone()
+            shown: shown_name(symbol_row(g, p.id))
+            did: if old is .Some(_) { .Changed } else { .Added }
+            print: p.print
+            part: p.clone()
+            was: if old is .Some(o) { (o.min, o.max) } else { (0, ANY_ARGS) }
+            loose: f.loose
+            moved: ""
+        })
+    }
+    for p in loose_parts {
+        if before.parts.get_view(p.key) is .Some(o) && o.print == p.print { continue }
+        tr_new_calls(g, f, p, before, mut t.calls)
+    }
+    for o in before.parts.values_view() {
+        if current.contains(o.key) || tr_ignored(o.name) { continue }
+        if main is .Some(m) && !m.contains(o.key) { continue }
+        let moved = tr_moved(g, o)
+        for p in current.values_view() {
+            if moved.len() == 0 && o.tokens >= 8 && p.body == o.body && p.tokens == o.tokens && !before.parts.contains(p.key) { moved = "renamed to ${p.key}" }
+        }
+        t.edits.push(TrEdit {
+            path: f.path.clone()
+            key: o.key.clone()
+            shown: o.key.clone()
+            did: .Removed
+            print: 0
+            part: o.clone()
+            was: (o.min, o.max)
+            loose: f.loose
+            moved: moved
+        })
+    }
+}
+
+fn tr_fill_tree(root: str, gs: Grammars, c: Checkout, g: Graph, mut t: TrTree) needs { std.sys.Fs, TreeSitter } fails { Refusal } {
+    let files = tr_changed_files(c, g)?
+    if files.len() == 0 { return }
+    let tips: Map<str, str> = Map.new()
+    for ch in changes_on_main(c)? { tips.insert(ch.path.clone(), ch.after.clone()) }
+    let store = co_store(c)?
+    for f in files {
+        let before = tr_before(mut store, root, gs, f.path, f.before)?
+        let main: Option<Map<str, TrPart>> = if tips.get_view(f.path) is .Some(oid) { .Some(tr_before(mut store, root, gs, f.path, oid)?.parts) } else { .None }
+        let now = tr_now(c, g, f)?
+        tr_compare(g, f, before, main, move now, mut t)
+    }
+}
+
+fn tr_refusal_word(r: Refusal) -> str {
+    match r {
+        .NotFound => "not found"
+        .Corrupt | .WrongVersion => "damaged store"
+        .NotReadable => "not readable"
+        .NotWritable => "store not writable"
+        .BadGit => "git data not readable"
+        .TooLarge => "too large"
+    }
+}
+
+struct TrAge {
+    made: i64
+    dates: Map<str, i64>
+}
+
+struct TrSide {
+    tree: TrTree
+    age: TrAge
+}
+
+fn tr_dates(mut s: CoStore, edits: [TrEdit]) -> TrAge needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let out = TrAge { made: 0, dates: Map.new() }
+    let wanted: Set<str> = Set.new()
+    for e in edits { let _ = wanted.insert(e.path.clone()) }
+    let pair = co_fork_point(mut s)?
+    let .Some(head) = pair.head else { return out }
+    out.made = s.store.read_commit(head)?.committer.timestamp
+    let .Some(base) = pair.base else { return out }
+    if head == base { return out }
+    let w = git.rev.Walk.new(git.rev.WalkOptions.default())
+    w.push(head)
+    w.hide(base)
+    for e in w.walk(mut s.store)? {
+        if out.dates.len() == wanted.len() { break }
+        if e.commit.parents.len() != 1 || s.store.is_shallow(e.oid) { continue }
+        let before = co_tree(mut s, e.commit.parents[0])?
+        for d in git.diff.diff_trees(mut s.store, .Some(before), .Some(e.commit.tree), git.diff.TreeDiffOptions.default())? {
+            if !wanted.contains(d.path) || out.dates.contains(d.path) { continue }
+            out.dates.insert(d.path.clone(), e.commit.committer.timestamp)
+        }
+    }
+    out
+}
+
+fn tr_age(t: TrTree) -> TrAge needs { std.sys.Fs } fails { Refusal } {
+    let s = co_store(t.at)?
+    try { tr_dates(mut s, t.edits)? } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        e => fail co_git(e)
+    }
+}
+
+fn tr_side(root: str, gs: Grammars, c: Checkout) -> TrSide needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let out = TrSide { tree: tr_tree(root, gs, c), age: TrAge { made: 0, dates: Map.new() } }
+    if out.tree.edits.len() == 0 { return out }
+    let age = try tr_age(out.tree)
+    match move age {
+        .Ok(x) => out.age = x
+        .Err(e) => out.tree.problem = tr_refusal_word(e)
+    }
+    out
+}
+
+fn tr_tree(root: str, gs: Grammars, c: Checkout) -> TrTree needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let out = TrTree { at: c.clone(), edits: [], calls: [], unread: [], problem: "" }
+    let opened = try open_session_at(root, c)
+    match move opened {
+        .Ok(s) => {
+            let done = try tr_fill_tree(root, gs, c, s.graph, mut out)
+            out.unread = s.unread.clone()
+            close_session(move s)
+            if done is .Err(e) { out.problem = tr_refusal_word(e) }
+        }
+        .Err(e) => out.problem = tr_refusal_word(e)
+    }
+    out
+}
+
+fn tr_where(here: Checkout, c: Checkout) -> str {
+    let folder = if c.root == here.root { "this worktree" } else { std.path.relative(here.root, c.root) }
+    let branch = if c.branch.len() > 0 { "branch ${c.branch}" } else { "no branch" }
+    "$folder, $branch"
+}
+
+fn tr_fork_oid(mut s: CoStore, a: str, b: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try {
+        if git.rev.merge_base(mut s.store, git.Oid.parse(a)?, git.Oid.parse(b)?)? is .Some(o) { o.to_hex() } else { "" }
+    }
+    found ?? ""
+}
+
+fn tr_blob_at(mut s: CoStore, commit: str, path: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try {
+        let tree = s.store.read_commit(git.Oid.parse(commit)?)?.tree
+        s.store.read_tree_path(tree, path)?.oid.to_hex()
+    }
+    found ?? ""
+}
+
+fn tr_fork_of(mut s: CoStore, mut forks: TrForks, a: str, b: str) -> str needs { std.sys.Fs } {
+    let pair = if a < b { "$a $b" } else { "$b $a" }
+    if !forks.bases.contains(pair) { forks.bases.insert(pair.clone(), tr_fork_oid(mut s, a, b)) }
+    forks.bases.get(pair) ?? ""
+}
+
+fn tr_print_at_fork(mut s: CoStore, mut forks: TrForks, root: str, gs: Grammars, a: Checkout, b: Checkout, path: str, key: str) -> u64 needs { std.sys.Fs, TreeSitter } {
+    if a.head.len() == 0 || b.head.len() == 0 { return 0 }
+    let base = tr_fork_of(mut s, mut forks, a.head, b.head)
+    if base.len() == 0 { return 0 }
+    let slot = "$base $path"
+    if !forks.parts.contains(slot) {
+        let oid = tr_blob_at(mut s, base, path)
+        let parts = (try tr_before(mut s, root, gs, path, oid)).ok()
+        forks.parts.insert(slot.clone(), if parts is .Some(p) { p.parts.clone() } else { Map.new() })
+    }
+    if forks.parts.get_view(slot) is .Some(m) && m.get_view(key) is .Some(p) { p.print } else { 0 }
+}
+
+fn tr_did_word(d: TrDid) -> str {
+    match d {
+        .Changed => "changed"
+        .Added => "added"
+        .Removed => "removed"
+    }
+}
+
+fn tr_edit_line(here: Checkout, t: TrTree, e: TrEdit) -> str {
+    let place = if e.did == .Removed { e.path.clone() } else if e.part.from == e.part.to { "${e.path}:${e.part.from}" } else { "${e.path}:${e.part.from}-${e.part.to}" }
+    let more = if e.moved.len() > 0 { ", now ${e.moved}" } else { "" }
+    "  $place ${tr_did_word(e.did)} in ${tr_where(here, t.at)}${if e.loose { ", uncommitted" } else { "" }}$more"
+}
+
+const TR_BREAKS: u8 = 0
+const TR_LOOSE: u8 = 1
+const TR_MADE: u8 = 2
+const TR_EQUAL: u8 = 3
+const TR_COPY_LEAST: u64 = 5
+const TR_PAIRS_SHOWN: u64 = 10
+const TR_LONG_LIST: u64 = 30
+
+struct TrClash {
+    rank: u8
+    made: i64
+    path: str
+    line: u32
+    name: str
+    head: str
+    lines: Vec<str>
+    pairs: Vec<(u64, u64)>
+}
+
+struct TrPair {
+    a: u64
+    b: u64
+    count: u64
+    paths: Set<str>
+}
+
+struct TrTally {
+    at: Map<str, u64>
+    pairs: Vec<TrPair>
+}
+
+struct TrField {
+    here: Checkout
+    trees: Vec<TrTree>
+    ages: Vec<TrAge>
+    group: Vec<u64>
+    sites: TrSites
+}
+
+fn tr_tally_new() -> TrTally { TrTally { at: Map.new(), pairs: [] } }
+
+fn tr_tally(mut t: TrTally, x: u64, y: u64, path: str) {
+    let (a, b) = if x < y { (x, y) } else { (y, x) }
+    let key = "$a $b"
+    let at = t.at.get(key) ?? t.pairs.len()
+    if at == t.pairs.len() {
+        t.at.insert(key, at)
+        t.pairs.push(TrPair { a: a, b: b, count: 0, paths: Set.new() })
+    }
+    t.pairs[at].count += 1
+    let _ = t.pairs[at].paths.insert(path.clone())
+}
+
+fn tr_most(move t: TrTally) -> Vec<TrPair> {
+    t.pairs.sort_by { x, y =>
+        if x.count != y.count { y.count.cmp(x.count) } else if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) }
+    }
+    t.pairs
+}
+
+fn tr_field(here: Checkout, move sides: Vec<TrSide>) -> TrField {
+    let out = TrField { here: here.clone(), trees: [], ages: [], group: [], sites: TrSites { at: Map.new(), rows: [] } }
+    for s in move sides {
+        let t = out.trees.len()
+        for e in 0..s.tree.edits.len() {
+            let edit = s.tree.edits[e]
+            tr_site(mut out.sites, "${edit.path}\n${edit.key}", (t, e))
+        }
+        out.group.push(t)
+        out.trees.push(s.tree.clone())
+        out.ages.push(s.age.clone())
+    }
+    out
+}
+
+fn tr_label(f: TrField, t: u64) -> str {
+    let c = f.trees[t].at
+    if c.branch.len() > 0 { c.branch.clone() } else if c.root == f.here.root { "this worktree" } else { std.path.relative(f.here.root, c.root) }
+}
+
+fn tr_newer_tree(f: TrField, a: u64, b: u64) -> bool {
+    if f.ages[a].made != f.ages[b].made { f.ages[a].made > f.ages[b].made } else { a > b }
+}
+
+fn tr_superseded(f: TrField, t: u64, path: str, key: str) -> bool {
+    let at = f.sites.at.get("$path\n$key") ?? f.sites.rows.len()
+    if at == f.sites.rows.len() { return false }
+    for (u, _) in f.sites.rows[at] { if u != t && f.group[u] == f.group[t] && tr_newer_tree(f, u, t) { return true } }
+    false
+}
+
+fn tr_made(f: TrField, t: u64, path: str) -> i64 { f.ages[t].dates.get(path) ?? f.ages[t].made }
+
+fn tr_added_since(f: TrField, t: u64, other: u64, mut s: CoStore, mut forks: TrForks, root: str, gs: Grammars) -> Set<str> needs { std.sys.Fs, TreeSitter } {
+    let out: Set<str> = Set.new()
+    for e in f.trees[t].edits {
+        if e.did != .Added || tr_print_at_fork(mut s, mut forks, root, gs, f.trees[t].at, f.trees[other].at, e.path, e.key) != 0 { continue }
+        let _ = out.insert("${e.path}\n${e.key}")
+    }
+    out
+}
+
+fn tr_copied_work(mut f: TrField, mut s: CoStore, mut forks: TrForks, root: str, gs: Grammars) -> Vec<TrPair> needs { std.sys.Fs, TreeSitter } {
+    let shared = tr_tally_new()
+    for list in f.sites.rows {
+        for i in 0..list.len() {
+            if f.trees[list[i].0].edits[list[i].1].did != .Added { continue }
+            for j in i + 1..list.len() {
+                let e = f.trees[list[j].0].edits[list[j].1]
+                if e.did == .Added { tr_tally(mut shared, list[i].0, list[j].0, e.path) }
+            }
+        }
+    }
+    let out: Vec<TrPair> = []
+    for p in tr_most(move shared) {
+        if p.count < TR_COPY_LEAST { break }
+        let mine = tr_added_since(f, p.a, p.b, mut s, mut forks, root, gs)
+        let theirs = tr_added_since(f, p.b, p.a, mut s, mut forks, root, gs)
+        let both: u64 = 0
+        for key in mine.items_view() { if theirs.contains(key) { both += 1 } }
+        if both < TR_COPY_LEAST || both * 3 < std.num.min(mine.len(), theirs.len()) { continue }
+        let (keep, gone) = (f.group[p.a], f.group[p.b])
+        for i in 0..f.group.len() { if f.group[i] == gone { f.group[i] = keep } }
+        out.push(TrPair { a: p.a, b: p.b, count: both, paths: Set.new() })
+    }
+    out
+}
+
+fn tr_both(f: TrField, mut s: CoStore, mut forks: TrForks, root: str, gs: Grammars, mut out: Vec<TrClash>) needs { std.sys.Fs, TreeSitter } {
+    for all in f.sites.rows {
+        if all.len() < 2 { continue }
+        let one = f.trees[all[0].0].edits[all[0].1]
+        let list = [x for x in all if !tr_superseded(f, x.0, one.path, one.key)]
+        let meets: Vec<bool> = Vec.filled(list.len(), false)
+        let equal: Vec<(u64, u64)> = []
+        let differ: Vec<(u64, u64)> = []
+        for i in 0..list.len() {
+            for j in i + 1..list.len() {
+                let (a, b) = (f.trees[list[i].0].edits[list[i].1].clone(), f.trees[list[j].0].edits[list[j].1].clone())
+                if a.did == .Removed && b.did == .Removed { continue }
+                let fork = tr_print_at_fork(mut s, mut forks, root, gs, f.trees[list[i].0].at, f.trees[list[j].0].at, a.path, a.key)
+                if fork == a.print || fork == b.print { continue }
+                meets[i] = true
+                meets[j] = true
+                if a.print != b.print { differ.push((list[i].0, list[j].0)) } else { equal.push((list[i].0, list[j].0)) }
+            }
+        }
+        let lines: Vec<str> = []
+        let first: Option<TrEdit> = .None
+        let loose = false
+        let made: i64 = 0
+        for i in 0..list.len() {
+            if !meets[i] { continue }
+            let e = f.trees[list[i].0].edits[list[i].1]
+            if e.did != .Removed || first is .None { first = .Some(e.clone()) }
+            if e.loose { loose = true }
+            made = std.num.max(made, tr_made(f, list[i].0, e.path))
+            lines.push(tr_edit_line(f.here, f.trees[list[i].0], e))
+        }
+        let .Some(e) = first else { continue }
+        let same = differ.len() == 0
+        out.push(TrClash {
+            rank: if same { TR_EQUAL } else if loose { TR_LOOSE } else { TR_MADE }
+            made: made
+            path: e.path.clone()
+            line: e.part.from
+            name: e.shown.clone()
+            head: "both changed ${e.shown}, ${if same { "equal bodies" } else { "different bodies" }}"
+            lines: lines
+            pairs: if same { equal } else { differ }
+        })
+    }
+}
+
+fn tr_break_reason(e: TrEdit, call: TrCall) -> str {
+    if e.did == .Removed {
+        if e.moved.len() > 0 && !e.moved.starts_with("renamed") { return "" }
+        if !call.fresh { return "" }
+        return if e.moved.len() > 0 { e.moved.clone() } else { "removed" }
+    }
+    if e.did != .Changed || !tr_is_callable(e.part.kind) || !call.fresh_args { return "" }
+    if tr_fits(e.part.min, e.part.max, call.args) || !tr_fits(e.was.0, e.was.1, call.args) { return "" }
+    "takes ${tr_takes(e.part.min, e.part.max)}, before ${tr_takes(e.was.0, e.was.1)},"
+}
+
+fn tr_inherited(trees: [TrTree], t: u64, e: TrEdit, mut s: CoStore, mut forks: TrForks) -> bool needs { std.sys.Fs } {
+    let mine: view str = trees[t].at.head
+    if e.loose || mine.len() == 0 { return false }
+    for u in 0..trees.len() {
+        let other: view str = trees[u].at.head
+        if u == t || other.len() == 0 || (other == mine && u > t) { continue }
+        for x in trees[u].edits {
+            if x.loose || x.key != e.key || x.path != e.path || x.print != e.print || x.did != e.did { continue }
+            if tr_fork_of(mut s, mut forks, other, mine) == other { return true }
+        }
+    }
+    false
+}
+
+fn tr_breaks(f: TrField, mut s: CoStore, mut forks: TrForks, root: str, gs: Grammars, mut out: Vec<TrClash>) needs { std.sys.Fs, TreeSitter } {
+    let trees: [TrTree] = f.trees
+    let calls = TrSites { at: Map.new(), rows: [] }
+    for t in 0..trees.len() {
+        for c in 0..trees[t].calls.len() {
+            let call = trees[t].calls[c]
+            tr_site(mut calls, "${call.to_path}\n${call.to_key}", (t, c))
+        }
+    }
+    for t in 0..trees.len() {
+        for e in trees[t].edits {
+            let at = calls.at.get("${e.path}\n${e.key}") ?? calls.rows.len()
+            if at == calls.rows.len() || tr_superseded(f, t, e.path, e.key) { continue }
+            let lines: Vec<str> = []
+            let pairs: Vec<(u64, u64)> = []
+            let made = tr_made(f, t, e.path)
+            let shown = e.shown.clone()
+            let why = ""
+            for (other, c) in calls.rows[at] {
+                let call = trees[other].calls[c]
+                if other == t || f.group[other] == f.group[t] || tr_superseded(f, other, call.path, call.caller_key) { continue }
+                let reason = tr_break_reason(e, call)
+                if reason.len() == 0 { continue }
+                let fork = tr_print_at_fork(mut s, mut forks, root, gs, trees[t].at, trees[other].at, call.path, call.caller_key)
+                if fork == call.caller_print { continue }
+                why = reason
+                shown = call.shown.clone()
+                let gets = if e.did == .Changed { " with ${call.args}" } else { "" }
+                if !pairs.contains((t, other)) { pairs.push((t, other)) }
+                made = std.num.max(made, tr_made(f, other, call.path))
+                lines.push("  ${call.path}:${call.line} ${call.caller} calls it$gets in ${tr_where(f.here,trees[other].at)}${if call.loose { ", uncommitted" } else { "" }}${certainty_note(call.certainty, 1)}")
+            }
+            if lines.len() == 0 || tr_inherited(trees, t, e, mut s, mut forks) { continue }
+            let head = "breaks $shown: $why in ${tr_where(f.here, trees[t].at)}${if e.loose { ", uncommitted" } else { "" }}"
+            out.push(TrClash { rank: TR_BREAKS, made: made, path: e.path.clone(), line: e.part.from, name: shown, head: head, lines: lines, pairs: pairs })
+        }
+    }
+}
+
+fn tr_many(n: u64, word: str, more: str) -> str { if n == 1 { "1 $word" } else { "$n $word$more" } }
+
+fn tr_count_pairs(rows: [TrClash]) -> Vec<TrPair> {
+    let t = tr_tally_new()
+    for r in rows { for (a, b) in r.pairs { tr_tally(mut t, a, b, r.path) } }
+    tr_most(move t)
+}
+
+fn tr_put_pairs(mut a: Answer, move lines: Vec<str>, what: str) {
+    let shown = std.num.min(lines.len(), TR_PAIRS_SHOWN)
+    for i in 0..shown { a.lines.push(lines[i].clone()) }
+    if lines.len() > shown { a.lines.push("${lines.len() - shown} more pairs $what") }
+}
+
+fn tr_put_rows(mut a: Answer, rows: [TrClash], limit: u64) {
+    for i in 0..std.num.min(rows.len(), limit) {
+        a.lines.push(rows[i].head.clone())
+        for l in rows[i].lines { a.lines.push(l.clone()) }
+    }
+    if rows.len() > limit { a.lines.push("${rows.len() - limit} more, use --limit ${rows.len()}") }
+}
+
+fn tr_copy_line(f: TrField, p: TrPair) -> str {
+    let older = if tr_newer_tree(f, p.a, p.b) { p.b } else { p.a }
+    let root = f.trees[older].at.root
+    let place = if root == f.here.root { "this worktree" } else { std.path.relative(f.here.root, root) }
+    "same work twice: ${tr_label(f, p.a)} and ${tr_label(f, p.b)}, ${p.count} symbols added in both, older commit in $place"
+}
+
+fn tr_clash(c: Checkout, move sides: Vec<TrSide>, root: str, gs: Grammars, asked: Args) -> Answer needs { std.sys.Fs, TreeSitter } fails { Refusal } {
+    let f = tr_field(c, move sides)
+    let store = co_store(c)?
+    let forks = TrForks { bases: Map.new(), parts: Map.new() }
+    let copies = tr_copied_work(mut f, mut store, mut forks, root, gs)
+    let all: Vec<TrClash> = []
+    tr_both(f, mut store, mut forks, root, gs, mut all)
+    tr_breaks(f, mut store, mut forks, root, gs, mut all)
+    all.sort_by { a, b =>
+        if a.rank != b.rank { a.rank.cmp(b.rank) } else if a.made != b.made { b.made.cmp(a.made) } else if a.path != b.path { a.path.cmp(b.path) } else if a.line != b.line { a.line.cmp(b.line) } else { a.name.cmp(b.name) }
+    }
+    let found = [r.clone() for r in all if r.rank != TR_EQUAL]
+    let equal = [r.clone() for r in all if r.rank == TR_EQUAL]
+    let quiet: u64 = 0
+    for t in f.trees { if t.edits.len() == 0 && t.problem.len() == 0 { quiet += 1 } }
+    let a = answer_new()
+    let nothing_met = all.len() + copies.len() == 0
+    a.lines.push("${if nothing_met { "no clash: " } else { "" }}compared ${f.trees.len() - quiet} of ${f.trees.len()} worktrees, $quiet left out as merged or without changes to code")
+    if nothing_met { a.status = 1 }
+    if all.len() > 0 { a.next = "veins impact ${shell_word(all[0].name)}" }
+    tr_put_pairs(mut a, [tr_copy_line(f, p) for p in copies], "hold the same work twice")
+    let totals = ["${tr_label(f, p.a)} and ${tr_label(f, p.b)}: ${tr_many(p.count, "clash", "es")} in ${tr_many(p.paths.len(), "file", "s")}" for p in tr_count_pairs(found)]
+    let long = found.len() > TR_LONG_LIST
+    if long { tr_put_pairs(mut a, totals.clone(), "with clashes") }
+    tr_put_rows(mut a, found, list_limit(asked))
+    if !long { tr_put_pairs(mut a, move totals, "with clashes") }
+    tr_put_pairs(mut a, ["the same change twice: ${tr_label(f, p.a)} and ${tr_label(f, p.b)}, ${p.count}" for p in tr_count_pairs(equal)], "with the same change twice")
+    if has_switch(asked, "same") || number_of(asked, "limit", 0) > equal.len() { tr_put_rows(mut a, equal, list_limit(asked)) }
+    for t in f.trees {
+        if t.problem.len() > 0 { a.lines.push("not read: ${tr_where(c, t.at)} (${t.problem})") }
+        tr_put_failed(mut a, t.unread)
+    }
+    a
+}
+
+pub fn cmd_clash(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, TreeSitter, std.sys.Clock } fails { Refusal } {
+    let a = read_args(args, ["same"], ["limit"])
+    if a.wrong.len() > 0 || a.words.len() > 0 { return usage("clash [--same] [--limit N]") }
+    let c = find_checkout(start)?
+    let all = worktrees(c)
+    if all.len() < 2 { return nothing("no clash: ${c.name} has only this worktree") }
+    let root = store_root()?
+    let gs = load_grammars()
+    let sides = std.tasks.par_map_dynamic(all, 1, { w => tr_side(root, gs, w) })
+    tr_clash(c, move sides, root, gs, a)?
+}

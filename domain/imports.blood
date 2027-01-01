@@ -1,0 +1,588 @@
+namespace veins
+
+const LN_OTHER: u8 = 0
+const LN_RUBY: u8 = 1
+const LN_RUST: u8 = 2
+const LN_BLOOD: u8 = 3
+const LN_C: u8 = 4
+const LN_WEB: u8 = 5
+const LN_PYTHON: u8 = 6
+const LN_BASH: u8 = 7
+const LN_GO: u8 = 8
+const LN_JAVA: u8 = 9
+const LN_STARLARK: u8 = 10
+const LN_LUA: u8 = 11
+const LN_CSHARP: u8 = 12
+const LN_PHP: u8 = 13
+const LN_KOTLIN: u8 = 14
+const LN_SWIFT: u8 = 15
+
+const LN_PENDING: u8 = 0
+const LN_FOUND: u8 = 1
+const LN_NAMELESS: u8 = 2
+const LN_OUTSIDE: u8 = 3
+const LN_BROKEN: u8 = 4
+
+const LN_WEB_ENDS: [str; 12] = [
+    ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".json", ".css"
+]
+const LN_WEB_SWAPS: [(str, str); 7] = [
+    (".js", ".ts"), (".js", ".tsx"), (".js", ".d.ts"), (".jsx", ".tsx"), (".mjs", ".mts"), (".cjs", ".cts"), (".svelte", ".svelte.ts")
+]
+const LN_MADE: str = " dist build out target gen generated node_modules .svelte-kit coverage tmp .next "
+
+@derive(Copy)
+struct LnImport {
+    file: u32
+    line: u32
+    fact: u32
+    path: u32
+    local: u32
+    name: u32
+    base: u32
+    below: u32
+    target: u32
+    state: u8
+    guess: bool
+}
+
+struct LnPaths {
+    files: Map<str, u32>
+    dirs: Map<str, u8>
+    stems: Map<str, u8>
+    tails: Map<str, u32>
+    next_tail: Vec<u32>
+    libs: Map<str, u32>
+}
+
+fn ln_dir(path: str) -> view str {
+    let b: [u8] = path
+    if std.bytes.rfind_byte(b, '/') is .Some(at) { path[0..at] } else { path[0..0] }
+}
+
+fn ln_base(path: str) -> view str {
+    let b: [u8] = path
+    if std.bytes.rfind_byte(b, '/') is .Some(at) { path[at + 1..] } else { path[0..] }
+}
+
+fn ln_stem(path: str) -> view str {
+    let from = path.len() - ln_base(path).len()
+    let b: [u8] = path
+    let dot = std.bytes.find_byte(b, std.num.min(from + 1, b.len()), b.len(), '.')
+    path[0..dot]
+}
+
+fn ln_recast(text: str, old: u8, fresh: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let b: [u8] = text
+    for c in b {
+        if c == old { out.push_str(fresh) } else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn ln_join(base: str, rel: str) -> Option<str> {
+    let r: [u8] = rel
+    let out = std.bytes.Bytes.with_capacity(base.len() + rel.len() + 1)
+    out.push_str(base)
+    let at: u64 = 0
+    while at <= r.len() {
+        let end = std.bytes.find_byte(r, at, r.len(), '/')
+        let part = r[at..end]
+        at = end + 1
+        if part.len() == 0 || std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") {
+            if out.len() == 0 { return .None }
+            let cut = std.bytes.rfind_byte(out.view_of(), '/') ?? 0
+            out.truncate(cut)
+            continue
+        }
+        if out.len() > 0 { out.push_byte('/') }
+        out.push_bytes(part)
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn ln_paths(files: [SourceFile]) -> LnPaths {
+    let p = LnPaths {
+        files: Map.with_capacity(files.len())
+        dirs: Map.new()
+        stems: Map.with_capacity(files.len())
+        tails: Map.with_capacity(files.len())
+        next_tail: Vec.filled(files.len(), NONE)
+        libs: Map.new()
+    }
+    for back in 0..files.len() {
+        let i = files.len() - 1 - back
+        let path: view str = files[i].path
+        p.files.insert_str_view(path, i.to_u32())
+        p.stems.insert_str_view(ln_stem(path), 1)
+        p.next_tail[i] = p.tails.replace(ln_base(path).to_owned(), i.to_u32()) ?? NONE
+        let dir: view str = ln_dir(path)
+        while !p.dirs.contains_str(dir) {
+            p.dirs.insert_str_view(dir, 1)
+            if dir.len() == 0 { break }
+            dir = ln_dir(dir)
+        }
+        if files[i].language == .Ruby {
+            let b: [u8] = path
+            let from: u64 = 0
+            while from < b.len() {
+                let at = std.bytes.find(b, from, b.len(), b"lib/")
+                if at >= b.len() { break }
+                if at == 0 || b[at - 1] == '/' {
+                    let rest: view str = path[at + 4..]
+                    let known = p.libs.get_view_str(rest) is .Some(_)
+                    p.libs.insert_str_view(rest, if known { NONE } else { i.to_u32() })
+                }
+                from = at + 4
+            }
+        }
+    }
+    p
+}
+
+fn ln_file(p: LnPaths, path: str) -> u32 { if p.files.get_view_str(path) is .Some(i) { i } else { NONE } }
+
+fn ln_file_under(p: LnPaths, dir: str, rel: str) -> u32 {
+    if ln_join(dir, rel) is .Some(at) { ln_file(p, at) } else { NONE }
+}
+
+fn ln_web_file(p: LnPaths, at: str) -> u32 {
+    let exact = ln_file(p, at)
+    if exact != NONE { return exact }
+    for (from, to) in LN_WEB_SWAPS {
+        if at.ends_with(from) {
+            let stem: view str = at[0..at.len() - from.len()]
+            let hit = ln_file(p, "${stem}${to}")
+            if hit != NONE { return hit }
+        }
+    }
+    if at.len() > 0 {
+        for end in LN_WEB_ENDS {
+            let hit = ln_file(p, "${at}${end}")
+            if hit != NONE { return hit }
+        }
+    }
+    if !p.dirs.contains_str(at) { return NONE }
+    let lead = if at.len() == 0 { "" } else { "/" }
+    for end in LN_WEB_ENDS {
+        let hit = ln_file(p, "${at}${lead}index${end}")
+        if hit != NONE { return hit }
+    }
+    NONE
+}
+
+fn ln_py_file(p: LnPaths, at: str) -> u32 {
+    if at.len() > 0 {
+        let plain = ln_file(p, "${at}.py")
+        if plain != NONE { return plain }
+        let stub = ln_file(p, "${at}.pyi")
+        if stub != NONE { return stub }
+    }
+    let lead = if at.len() == 0 { "" } else { "/" }
+    ln_file(p, "${at}${lead}__init__.py")
+}
+
+fn ln_provably_absent(p: LnPaths, at: str) -> bool {
+    let dir: view str = ln_dir(at)
+    if !p.dirs.contains_str(dir) || p.dirs.contains_str(at) || p.stems.contains_str(ln_stem(at)) { return false }
+    let holds = false
+    for step in at.split("/") {
+        if step.starts_with("$") || step.starts_with("_") || LN_MADE.contains(" ${step} ") { return false }
+        holds = true
+    }
+    holds
+}
+
+fn ln_unique_tail(p: LnPaths, files: [SourceFile], rel: str, language: Language) -> u32 {
+    let i = if p.tails.get_view_str(ln_base(rel)) is .Some(head) { head } else { NONE }
+    let found: u32 = NONE
+    let steps: u64 = 0
+    while i != NONE && steps < 64 {
+        let at = i.to_u64()
+        let path: view str = files[at].path
+        if files[at].language == language && path.ends_with(rel) && (path.len() == rel.len() || path.byte(path.len() - rel.len() - 1) == '/') {
+            if found != NONE { return NONE }
+            found = i
+        }
+        i = p.next_tail[at]
+        steps += 1
+    }
+    if steps >= 64 { NONE } else { found }
+}
+
+@derive(Copy)
+struct LnReach {
+    file: u32
+    below: u32
+    state: u8
+    guess: bool
+}
+
+fn ln_reach(file: u32, guess: bool) -> LnReach { LnReach { file, below: NONE, state: LN_FOUND, guess } }
+
+fn ln_missing(state: u8) -> LnReach { LnReach { file: NONE, below: NONE, state, guess: false } }
+
+fn ln_clean_url(path: str) -> view str {
+    let b: [u8] = path
+    let cut = std.bytes.find_byte2(b, 0, b.len(), '?', '#')
+    path[0..cut]
+}
+
+fn ln_web_import(p: LnPaths, at: str, raw: str, language: Language) -> LnReach {
+    let dir: view str = ln_dir(at)
+    let path: view str = ln_clean_url(raw)
+    let served = language == .Html
+    if path.len() == 0 || path.contains("://") || path.starts_with("//") { return ln_missing(LN_OUTSIDE) }
+    let relative = path.starts_with("./") || path.starts_with("../") || path == "." || path == ".."
+    if relative || served || language == .Css {
+        let .Some(to) = ln_join(dir, path) else { return ln_missing(LN_OUTSIDE) }
+        let hit = ln_web_file(p, to)
+        if hit != NONE { return ln_reach(hit, false) }
+        if !served && relative {
+            let code = false
+            let tail: view str = ln_base(to)
+            if !tail.contains(".") { code = true }
+            for end in LN_WEB_ENDS {
+                if tail.ends_with(end) { code = true }
+            }
+            if code && ln_provably_absent(p, to) { return ln_missing(LN_BROKEN) }
+            return ln_missing(LN_OUTSIDE)
+        }
+    }
+    let inner: str = ""
+    if path == "$$lib" || path.starts_with("$$lib/") {
+        inner = "src/lib${path[4..]}"
+    } else if path.starts_with("@/") || path.starts_with("~/") {
+        inner = "src${path[1..]}"
+    } else if path.starts_with("/") {
+        inner = path[1..].clone()
+    }
+    if inner.len() == 0 { return ln_missing(LN_OUTSIDE) }
+    let up: view str = dir
+    for _ in 0..32 {
+        if ln_join(up, inner) is .Some(to) {
+            let hit = ln_web_file(p, to)
+            if hit != NONE { return ln_reach(hit, !path.starts_with("$$lib")) }
+        }
+        for shelf in ["public", "static"] {
+            if path.starts_with("/") {
+                let hit = ln_file_under(p, up, "${shelf}/${inner}")
+                if hit != NONE { return ln_reach(hit, true) }
+            }
+        }
+        if up.len() == 0 { break }
+        up = ln_dir(up)
+    }
+    ln_missing(LN_OUTSIDE)
+}
+
+fn ln_ruby_import(p: LnPaths, at: str, path: str) -> LnReach {
+    let dir: view str = ln_dir(at)
+    let leaf = if path.ends_with(".rb") || path.ends_with(".rake") { path.clone() } else { "${path}.rb" }
+    if path.starts_with("./") || path.starts_with("../") {
+        let near = ln_file_under(p, dir, leaf)
+        if near != NONE { return ln_reach(near, false) }
+        let top = ln_file_under(p, "", leaf)
+        if top != NONE { return ln_reach(top, true) }
+        if ln_join(dir, path) is .Some(to) {
+            if ln_provably_absent(p, to) { return ln_missing(LN_BROKEN) }
+        }
+        return ln_missing(LN_OUTSIDE)
+    }
+    let up: view str = dir
+    for _ in 0..32 {
+        let hit = ln_file_under(p, up, "lib/${leaf}")
+        if hit != NONE { return ln_reach(hit, false) }
+        if ln_base(up) == "lib" {
+            let inside = ln_file_under(p, up, leaf)
+            if inside != NONE { return ln_reach(inside, false) }
+        }
+        if up.len() == 0 { break }
+        up = ln_dir(up)
+    }
+    let other = if p.libs.get_view_str(leaf) is .Some(i) { i } else { NONE }
+    if other != NONE { ln_reach(other, true) } else { ln_missing(LN_OUTSIDE) }
+}
+
+fn ln_dots(path: str) -> u64 {
+    let b: [u8] = path
+    let n: u64 = 0
+    while n < b.len() && b[n] == '.' { n += 1 }
+    n
+}
+
+fn ln_python_dir(p: LnPaths, at: str, path: str) -> Option<str> {
+    let dots = ln_dots(path)
+    let rest = ln_recast(path[dots..], '.', "/")
+    let up: view str = ln_dir(at)
+    if dots > 0 {
+        for _ in 1..std.num.min(dots, 64) {
+            if up.len() == 0 { return .None }
+            up = ln_dir(up)
+        }
+        return ln_join(up, rest)
+    }
+    for _ in 0..32 {
+        if ln_join(up, rest) is .Some(to) {
+            if ln_py_file(p, to) != NONE || p.dirs.contains_str(to) { return .Some(to) }
+        }
+        if ln_join(up, "src/${rest}") is .Some(to) {
+            if ln_py_file(p, to) != NONE { return .Some(to) }
+        }
+        if up.len() == 0 { break }
+        up = ln_dir(up)
+    }
+    .None
+}
+
+fn ln_python_import(p: LnPaths, at: str, path: str, name: str) -> LnReach {
+    let relative = path.starts_with(".")
+    let .Some(to) = ln_python_dir(p, at, path) else { return ln_missing(LN_OUTSIDE) }
+    let here = ln_py_file(p, to)
+    if name.len() > 0 && name != "*" {
+        let .Some(sub) = ln_join(to, name) else { return ln_missing(LN_OUTSIDE) }
+        let below = ln_py_file(p, sub)
+        if below != NONE { return LnReach { file: here, below, state: LN_FOUND, guess: false } }
+    }
+    if here != NONE { return ln_reach(here, false) }
+    if relative && !p.dirs.contains_str(to) && ln_provably_absent(p, to) { return ln_missing(LN_BROKEN) }
+    ln_missing(LN_OUTSIDE)
+}
+
+fn ln_c_import(p: LnPaths, files: [SourceFile], at: str, path: str, language: Language) -> LnReach {
+    if path.starts_with("<") || path.len() == 0 { return ln_missing(LN_OUTSIDE) }
+    let up: view str = ln_dir(at)
+    let near = ln_file_under(p, up, path)
+    if near != NONE { return ln_reach(near, false) }
+    for _ in 0..32 {
+        for shelf in ["include", "src", ""] {
+            let hit = ln_file_under(p, up, "${shelf}/${path}")
+            if hit != NONE { return ln_reach(hit, false) }
+        }
+        if up.len() == 0 { break }
+        up = ln_dir(up)
+    }
+    let far = ln_unique_tail(p, files, path, language)
+    if far != NONE { ln_reach(far, true) } else { ln_missing(LN_OUTSIDE) }
+}
+
+fn ln_bash_import(p: LnPaths, files: [SourceFile], at: str, raw: str) -> LnReach {
+    let b: [u8] = raw
+    let from: u64 = 0
+    let computed = false
+    for i in 0..b.len() {
+        if b[i] == '$' || b[i] == '}' || b[i] == ')' || b[i] == '"' || b[i] == '`' {
+            from = i + 1
+            computed = true
+        }
+    }
+    if computed {
+        from = std.bytes.find_byte(b, from, b.len(), '/')
+        if from >= b.len() { return ln_missing(LN_OUTSIDE) }
+    }
+    let path: view str = raw[from..]
+    if !computed && path.starts_with("/") { return ln_missing(LN_OUTSIDE) }
+    let near = ln_file_under(p, ln_dir(at), path)
+    if near != NONE { return ln_reach(near, computed) }
+    let top = ln_file_under(p, "", path)
+    if top != NONE { return ln_reach(top, true) }
+    let .Some(tail) = ln_join("", path) else { return ln_missing(LN_OUTSIDE) }
+    let far = ln_unique_tail(p, files, tail, .Bash)
+    if far != NONE { ln_reach(far, true) } else { ln_missing(LN_OUTSIDE) }
+}
+
+fn ln_star_part(path: str) -> bool {
+    if path.starts_with("/") || path.ends_with("/") || path.contains(":") { return false }
+    let b: [u8] = path
+    let pos: u64 = 0
+    while pos < b.len() {
+        let end = std.bytes.find_byte(b, pos, b.len(), '/')
+        let part: view str = path[pos..end]
+        if part.len() == 0 || part == "." || part == ".." { return false }
+        pos = end + 1
+    }
+    true
+}
+
+fn ln_starlark_path(at: str, label: str) -> Option<str> {
+    if label.len() == 0 || label.starts_with("@") || label.contains("\\") { return .None }
+    let base: view str = ln_dir(at)
+    let name: view str = label
+    if label.starts_with("//") {
+        let colon = std.bytes.find_byte(label, 2, label.len(), ':')
+        if colon == label.len() { return .None }
+        base = label[2..colon]
+        name = label[colon + 1..]
+        if !ln_star_part(base) { return .None }
+    } else if label.starts_with(":") {
+        name = label[1..]
+    }
+    if !ln_star_part(name) || !(name.ends_with(".bzl") || name.ends_with(".star") || name.ends_with(".sky")) { return .None }
+    ln_join(base, name)
+}
+
+fn ln_starlark_import(p: LnPaths, files: [SourceFile], at: str, label: str) -> LnReach {
+    let from: view str = at
+    if label.starts_with(":") {
+        while ln_dir(from).len() > 0 {
+            let dir: view str = ln_dir(from)
+            if ln_file_under(p, dir, "BUILD") != NONE || ln_file_under(p, dir, "BUILD.bazel") != NONE { break }
+            from = dir
+        }
+        if ln_dir(from).len() == 0 && ln_file(p, "BUILD") == NONE && ln_file(p, "BUILD.bazel") == NONE { from = at }
+    }
+    let .Some(path) = ln_starlark_path(from, label) else { return ln_missing(LN_OUTSIDE) }
+    let target = ln_file(p, path)
+    if target != NONE && files[target.to_u64()].language == .Starlark { return ln_reach(target, false) }
+    ln_missing(LN_OUTSIDE)
+}
+
+fn ln_lua_path(path: str) -> Option<str> {
+    if path.len() == 0 || path.contains("\\") || path.contains(":") { return .None }
+    let rel = ln_recast(path, '.', "/")
+    if !ln_star_part(rel) { return .None }
+    .Some(move rel)
+}
+
+fn ln_lua_import(p: LnPaths, files: [SourceFile], path: str) -> LnReach {
+    let .Some(rel) = ln_lua_path(path) else { return ln_missing(LN_OUTSIDE) }
+    let target = NONE
+    for candidate in ["${rel}.lua", "${rel}/init.lua", "lua/${rel}.lua", "lua/${rel}/init.lua"] {
+        let found = ln_file(p, candidate)
+        if found == NONE || files[found.to_u64()].language != .Lua { continue }
+        if target != NONE && target != found { return ln_missing(LN_OUTSIDE) }
+        target = found
+    }
+    if target != NONE { return ln_reach(target, false) }
+    ln_missing(LN_OUTSIDE)
+}
+
+fn ln_import_file(p: LnPaths, files: [SourceFile], family: u8, at: u64, path: str, name: str) -> LnReach {
+    let here: view str = files[at].path
+    if family == LN_RUBY { return ln_ruby_import(p, here, path) }
+    if family == LN_PYTHON { return ln_python_import(p, here, path, name) }
+    if family == LN_STARLARK { return ln_starlark_import(p, files, here, path) }
+    if family == LN_LUA { return ln_lua_import(p, files, path) }
+    if family == LN_C { return ln_c_import(p, files, here, path, files[at].language) }
+    if family == LN_JAVA && path.len() > 0 {
+        let target = ln_unique_tail(p, files, "${path}.java", .Java)
+        if target != NONE { return ln_reach(target, true) }
+    }
+    if family == LN_BASH { return ln_bash_import(p, files, here, path) }
+    if family == LN_WEB || files[at].language == .Html || files[at].language == .Css {
+        return ln_web_import(p, here, path, files[at].language)
+    }
+    ln_missing(LN_OUTSIDE)
+}
+
+struct LnCrates {
+    roots: Map<str, (u32, u32)>
+    modules: Map<str, u32>
+    named: Map<str, u32>
+    root: Vec<u32>
+    side: Vec<u32>
+    above: Vec<u32>
+    path: Vec<str>
+    unit: Vec<u32>
+    units: Map<str, u32>
+    packs: Map<str, u32>
+}
+
+fn ln_rust_place(path: str) -> (str, str) {
+    let b: [u8] = path
+    let cut: u64 = if path.starts_with("src/") {
+        0
+    } else if std.bytes.rfind(b, b"/src/") is .Some(at) {
+        at + 1
+    } else {
+        return ("", "?")
+    }
+    let home = if cut == 0 { "" } else { path[0..cut - 1].clone() }
+    let rest: view str = path[cut + 4..]
+    if !rest.ends_with(".rs") || rest.starts_with("bin/") { return (home, "?") }
+    let stem: view str = rest[0..rest.len() - 3]
+    if stem == "lib" || stem == "main" { return (home, "") }
+    if stem.ends_with("/mod") { stem = stem[0..stem.len() - 4] }
+    (home, ln_recast(stem, '/', "::"))
+}
+
+fn ln_crates(files: [SourceFile], family: [u8], first: [u32]) -> LnCrates {
+    let c = LnCrates {
+        roots: Map.new()
+        modules: Map.new()
+        named: Map.new()
+        root: Vec.filled(files.len(), NONE)
+        side: Vec.filled(files.len(), NONE)
+        above: Vec.filled(files.len(), NONE)
+        path: Vec.with_capacity(files.len())
+        unit: Vec.filled(files.len(), 0)
+        units: Map.new()
+        packs: Map.new()
+    }
+    let homes: Vec<str> = Vec.with_capacity(files.len())
+    for i in 0..family.len() {
+        if family[i] != LN_RUST {
+            if family[i] == LN_GO {
+                let dir: view str = ln_dir(files[i].path)
+                c.unit[i] = c.units.ensure_str("go ${dir}", 0).to_u32()
+                c.path.push(dir.to_owned())
+            } else {
+                c.path.push("")
+            }
+            homes.push("")
+            continue
+        }
+        let (home, inner) = ln_rust_place(files[i].path)
+        c.root[i] = first[i]
+        c.unit[i] = c.units.ensure_str(home, 0).to_u32()
+        if inner == "" {
+            let pair: (u32, u32) = c.roots.get_cloned_str(home) ?? (NONE, NONE)
+            if files[i].path.ends_with("lib.rs") { pair = (first[i], pair.1) } else { pair = (pair.0, first[i]) }
+            c.roots.insert(home.clone(), pair)
+        } else if inner != "?" {
+            c.modules.insert("${home}|${inner}", first[i])
+        }
+        homes.push(home)
+        c.path.push(inner)
+    }
+    for i in 0..family.len() {
+        if family[i] != LN_RUST { continue }
+        let home: view str = homes[i]
+        let pair: (u32, u32) = c.roots.get_cloned_str(home) ?? (NONE, NONE)
+        let (lib, bin) = pair
+        if c.path[i] == "?" {
+            c.path[i] = ""
+            let up: view str = ln_dir(files[i].path)
+            for _ in 0..32 {
+                if c.roots.contains(up) {
+                    c.unit[i] = c.units.ensure_str(up, 0).to_u32()
+                    break
+                }
+                if up.len() == 0 { break }
+                up = ln_dir(up)
+            }
+            continue
+        }
+        if c.path[i] == "" {
+            if lib != NONE && lib != first[i] { c.side[i] = lib }
+            continue
+        }
+        c.root[i] = if lib != NONE { lib } else if bin != NONE { bin } else { first[i] }
+        c.side[i] = if lib != NONE { bin } else { NONE }
+        let own: [u8] = c.path[i]
+        c.above[i] = c.root[i]
+        if std.bytes.rfind(own, b"::") is .Some(at) {
+            let above = c.path[i][0..at].clone()
+            if c.modules.get_view("${home}|${above}") is .Some(m) { c.above[i] = m }
+        }
+    }
+    for (home, pair) in c.roots.entries() {
+        if pair.0 == NONE || home.len() == 0 { continue }
+        let short = ln_recast(ln_base(home), '-', "_")
+        let taken = c.named.contains(short)
+        c.named.insert(short, if taken { NONE } else { pair.0 })
+    }
+    c
+}

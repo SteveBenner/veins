@@ -1,0 +1,176 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum SwTag { Other, Type, Protocol, Function, Initializer, Property, Call, Construct, String }
+
+const SW_KINDS: [(str, SwTag); 11] = [
+    ("class_declaration", .Type), ("protocol_declaration", .Protocol),
+    ("function_declaration", .Function), ("protocol_function_declaration", .Function), ("init_declaration", .Initializer),
+    ("property_declaration", .Property), ("call_expression", .Call), ("constructor_expression", .Construct),
+    ("line_string_literal", .String), ("multi_line_string_literal", .String), ("raw_string_literal", .String)
+]
+
+fn sw_tag(tags: Vec<SwTag>, kind: u16) -> SwTag {
+    if kind.to_u64() < tags.len() { tags[kind.to_u64()] } else { .Other }
+}
+
+fn sw_arguments(t: SyntaxTree, at: u32, suffix_kind: u16, args_kind: u16, arg_kind: u16, lambda_kind: u16) -> u16 {
+    let suffix = t.nodes[at.to_u64()].child
+    while suffix != NONE {
+        let n = t.nodes[suffix.to_u64()]
+        if n.kind == suffix_kind {
+            let child = n.child
+            let count: u32 = 0
+            let found = false
+            while child != NONE {
+                let c = t.nodes[child.to_u64()]
+                if c.kind == lambda_kind { return ANY_ARGS }
+                if c.kind == args_kind {
+                    found = true
+                    let arg = c.child
+                    while arg != NONE {
+                        let a = t.nodes[arg.to_u64()]
+                        if a.kind == arg_kind { count += 1 }
+                        arg = a.next
+                    }
+                }
+                child = c.next
+            }
+            if found && count < 60000 { return count.to_u16() }
+            return ANY_ARGS
+        }
+        suffix = n.next
+    }
+    ANY_ARGS
+}
+
+pub fn extract_swift(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let tags = rs_tag_table(g, SW_KINDS, SwTag.Other)
+    let b = rs_book(.Swift, t, src)
+    let name_field = field_of(g, "name")
+    let body_field = field_of(g, "body")
+    let declaration_field = field_of(g, "declaration_kind")
+    let target_field = field_of(g, "target")
+    let suffix_field = field_of(g, "suffix")
+    let constructed_field = field_of(g, "constructed_type")
+    let bound_field = field_of(g, "bound_identifier")
+    let value_field = field_of(g, "value")
+    let simple = kind_of(g, "simple_identifier")
+    let type_name = kind_of(g, "type_identifier")
+    let user_type = kind_of(g, "user_type")
+    let navigation = kind_of(g, "navigation_expression")
+    let call_suffix = kind_of(g, "call_suffix")
+    let construct_suffix = kind_of(g, "constructor_suffix")
+    let arguments = kind_of(g, "value_arguments")
+    let argument = kind_of(g, "value_argument")
+    let lambda = kind_of(g, "lambda_literal")
+    let pattern = kind_of(g, "pattern")
+    let statements = kind_of(g, "statements")
+    let function_body = kind_of(g, "function_body")
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        let (owner, _) = rs_enter(mut b, n, at, 0)
+        i += 1
+        let tag = sw_tag(tags, n.kind)
+        match tag {
+            .String => { i = rs_after(t, at) }
+            .Property => {
+                if owner == 0 || (b.out.symbols[owner.to_u64()].kind != .Function && b.out.symbols[owner.to_u64()].kind != .Method) { continue }
+                let pat = field_child(t, at, name_field)
+                if pat == NONE || t.nodes[pat.to_u64()].kind != pattern { continue }
+                let word = field_child(t, pat, bound_field)
+                if word == NONE || t.nodes[word.to_u64()].kind != simple { continue }
+                let name = rs_text_at(t, src, word)
+                let p = n.child
+                let patterns: u32 = 0
+                while p != NONE {
+                    let child = t.nodes[p.to_u64()]
+                    if child.kind == pattern { patterns += 1 }
+                    p = child.next
+                }
+                if patterns != 1 { rs_forget(mut b, owner, name, n.line, n.start); continue }
+                let parent = n.parent
+                let body = if parent == NONE { NONE } else { t.nodes[parent.to_u64()].parent }
+                if parent == NONE || body == NONE || t.nodes[parent.to_u64()].kind != statements || t.nodes[body.to_u64()].kind != function_body {
+                    rs_forget(mut b, owner, name, n.line, n.start)
+                    continue
+                }
+                let value = field_child(t, at, value_field)
+                let type_word: u32 = NONE
+                if value != NONE {
+                    let v = t.nodes[value.to_u64()]
+                    if sw_tag(tags, v.kind) == .Call {
+                        let first = first_named_child(t, value)
+                        if first != NONE && t.nodes[first.to_u64()].kind == simple {
+                            let next = t.nodes[first.to_u64()].next
+                            if next != NONE && t.nodes[next.to_u64()].kind == call_suffix { type_word = first }
+                        }
+                    } else if sw_tag(tags, v.kind) == .Construct {
+                        let target = field_child(t, value, constructed_field)
+                        if target != NONE && t.nodes[target.to_u64()].kind == user_type {
+                            let first = first_named_child(t, target)
+                            if first != NONE && t.nodes[first.to_u64()].kind == type_name && t.nodes[first.to_u64()].next == NONE { type_word = first }
+                        }
+                    }
+                }
+                let inferred = rs_text_at(t, src, type_word)
+                if rs_upper(inferred) { rs_bind(mut b, owner, name, rs_typed(inferred), n.line) }
+                else { rs_forget(mut b, owner, name, n.line, n.start) }
+            }
+            .Type | .Protocol | .Function | .Initializer => {
+                let word = field_child(t, at, name_field)
+                let name = if tag == .Initializer { "init" } else { rs_path_at(t, src, word) }
+                if name.len() == 0 || name == "?" { continue }
+                if tag == .Function && word != NONE && t.nodes[word.to_u64()].kind != simple { continue }
+                let declaration = rs_text_at(t, src, field_child(t, at, declaration_field))
+                if declaration == "extension" { name = rs_last(name) }
+                let kind: SymbolKind = match tag {
+                    .Protocol => .Interface
+                    .Function | .Initializer => if owner == 0 || b.out.symbols[owner.to_u64()].kind == .Function || b.out.symbols[owner.to_u64()].kind == .Method { .Function } else { .Method }
+                    _ => if declaration == "struct" { .Struct } else if declaration == "enum" { .Enum } else if declaration == "extension" { .Module } else { .Class }
+                }
+                let body = field_child(t, at, body_field)
+                let id = rs_add(mut b, t, src, at, RsItem { kind: kind, name: name, owner: owner, body: body, exported: true })
+                if tag == .Function || tag == .Initializer { rs_print(mut b, t, src, id, body, [simple, type_name]) }
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+            }
+            .Call => {
+                let callee = first_named_child(t, at)
+                if callee == NONE { continue }
+                let c = t.nodes[callee.to_u64()]
+                let name: str = ""
+                let receiver: str = ""
+                if c.kind == simple {
+                    name = rs_text_at(t, src, callee)
+                } else if c.kind == navigation {
+                    let suffix = field_child(t, callee, suffix_field)
+                    let word = if suffix == NONE { NONE } else { field_child(t, suffix, suffix_field) }
+                    let target = field_child(t, callee, target_field)
+                    if word == NONE || t.nodes[word.to_u64()].kind != simple || target == NONE { continue }
+                    name = rs_text_at(t, src, word)
+                    receiver = rs_path_at(t, src, target)
+                    if receiver.len() == 0 || receiver == "?" { continue }
+                    if receiver == "self" { receiver = "this" }
+                } else { continue }
+                let count = sw_arguments(t, at, call_suffix, arguments, argument, lambda)
+                rs_refer(mut b, .Call, name, receiver, owner, n.line, count)
+            }
+            .Construct => {
+                let target = field_child(t, at, constructed_field)
+                if target == NONE || t.nodes[target.to_u64()].kind != user_type { continue }
+                let word = first_named_child(t, target)
+                if word == NONE || t.nodes[word.to_u64()].kind != type_name { continue }
+                let path = rs_path_at(t, src, target)
+                if path == "?" || path.len() == 0 { continue }
+                let count = sw_arguments(t, at, construct_suffix, arguments, argument, lambda)
+                rs_refer(mut b, .Construct, rs_last(path), "", owner, n.line, count)
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

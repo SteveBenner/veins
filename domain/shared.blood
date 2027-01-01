@@ -1,0 +1,99 @@
+namespace veins
+
+pub fn collapse_space(text: [u8], limit: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(limit + 4)
+    let gap = false
+    for b in text {
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            gap = out.len() > 0
+            continue
+        }
+        if gap {
+            out.push_byte(' ')
+            gap = false
+        }
+        out.push_byte(b)
+        if out.len() >= limit { break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+fn next_word(text: [u8], mut at: u64) -> [u8] {
+    while at < text.len() && !is_word_byte(text[at]) { at += 1 }
+    let from = at
+    while at < text.len() && (is_word_byte(text[at]) || text[at] == '.') { at += 1 }
+    text[from..at]
+}
+
+fn same_word(word: [u8], lower: [u8]) -> bool {
+    if word.len() != lower.len() { return false }
+    for i in 0..word.len() {
+        if lower_byte(word[i]) != lower[i] { return false }
+    }
+    true
+}
+
+fn table_after(text: [u8], mut at: u64, lead: [u8]) -> str {
+    while at < text.len() {
+        if same_word(next_word(text, mut at), lead) {
+            return std.text.from_utf8_lossy(next_word(text, mut at))
+        }
+    }
+    ""
+}
+
+pub fn sql_action(text: [u8]) -> (Action, str) {
+    let at: u64 = 0
+    let first = next_word(text, mut at)
+    let found: (Action, str) = if same_word(first, b"select") {
+        (.Reads, table_after(text, mut at, b"from"))
+    } else if same_word(first, b"insert") || same_word(first, b"replace") {
+        (.Writes, table_after(text, mut at, b"into"))
+    } else if same_word(first, b"update") {
+        (.Writes, std.text.from_utf8_lossy(next_word(text, mut at)))
+    } else if same_word(first, b"delete") {
+        (.Deletes, table_after(text, mut at, b"from"))
+    } else {
+        (.Nothing, "")
+    }
+    if found.1.len() == 0 { (.Nothing, "") } else { found }
+}
+
+pub fn refusal_word(e: Refusal) -> str {
+    match e {
+        .NotFound => "not found"
+        .Corrupt => "store damaged"
+        .WrongVersion => "store of another version"
+        .NotReadable => "not readable"
+        .NotWritable => "store not writable"
+        .BadGit => "git data not readable"
+        .TooLarge => "too large"
+    }
+}
+
+pub fn language_word(l: Language) -> str {
+    if l == .CSharp { return "C#" }
+    if l == .Php { return "PHP" }
+    if l == .Cpp { return "C++" }
+    let shown = std.text.show(l)
+    std.text.strip_prefix(shown, "Language.") ?? shown
+}
+
+pub fn first_named_child(t: SyntaxTree, at: u32) -> u32 {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE && !t.nodes[c.to_u64()].named { c = t.nodes[c.to_u64()].next }
+    c
+}
+
+pub fn line_count(src: [u8]) -> u32 {
+    let lines: u32 = 0
+    for b in src { if b == '\n' { lines += 1 } }
+    if src.len() > 0 && src[src.len() - 1] != '\n' { lines += 1 }
+    lines
+}

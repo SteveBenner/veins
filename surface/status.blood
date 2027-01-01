@@ -1,0 +1,139 @@
+namespace veins
+
+fn status_path(s: Session, text: str, start: str) -> Vec<u32> needs { std.sys.Fs } {
+    let here = std.path.resolve(start) catch { std.sys.IoError { .. } => return [] }
+    let lead = "${s.checkout.root}/"
+    let absolute = std.path.normalize(if text.starts_with("/") { text.clone() } else { std.path.join(here, text) })
+    let ids: Vec<u32> = []
+    if absolute.starts_with(lead) {
+        let id = file_named(s.graph, absolute[lead.len()..].clone())
+        if id != NONE { ids.push(id) }
+    }
+    if !text.starts_with("/") {
+        let rooted = std.path.normalize(std.path.join(s.checkout.root, text))
+        if rooted.starts_with(lead) {
+            let id = file_named(s.graph, rooted[lead.len()..].clone())
+            if id != NONE && (ids.len() == 0 || ids[0] != id) { ids.push(id) }
+        }
+    }
+    ids
+}
+
+fn status_text(language: Language) -> bool {
+    language is .Markdown | .Text | .Docx | .Pptx | .Xlsx | .Pdf
+}
+
+fn status_list(mut a: Answer, rows: [str]) {
+    let n = std.num.min(rows.len(), 10)
+    for i in 0..n { a.lines.push(rows[i].clone()) }
+    if rows.len() > n { a.lines.push("  ${rows.len() - n} more paths") }
+}
+
+fn status_file(s: Session, id: u32, root: str) -> Answer needs { std.sys.Fs } {
+    let f = file_row(s.graph, id)
+    let own = f.symbol_count - std.num.min(f.symbol_count, 1)
+    let a = answer_new()
+    a.lines.push("${f.path}: ${language_word(f.language)}, ${f.size} bytes, $own symbols")
+    if f.unreadable.len() > 0 {
+        a.lines.push("partial: ${f.unreadable}")
+        a.status = 3
+    } else if f.language == .Unknown {
+        a.lines.push("skipped: ${re_why_not_indexed(f)}")
+    } else if status_text(f.language) {
+        a.lines.push("text extraction; parser coverage not applicable")
+    } else if cached_facts(root, f.oid, f.language) is .Some(facts) {
+        if facts.unreadable.len() > 0 {
+            a.lines.push("partial: ${facts.unreadable}")
+            a.status = 3
+        } else if facts.parse_errors > 0 {
+            a.lines.push("partial parser recovery: ${facts.parse_errors} syntax errors")
+        } else {
+            a.lines.push("parser facts recorded no syntax errors; extraction is not proof of completeness")
+        }
+    } else {
+        a.lines.push("partial: original parser facts unavailable; syntax recovery cannot be checked")
+    }
+    if f.language == .Notebook { a.lines.push("notebook: magic commands are excluded and unsupported cell languages may be skipped") }
+    a.next = "veins outline ${shell_word(f.path)}"
+    a
+}
+
+pub fn cmd_status(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        let a = answer_new()
+        a.lines.push("veins status [FILE] [--deep]: report checked graph and parser coverage")
+        return a
+    }
+    let given = read_args(args, ["deep"], [])
+    let deep = has_switch(given, "deep")
+    if (deep && given.words.len() > 0) || given.wrong.len() > 0 || given.words.len() > 1 || (given.words.len() == 1 && given.words[0].len() == 0) { return usage("status [FILE] [--deep]") }
+    let c = find_checkout(start)?
+    let root = store_root()?
+    let s = open_session_at(root, c)?
+    let a = answer_new()
+    a.lines.push("${c.name}: full checkout check for this query")
+    a.lines.push(if s.kept { "store: session state available or publication deferred" } else { "store: session state could not be fully persisted" })
+    if given.words.len() == 1 {
+        let ids = status_path(s, given.words[0], start)
+        if ids.len() > 1 {
+            a.status = 1
+            a.lines.push("ambiguous path; use an absolute path:")
+            for id in ids { a.lines.push("  ${c.root}/${file_row(s.graph, id).path}") }
+        } else if ids.len() == 0 {
+            a.status = 1
+            a.lines.push("path not present in the checked graph: ${given.words[0]} (it may be ignored, excluded, missing, or outside the checkout)")
+        } else {
+            let one = status_file(s, ids[0], root)
+            for line in one.lines { a.lines.push(line.clone()) }
+            a.status = one.status
+            a.next = one.next.clone()
+        }
+    } else {
+        let code: u64 = 0
+        let text: u64 = 0
+        let skipped: u64 = 0
+        let symbols: u64 = 0
+        let recovered: u64 = 0
+        let missing: u64 = 0
+        let excluded: Vec<str> = []
+        for id in 0..file_count(s.graph) {
+            let f = file_row(s.graph, id)
+            symbols += (f.symbol_count - std.num.min(f.symbol_count, 1)).to_u64()
+            if f.language == .Unknown {
+                skipped += 1
+                if excluded.len() < 10 { excluded.push("${f.path}: ${re_why_not_indexed(f)}") }
+            } else if status_text(f.language) { text += 1 } else {
+                code += 1
+                if deep {
+                    if cached_facts(root, f.oid, f.language) is .Some(facts) {
+                        if facts.unreadable.len() > 0 { missing += 1 }
+                        else if facts.parse_errors > 0 { recovered += 1 }
+                        else { continue }
+                    } else { missing += 1 }
+                    if excluded.len() < 10 { excluded.push("${f.path}: partial or missing parser facts") }
+                }
+            }
+        }
+        a.lines.push("graph: ${file_count(s.graph)} files, $code code or notebook, $text text, $skipped skipped, $symbols symbols, ${edge_count(s.graph)} links, ${loose_count(s.graph)} unresolved references")
+        if deep {
+            a.lines.push("parser facts: $recovered files with syntax recovery, $missing unavailable, $code code or notebook files considered")
+        } else {
+            a.lines.push("use veins status --deep to check cached parser facts, or veins status FILE to inspect one path")
+        }
+        a.lines.push("indexed links are not proof that a symbol has no callers")
+        if excluded.len() > 0 { status_list(mut a, excluded) }
+        if s.unread.len() > 0 {
+            a.lines.push("unreadable paths: ${s.unread.len()}")
+            status_list(mut a, s.unread)
+            a.status = 3
+        }
+        a.next = "veins size --graph"
+    }
+    if given.words.len() == 1 && s.unread.len() > 0 {
+        a.lines.push("partial: ${s.unread.len()} paths could not be read during the checkout check")
+        status_list(mut a, s.unread)
+        a.status = 3
+    }
+    close_session(move s)
+    a
+}

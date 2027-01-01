@@ -1,0 +1,576 @@
+namespace veins
+
+const TR_IMPLICIT: str = " main initialize constructor new call each to_s to_str to_h to_a to_ary to_hash to_proc to_json as_json inspect hash coerce method_missing respond_to_missing const_missing included extended inherited prepended method_added perform up down change setup teardown setUp tearDown setUpClass tearDownClass load GET POST PUT PATCH DELETE HEAD OPTIONS handle handleError handleFetch init reroute default fmt drop deref from into index "
+const TR_WEB_API: str = " clearData setDragImage getData setData preventDefault stopPropagation stopImmediatePropagation addEventListener removeEventListener dispatchEvent getBoundingClientRect connectedCallback disconnectedCallback attributeChangedCallback adoptedCallback formAssociatedCallback toJSON toString valueOf observe unobserve disconnect takeRecords postMessage terminate getItem setItem removeItem writeText readText "
+const TR_INERT: str = " inline must_use doc cold track_caller rustfmt overflow budget "
+const TR_HISTORY: [str; 5] = [".specstory/", ".tellem/", ".git/", ".codex/", ".cursor/"]
+const TR_FOREIGN: str = " vendor vendored third_party node_modules dist build target out generated gen "
+
+struct TrRow {
+    rank: u8
+    path: str
+    line: u32
+    text: str
+    subject: str
+}
+
+struct TrScan {
+    hits: Vec<(u32, u32)>
+    heads: Vec<str>
+    tails: Vec<str>
+    failed: bool
+}
+
+fn tr_is_code(l: Language) -> bool {
+    l is .Ruby | .Rust | .TypeScript | .Tsx | .JavaScript | .Svelte | .Python | .Starlark | .Lua | .Bash | .Blood | .C | .Cpp | .Go | .Java | .CSharp | .Php | .Kotlin | .Swift
+}
+
+fn tr_has_part(path: str, words: str) -> bool {
+    for part in std.text.split_views(path, "/") {
+        if part.len() > 0 && words.contains(" $part ") { return true }
+    }
+    false
+}
+
+fn tr_is_history(path: str) -> bool {
+    for lead in TR_HISTORY { if path.starts_with(lead) || path.contains("/$lead") { return true } }
+    false
+}
+
+fn tr_is_check(path: str) -> bool {
+    if tr_has_part(path, " test tests spec specs __tests__ features e2e bench benches fixtures examples smoke ") { return true }
+    let name = co_last_part(path)
+    name.starts_with("test_") || name.contains("_test.") || name.contains(".test.") || name.contains(".spec.") || name.contains("_spec.")
+        || name.contains("_tests.") || name == "conftest.py" || name == "tests.rs" || name == "test.rs"
+}
+
+fn tr_is_framed(path: str) -> bool {
+    let name = co_last_part(path)
+    name.starts_with("+") || name.starts_with("hooks.") || name.contains(".config.") || name.contains("service-worker")
+        || name.ends_with("_controller.rb") || name == "build.rs" || name == "setup.py"
+        || tr_has_part(path, " controllers jobs mailers channels policies migrate initializers ")
+}
+
+fn tr_sorted(move rows: Vec<TrRow>) -> Vec<TrRow> {
+    rows.sort_by { a, b =>
+        if a.rank != b.rank { a.rank.cmp(b.rank) } else if a.path != b.path { a.path.cmp(b.path) } else if a.line != b.line { a.line.cmp(b.line) } else { a.text.cmp(b.text) }
+    }
+    rows
+}
+
+fn tr_put(mut a: Answer, title: str, move rows: Vec<TrRow>, limit: u64) {
+    if rows.len() == 0 { return }
+    let sorted = tr_sorted(move rows)
+    a.lines.push("$title: ${sorted.len()}")
+    put_cut(mut a, ["  ${r.text}" for r in sorted], limit)
+}
+
+fn tr_first(rows: [TrRow]) -> str {
+    for r in tr_sorted(rows.to_vec()) { if r.subject.len() > 0 { return r.subject.clone() } }
+    ""
+}
+
+fn tr_fits(min: u16, max: u16, args: u16) -> bool { args == ANY_ARGS || (args >= min && (max == ANY_ARGS || args <= max)) }
+
+fn tr_count(n: u16) -> str { if n == ANY_ARGS { "any number" } else { std.text.show(n) } }
+
+fn tr_takes(min: u16, max: u16) -> str { if min == max { "$min" } else { "$min to ${tr_count(max)}" } }
+
+fn tr_is_callable(k: SymbolKind) -> bool { k is .Function | .Method }
+
+@derive(Copy)
+struct TrWritten {
+    args: u16
+    dotted: bool
+    on_type: bool
+}
+
+fn tr_skip_text(src: [u8], at: u64) -> u64 {
+    let mark = src[at]
+    let i = at + 1
+    let to = std.num.min(src.len(), at + 4000)
+    while i < to {
+        if src[i] == '\\' {
+            i += 2
+            continue
+        }
+        if src[i] == mark { return i + 1 }
+        i += 1
+    }
+    src.len()
+}
+
+fn tr_count_written(src: [u8], open: u64, l: Language) -> u16 {
+    let depth: u64 = 0
+    let count: u16 = 0
+    let filled = false
+    let i = open
+    let to = std.num.min(src.len(), open + 20000)
+    while i < to {
+        let b = src[i]
+        if b == '"' || b == '`' || (b == '\'' && l != .Rust) {
+            filled = true
+            i = tr_skip_text(src, i)
+            continue
+        }
+        if b == '\'' || b == '|' || b == '<' || b == '%' || b == '\\' { return ANY_ARGS }
+        if (b == '/' && i + 1 < to && (src[i + 1] == '/' || src[i + 1] == '*')) || (b == '#' && l != .Rust) { return ANY_ARGS }
+        if b == '*' && (depth == 1 && !filled) { return ANY_ARGS }
+        if b == '(' || b == '[' || b == '{' {
+            if depth > 0 { filled = true }
+            depth += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            depth -= 1
+            if depth == 0 { return if filled { count + 1 } else { count } }
+        } else if b == ',' && depth == 1 {
+            if !filled || count > 200 { return ANY_ARGS }
+            count += 1
+            filled = false
+        } else if b != ' ' && b != '\n' && b != '\t' && b != '\r' {
+            filled = true
+        }
+        i += 1
+    }
+    ANY_ARGS
+}
+
+fn tr_written(src: [u8], line: u32, name: str, l: Language) -> Vec<TrWritten> {
+    let out: Vec<TrWritten> = []
+    let want: [u8] = name
+    let at: u64 = 0
+    let now: u32 = 1
+    while at < src.len() && now < line {
+        let _ = std.bytes.next_line(src, mut at)
+        now += 1
+    }
+    for _ in 0..40 {
+        if at >= src.len() || out.len() > 0 { break }
+        let from = at
+        let _ = std.bytes.next_line(src, mut at)
+        let i = from
+        while i + want.len() < at {
+            i = std.bytes.find(src, i, at, want)
+            let end = i + want.len()
+            if end >= at { break }
+            if src[end] == '(' && (i == 0 || !is_word_byte(src[i - 1])) {
+                let dotted = i > 0 && src[i - 1] == '.'
+                let head = i
+                while dotted && head > 1 && is_word_byte(src[head - 2]) { head -= 1 }
+                let first = if dotted && head < i { src[head - 1] } else { ' ' }
+                out.push(TrWritten { args: tr_count_written(src, end, l), dotted: dotted, on_type: first >= 'A' && first <= 'Z' })
+            }
+            i = end
+        }
+    }
+    out
+}
+
+fn tr_self_words(signature: str, name: str) -> u16 {
+    let b: [u8] = signature
+    let at = std.bytes.find(b, 0, b.len(), name) + name.len()
+    let depth: u64 = 0
+    while at < b.len() && (depth > 0 || b[at] != '(') {
+        if b[at] == '<' { depth += 1 }
+        if b[at] == '>' && b[at - 1] != '-' && depth > 0 { depth -= 1 }
+        at += 1
+    }
+    if at >= b.len() { return 0 }
+    let end = std.bytes.find_byte2(b, at, b.len(), ',', ')')
+    let first = std.text.from_utf8_lossy(b[at..end])
+    if first.contains("self:") || first.contains("self :") { 2 } else if first.contains("self") { 1 } else { 0 }
+}
+
+fn tr_shown_count(t: SymbolRow, l: Language, w: TrWritten) -> Option<(u16, u16, u16)> {
+    let (min, max, args) = (t.min_args, t.max_args, w.args)
+    if args == ANY_ARGS || max == ANY_ARGS { return .None }
+    if l == .Rust {
+        let own = tr_self_words(t.signature, t.name)
+        let lead: u16 = if own == 2 { 1 } else { 0 }
+        if min < lead { return .None }
+        if own > 0 && !w.dotted { return .Some((min - lead + 1, max - lead + 1, args)) }
+        return .Some((min - lead, max - lead, args))
+    }
+    if l == .Blood && w.dotted && !w.on_type {
+        if min == 0 { return .None }
+        return .Some((min - 1, max - 1, args))
+    }
+    if l == .Python && w.dotted && w.on_type && tr_self_words(t.signature, t.name) > 0 { return .Some((min + 1, max + 1, args)) }
+    .Some((min, max, args))
+}
+
+fn tr_proven_count(src: [u8], l: Language, e: Edge, t: SymbolRow, maker: str) -> Option<(u16, u16, u16)> {
+    let found: Option<(u16, u16, u16)> = .None
+    let calls = tr_written(src, e.line, if e.kind == .Construct { maker } else { t.name }, l)
+    if calls.len() == 0 && l == .Ruby { return .Some((t.min_args, t.max_args, e.args)) }
+    for w in calls {
+        let .Some((min, max, args)) = tr_shown_count(t, l, w) else { return .None }
+        if tr_fits(min, max, args) { return .None }
+        found = .Some((min, max, args))
+    }
+    found
+}
+
+fn tr_maker_word(g: Graph, t: SymbolRow, l: Language) -> str {
+    if l == .Ruby { return "new" }
+    if t.owner == NONE { t.name.clone() } else { symbol_row(g, t.owner).name }
+}
+
+fn tr_bytes(c: Checkout, path: str, mut failed: Vec<str>) -> Vec<u8> needs { std.sys.Fs } {
+    let read = try read_file(c, path)
+    match move read {
+        .Ok(b) => b
+        .Err(_) => {
+            if !failed.contains(path) { failed.push(path.clone()) }
+            []
+        }
+    }
+}
+
+fn tr_wrong_counts(c: Checkout, g: Graph, files: [SourceFile], want: Certainty, mut failed: Vec<str>) -> Vec<TrRow> needs { std.sys.Fs } {
+    let out: Vec<TrRow> = []
+    let held: u32 = NONE
+    let src: Vec<u8> = []
+    for i in 0..edge_count(g) {
+        let e = edge_at(g, i)
+        if e.certainty != want || e.args == ANY_ARGS || !(e.kind is .Call | .Construct) { continue }
+        if !tr_is_callable(symbol_kind(g, e.target)) { continue }
+        let (from, to) = (symbol_file(g, e.source), symbol_file(g, e.target))
+        if from == NONE || to == NONE { continue }
+        let l = files[from.to_u64()].language
+        if loose_arity(l) || loose_arity(files[to.to_u64()].language) { continue }
+        let t = symbol_row(g, e.target)
+        if tr_fits(t.min_args, t.max_args, e.args) || tr_twin_fits(g, t, e.args) { continue }
+        let path = files[from.to_u64()].path.clone()
+        if held != from {
+            held = from
+            src = tr_bytes(c, path, mut failed)
+        }
+        let .Some((min, max, args)) = tr_proven_count(src, l, e, t, tr_maker_word(g, t, l)) else { continue }
+        out.push(TrRow {
+            rank: 0
+            path: path
+            line: e.line
+            text: "$path:${e.line} ${shown_name(t)} takes ${tr_takes(min, max)}, gets $args (defined at ${place(g, e.target)})${certainty_note(want, 1)}"
+            subject: shown_name(t)
+        })
+    }
+    out
+}
+
+fn tr_twin_fits(g: Graph, t: SymbolRow, args: u16) -> bool {
+    for id in symbols_named(g, t.qualified) {
+        if id == t.id || !tr_is_callable(symbol_kind(g, id)) { continue }
+        let other = symbol_row(g, id)
+        if other.qualified == t.qualified && tr_fits(other.min_args, other.max_args, args) { return true }
+    }
+    false
+}
+
+fn tr_on_disk(root: str, from: str, path: str) -> bool needs { std.sys.Fs } {
+    let folder = std.path.join(root, std.path.parent(from) ?? "")
+    let base = std.path.normalize(std.path.join(folder, path))
+    for end in ["", ".rb", ".ts", ".tsx", ".js", ".mjs", ".svelte", ".json", ".py", ".so", ".css"] {
+        if std.sys.Fs.exists("$base$end") ?? true { return true }
+    }
+    false
+}
+
+fn tr_missing(g: Graph, files: [SourceFile], root: str, mut members: Vec<TrRow>, mut imports: Vec<TrRow>) needs { std.sys.Fs } {
+    for l in loose_rows(g) {
+        let file = symbol_file(g, l.source)
+        if file == NONE { continue }
+        let path = files[file.to_u64()].path.clone()
+        if l.kind == .Import {
+            if !l.certain || tr_on_disk(root, path, l.name) { continue }
+            imports.push(TrRow { rank: 0, path: path, line: l.line, text: "$path:${l.line} imports ${l.name}, no such file", subject: "" })
+            continue
+        }
+        if l.container == NONE || !l.certain { continue }
+        let holder = symbol_row(g, l.container)
+        members.push(TrRow {
+            rank: 0
+            path: path
+            line: l.line
+            text: "$path:${l.line} ${shown_name(holder)} has no member ${l.name} (${kind_word(holder.kind)} at ${place(g, l.container)})"
+            subject: shown_name(holder)
+        })
+    }
+}
+
+fn tr_known_word(names: Map<Vec<u8>, u32>, word: [u8]) -> u32 {
+    if names.index_of_slice_opt(word) is .Some(at) { at.to_u32() } else { NONE }
+}
+
+fn tr_scan_words(src: [u8], names: Map<Vec<u8>, u32>) -> TrScan {
+    let out = TrScan { hits: [], heads: [], tails: [], failed: false }
+    let at: u64 = 0
+    while at < src.len() {
+        if !is_word_byte(src[at]) {
+            at += 1
+            continue
+        }
+        let from = at
+        while at < src.len() && is_word_byte(src[at]) { at += 1 }
+        let word = src[from..at]
+        if word.len() < 2 || word.len() > 96 { continue }
+        let known = tr_known_word(names, word)
+        if known != NONE { out.hits.push((known, from.to_u32())) }
+        if at < src.len() {
+            let b = src[at]
+            let hole = (b == '#' || b == '$') && at + 1 < src.len() && src[at + 1] == '{'
+            let dangling = word[word.len() - 1] == '_' && word[0] != '_' && (b == '{' || b == '%' || b == '"' || b == '\'' || b == '`' || b == '*' || b == '$')
+            if hole || dangling { out.heads.push(std.text.from_utf8_lossy(word)) }
+        }
+        if from > 0 && src[from - 1] == '}' && (word[0] == '_' || word.len() > 3) { out.tails.push(std.text.from_utf8_lossy(word)) }
+    }
+    out
+}
+
+fn tr_scan_file(c: Checkout, f: SourceFile, names: Map<Vec<u8>, u32>) -> TrScan needs { std.sys.Fs } {
+    if f.language == .Unknown || f.unreadable.len() > 0 || tr_is_history(f.path) { return TrScan { hits: [], heads: [], tails: [], failed: false } }
+    let read = try read_file(c, f.path)
+    match move read {
+        .Ok(src) => tr_scan_words(src, names)
+        .Err(_) => TrScan { hits: [], heads: [], tails: [], failed: true }
+    }
+}
+
+fn tr_bare(name: str) -> [u8] {
+    let b: [u8] = name
+    let end = b.len()
+    while end > 0 && !is_word_byte(b[end - 1]) { end -= 1 }
+    b[..end]
+}
+
+fn tr_outside_kin(g: Graph, owner: u32) -> bool {
+    let stack: Vec<u32> = [owner]
+    let seen: Set<u32> = Set.new()
+    while stack.len() > 0 {
+        let id = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if !seen.insert(id) { continue }
+        if seen.len() > 64 { return true }
+        let row = symbol_row(g, id)
+        for twin in symbols_named(g, row.qualified) {
+            if symbol_row(g, twin).qualified != row.qualified { continue }
+            for l in loose_from(g, twin) { if l.kind == .Inherit { return true } }
+            for e in edges_from(g, twin) { if e.kind == .Inherit { stack.push(e.target) } }
+        }
+    }
+    false
+}
+
+fn tr_line_start(src: [u8], at: u64) -> u64 {
+    let i = std.num.min(at, src.len())
+    while i > 0 && src[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+fn tr_indent(line: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line[n] == ' ' || line[n] == '\t') { n += 1 }
+    n
+}
+
+fn tr_is_inert(line: [u8]) -> bool {
+    let i: u64 = if line[0] == '#' { 2 } else { 1 }
+    let to = i
+    while to < line.len() && is_word_byte(line[to]) { to += 1 }
+    TR_INERT.contains(" ${std.text.from_utf8_lossy(line[i..to])} ")
+}
+
+fn tr_marked(src: [u8], start: u64) -> bool {
+    let at = tr_line_start(src, start)
+    let down = at
+    while down < src.len() {
+        let line = std.bytes.trim_ascii(src[down..std.bytes.find_byte(src, down, src.len(), '\n')])
+        if !line.starts_with(b"@") && !line.starts_with(b"#[") { break }
+        if !tr_is_inert(line) { return true }
+        let _ = std.bytes.next_line(src, mut down)
+    }
+    let steps: u64 = 0
+    while at > 0 && steps < 24 {
+        steps += 1
+        let from = tr_line_start(src, at - 1)
+        let line = std.bytes.trim_ascii(src[from..at - 1])
+        at = from
+        if line.starts_with(b"//") || line.starts_with(b"*") || line.starts_with(b"/*") { continue }
+        if line.starts_with(b"#[") || line.starts_with(b"@") {
+            if !tr_is_inert(line) { return true }
+            continue
+        }
+        if line.len() > 0 && (line.ends_with(b"]") || line.ends_with(b")")) && steps == 1 { return line.len() < 4 || line.starts_with(b")") }
+        return false
+    }
+    false
+}
+
+fn tr_header(src: [u8], start: u64) -> str {
+    let at = tr_line_start(src, start)
+    let depth = tr_indent(src[at..])
+    if depth == 0 { return "" }
+    while at > 0 {
+        let from = tr_line_start(src, at - 1)
+        let line = src[from..at - 1]
+        at = from
+        let lead = tr_indent(line)
+        if lead >= line.len() || lead >= depth { continue }
+        let b = line[lead]
+        if b == ')' || b == '}' || b == '{' || b == '#' || b == '/' || line[lead..].starts_with(b"where") { continue }
+        return std.text.from_utf8_lossy(line[lead..])
+    }
+    ""
+}
+
+fn tr_bound_elsewhere(l: Language, src: [u8], s: SymbolRow) -> bool {
+    let at = s.start_byte.to_u64()
+    if at > src.len() { return true }
+    if tr_marked(src, at) { return true }
+    if !(l is .Rust | .Blood) { return false }
+    let head = tr_header(src, at)
+    if head.len() == 0 { return false }
+    if l == .Rust { return (head.contains("impl") && head.contains(" for ")) || head.contains("trait ") || head.contains("extern ") || head.contains("macro_rules") }
+    head.contains("impl ") || head.contains("trait ") || head.contains("service ") || head.contains("layer ")
+}
+
+fn tr_uncalled(g: Graph, files: [SourceFile]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in 0..symbol_count(g) {
+        if !tr_is_callable(symbol_kind(g, id)) { continue }
+        let file = symbol_file(g, id)
+        if file == NONE { continue }
+        let f = files[file.to_u64()]
+        if !tr_is_code(f.language) { continue }
+        let reached = false
+        for e in edges_into(g, id) { if e.source != id { reached = true } }
+        if reached || tr_is_check(f.path) || tr_is_framed(f.path) || tr_has_part(f.path, TR_FOREIGN) || tr_is_history(f.path) { continue }
+        out.push(id)
+    }
+    out
+}
+
+fn tr_composed(name: str, heads: Set<str>, tails: Set<str>) -> bool {
+    for i in 2..name.len() {
+        if !name.is_char_boundary(i) { continue }
+        if heads.contains(name[0..i].clone()) || tails.contains(name[i..].clone()) { return true }
+    }
+    false
+}
+
+fn tr_skips(g: Graph, s: SymbolRow) -> bool {
+    let bare = std.text.from_utf8_lossy(tr_bare(s.name))
+    if bare.len() < 2 || TR_IMPLICIT.contains(" $bare ") || TR_WEB_API.contains(" $bare ") || bare.starts_with("__") || bare.starts_with("test") || bare.starts_with("bench_") { return true }
+    if s.owner == NONE { return false }
+    let up = symbol_kind(g, s.owner)
+    if up is .Constant | .Variable | .Field | .Interface | .Trait { return true }
+    if up == .File { return false }
+    let owner = symbol_row(g, s.owner)
+    if up == .Module && (owner.name == "tests" || owner.name == "test") { return true }
+    tr_outside_kin(g, s.owner)
+}
+
+fn tr_idle(c: Checkout, g: Graph, files: [SourceFile], mut own: Vec<TrRow>, mut shared: Vec<TrRow>, mut failed: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let names: Map<Vec<u8>, u32> = Map.new()
+    let rows: Vec<SymbolRow> = []
+    for id in tr_uncalled(g, files) {
+        let s = symbol_row(g, id)
+        if tr_skips(g, s) { continue }
+        let _ = names.ensure(tr_bare(s.name).to_vec(), 0)
+        rows.push(s)
+    }
+    if rows.len() == 0 { return }
+    let scans = std.tasks.par_map_dynamic(files, 8, { f => tr_scan_file(c, f, names) })
+    let heads: Set<str> = Set.new()
+    let tails: Set<str> = Set.new()
+    let places: Vec<Vec<(u32, u32)>> = [[] for _ in 0..names.len()]
+    for f in 0..scans.len() {
+        for h in scans[f].heads { let _ = heads.insert(h.clone()) }
+        for t in scans[f].tails { let _ = tails.insert(t.clone()) }
+        for (name, at) in scans[f].hits { places[name.to_u64()].push((f.to_u32(), at)) }
+        if scans[f].failed { failed.push(files[f].path.clone()) }
+    }
+    let held: u32 = NONE
+    let src: Vec<u8> = []
+    for s in rows {
+        let bare = tr_bare(s.name)
+        let elsewhere = false
+        for (file, at) in places[tr_known_word(names, bare).to_u64()] {
+            if file != s.file || at < s.start_byte || at >= s.end_byte { elsewhere = true }
+        }
+        if elsewhere || tr_composed(std.text.from_utf8_lossy(bare), heads, tails) { continue }
+        let f = files[s.file.to_u64()]
+        if held != s.file {
+            held = s.file
+            src = tr_bytes(c, f.path, mut failed)
+        }
+        if src.len() == 0 || tr_bound_elsewhere(f.language, src, s) { continue }
+        let row = TrRow {
+            rank: 0
+            path: f.path.clone()
+            line: s.start_line
+            text: "${place(g, s.id)} ${kind_word(s.kind)} ${shown_name(s)}"
+            subject: shown_name(s)
+        }
+        if s.exported { shared.push(row) } else { own.push(row) }
+    }
+}
+
+fn tr_break(s: Session, asked: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } {
+    let limit = list_limit(asked)
+    let exported = has_switch(asked, "exported")
+    let failed: Vec<str> = []
+    let g: view Graph = s.graph
+    let files = [file_row(g, i) for i in 0..file_count(g)]
+    let a = answer_new()
+    let members: Vec<TrRow> = []
+    let imports: Vec<TrRow> = []
+    tr_missing(g, files, s.checkout.root, mut members, mut imports)
+    let counts = tr_wrong_counts(s.checkout, g, files, .Proven, mut failed)
+    let own: Vec<TrRow> = []
+    let shared: Vec<TrRow> = []
+    tr_idle(s.checkout, g, files, mut own, mut shared, mut failed)
+    let maybe: Vec<TrRow> = if has_switch(asked, "possible") { tr_wrong_counts(s.checkout, g, files, .Inferred, mut failed) } else { [] }
+    if members.len() + counts.len() + imports.len() == 0 {
+        a.lines.push("nothing is provably broken in ${files.len()} files with ${symbol_count(g)} symbols and ${edge_count(g)} references")
+        if own.len() + maybe.len() + (if exported { shared.len() } else { 0 }) == 0 { a.status = 1 }
+    }
+    let subject = tr_first(members)
+    if subject.len() == 0 { subject = tr_first(counts) }
+    if subject.len() == 0 && imports.len() > 0 {
+        a.next = "veins outline ${shell_word(tr_sorted(imports.clone())[0].path)}"
+    } else {
+        if subject.len() == 0 { subject = tr_first(maybe) }
+        if subject.len() == 0 { subject = tr_first(own) }
+        if subject.len() == 0 && exported { subject = tr_first(shared) }
+        a.next = if subject.len() > 0 { "veins find ${shell_word(subject)}" } else if shared.len() > 0 { "veins break --exported" } else { "" }
+    }
+    tr_put(mut a, "no such member", move members, limit)
+    tr_put(mut a, "wrong number of arguments", move counts, limit)
+    tr_put(mut a, "no such file", move imports, limit)
+    tr_put(mut a, "possible", move maybe, limit)
+    tr_put(mut a, "nothing calls", move own, limit)
+    if exported {
+        tr_put(mut a, "nothing here calls, but code outside could", move shared, limit)
+    } else if shared.len() > 0 {
+        a.lines.push("nothing here calls, but code outside could: ${shared.len()}, list them with --exported")
+    }
+    let cut = [i.to_u32() for i in 0..files.len() if files[i].unreadable.len() > 0 && tr_is_code(language_of(files[i].path, "")) && !tr_has_part(files[i].path, TR_FOREIGN)]
+    put_unread(mut a, g, cut)
+    tr_put_failed(mut a, s.unread)
+    tr_put_failed(mut a, failed)
+    a
+}
+
+fn tr_put_failed(mut a: Answer, paths: [str]) {
+    for i in 0..std.num.min(paths.len(), 5) { a.lines.push("not read: ${paths[i]} (not readable)") }
+    if paths.len() > 5 { a.lines.push("not read: ${paths.len() - 5} more files") }
+}
+
+pub fn cmd_break(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, TreeSitter, std.sys.Clock } fails { Refusal } {
+    let a = read_args(args, ["possible", "exported"], ["limit"])
+    if a.wrong.len() > 0 || a.words.len() > 0 { return usage("break [--possible] [--exported] [--limit N]") }
+    let s = open_session(find_checkout(start)?)?
+    let out = tr_break(s, a)
+    close_session(move s)
+    out
+}

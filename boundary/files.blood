@@ -1,0 +1,803 @@
+namespace veins
+
+const CO_HEAD_BYTES: u64 = 8192
+const CO_CODE_LIMIT: u64 = 4194304
+const CO_DOCUMENT_LIMIT: u64 = 52428800
+const CO_READ_LIMIT: u64 = 1073741824
+const CO_SECOND_NS: i64 = 1000000000
+const CO_DENIED: str = "not readable"
+
+const TREE_SETTLED: u8 = 1
+const TREE_TRACKED: u8 = 2
+const TREE_WALKED: u8 = 4
+const TREE_HAS_ID: u8 = 8
+const TREE_UNREAD: u8 = 16
+const TREE_IS_LINK: u8 = 32
+const TREE_SHUT: u8 = 64
+
+const TREE_RULES: u8 = 1
+const TREE_HEAD: u8 = 2
+const TREE_ABSENT: u8 = 3
+
+const TR_DEPTH: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum TreeFate {
+    Same
+    Changed
+    Added
+    Gone
+}
+
+pub struct TreeRow {
+    file: SourceFile
+    ctime_ns: i64
+    marks: u8
+    fate: TreeFate
+}
+
+pub struct TreeFolder {
+    path: str
+    stat: TreeStat
+    sum: u64
+    marks: u8
+}
+
+pub struct TreeWatch {
+    path: str
+    kind: u8
+    stat: TreeStat
+    sum: u64
+}
+
+pub struct Sweep {
+    rows: Vec<TreeRow>
+    folders: Vec<TreeFolder>
+    watches: Vec<TreeWatch>
+    unread: Vec<str>
+    index: TreeStat
+    index_sum: u64
+    at_ns: i64
+}
+
+struct CoSeen {
+    path: str
+    entry: u32
+    old: u32
+    tracked: bool
+    walked: bool
+}
+
+struct CoTracked {
+    seen: Vec<CoSeen>
+    unread: Vec<str>
+    index: git.index.Index
+    stat: TreeStat
+    sum: u64
+    broken: bool
+}
+
+struct TrJudged {
+    oid: str
+    language: Language
+    why: str
+    denied: bool
+    gone: bool
+}
+
+struct TrFrame {
+    folders: Vec<str>
+    mark: (u64, u64)
+    floor: u64
+    repo: bool
+}
+
+struct TrWalk {
+    root: str
+    root_fd: i32
+    always: bool
+    repo: bool
+    rules: walk.Ignore
+    room: Vec<u8>
+    files: Vec<str>
+    folders: Vec<TreeFolder>
+    watches: Vec<TreeWatch>
+    unread: Vec<str>
+    stack: Vec<TrFrame>
+}
+
+pub fn blob_id(bytes: [u8]) -> str { git.Oid.hash_object(.Sha1, .Blob, bytes).to_hex() }
+
+fn co_by_extension(ext: str) -> Language {
+    match ext {
+        "rb" | "rake" | "gemspec" | "ru" | "jbuilder" | "podspec" | "thor" | "builder" | "rbi" => .Ruby
+        "rs" => .Rust
+        "ts" | "mts" | "cts" => .TypeScript
+        "tsx" => .Tsx
+        "js" | "mjs" | "cjs" | "jsx" => .JavaScript
+        "svelte" => .Svelte
+        "py" | "pyi" | "pyw" => .Python
+        "cs" | "csx" => .CSharp
+        "php" | "phtml" | "php8" => .Php
+        "kt" | "kts" => .Kotlin
+        "swift" => .Swift
+        "lua" => .Lua
+        "bzl" | "bazel" | "star" | "sky" => .Starlark
+        "sh" | "bash" | "zsh" | "ksh" | "bats" => .Bash
+        "blood" => .Blood
+        "c" | "h" => .C
+        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp" | "cppm" | "ixx" => .Cpp
+        "go" => .Go
+        "java" => .Java
+        "css" => .Css
+        "html" | "htm" | "xhtml" => .Html
+        "yml" | "yaml" => .Yaml
+        "toml" => .Toml
+        "json" | "jsonc" | "webmanifest" => .Json
+        "md" | "markdown" | "mdown" | "mdx" => .Markdown
+        "txt" | "text" | "rst" | "adoc" | "org" | "tex" | "csv" | "tsv" | "sql" | "graphql" | "proto" => .Text
+        "erb" | "haml" | "slim" | "scss" | "sass" | "less" | "vue" | "xml" | "xsd" | "ini" | "cfg" | "conf" => .Text
+        "properties" | "service" | "timer" | "socket" | "desktop" | "mk" | "cmake" | "gradle" | "fish" | "ps1" => .Text
+        "bat" | "cmd" | "m" | "mm" => .Text
+        "pl" | "pm" | "r" | "ex" | "exs" | "erl" | "hs" | "ml" | "mli" => .Text
+        "scala" | "clj" | "dart" | "zig" | "nim" | "vim" | "el" | "lisp" | "scm" | "awk" | "sed" => .Text
+        "patch" | "diff" | "example" | "sample" => .Text
+        "docx" | "docm" => .Docx
+        "pptx" | "pptm" => .Pptx
+        "xlsx" | "xlsm" => .Xlsx
+        "pdf" => .Pdf
+        "ipynb" => .Notebook
+        _ => .Unknown
+    }
+}
+
+fn co_by_name(name: str) -> Language {
+    match name {
+        "BUILD" | "WORKSPACE" => .Starlark
+        "Rakefile" | "Gemfile" | "Guardfile" | "Capfile" | "Vagrantfile" | "Podfile" | "Brewfile" => .Ruby
+        "Thorfile" | "Steepfile" | "Fastfile" | "Appraisals" | "Berksfile" | ".irbrc" | ".pryrc" => .Ruby
+        ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zshenv" | ".envrc" | "PKGBUILD" => .Bash
+        "Makefile" | "makefile" | "GNUmakefile" | "Justfile" | "justfile" | "Dockerfile" | "Containerfile" => .Text
+        "Procfile" | "Caddyfile" | "Jenkinsfile" | "CODEOWNERS" | "LICENSE" | "LICENCE" | "COPYING" => .Text
+        "NOTICE" | "README" | "CHANGELOG" | "CHANGES" | "AUTHORS" | "CONTRIBUTING" | "INSTALL" | "TODO" => .Text
+        "VERSION" | "NEWS" | "HISTORY" | "MAINTAINERS" => .Text
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".editorconfig" | ".dockerignore" => .Text
+        _ => .Unknown
+    }
+}
+
+fn co_is_lock(name: str) -> bool {
+    if name.ends_with(".lock") || name.ends_with(".lockb") { return true }
+    match name {
+        "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "go.sum" | "Package.resolved" => true
+        _ => false
+    }
+}
+
+fn co_is_minified_name(name: str) -> bool {
+    name.ends_with(".min.js") || name.ends_with(".min.mjs") || name.ends_with(".min.css")
+}
+
+fn co_name_of(path: str) -> str {
+    let cut = std.bytes.rfind_byte(path, '/')
+    match cut {
+        .Some(at) => path[at + 1..].clone()
+        .None => path.clone()
+    }
+}
+
+fn co_extension(name: str) -> str {
+    let .Some(at) = std.bytes.rfind_byte(name, '.') else { return "" }
+    if at == 0 || at + 1 == name.len() || name.len() - at > 16 { return "" }
+    std.text.ascii_lower_str(name[at + 1..].clone())
+}
+
+pub fn is_session_log(path: str) -> bool {
+    path.starts_with(".tellem/") || path.starts_with(".specstory/") || path.contains("/.tellem/") || path.contains("/.specstory/")
+}
+
+fn co_by_path(path: str) -> Language {
+    if is_session_log(path) { return .Unknown }
+    let name = co_name_of(path)
+    if co_is_lock(name) || co_is_minified_name(name) { return .Unknown }
+    let named = co_by_name(name)
+    if named != .Unknown { return named }
+    let ext = co_extension(name)
+    if ext.len() == 0 { return .Unknown }
+    co_by_extension(ext)
+}
+
+fn co_token(line: [u8], mut at: u64) -> [u8] {
+    while at < line.len() && (line[at] == ' ' || line[at] == '\t') { at += 1 }
+    let from = at
+    while at < line.len() && line[at] != ' ' && line[at] != '\t' && line[at] != '\r' { at += 1 }
+    line[from..at]
+}
+
+fn co_program(token: [u8]) -> str {
+    let from: u64 = 0
+    if std.bytes.rfind_byte(token, '/') is .Some(at) { from = at + 1 }
+    let to = token.len()
+    while to > from && ((token[to - 1] >= '0' && token[to - 1] <= '9') || token[to - 1] == '.') { to -= 1 }
+    std.text.from_utf8_lossy(token[from..to])
+}
+
+fn co_by_shebang(head: [u8]) -> Language {
+    if head.len() < 3 || head[0] != '#' || head[1] != '!' { return .Unknown }
+    let line = head[2..std.bytes.find_byte(head, 0, head.len(), '\n')]
+    let at: u64 = 0
+    let program = co_program(co_token(line, mut at))
+    while program == "env" || program.starts_with("-") || program.contains("=") {
+        let next = co_token(line, mut at)
+        if next.len() == 0 { return .Unknown }
+        program = co_program(next)
+    }
+    match program {
+        "ruby" | "jruby" | "rake" => .Ruby
+        "python" | "pypy" => .Python
+        "bash" | "sh" | "dash" | "zsh" | "ksh" | "bats" => .Bash
+        "node" | "nodejs" => .JavaScript
+        "bun" | "deno" | "tsx" | "ts-node" => .TypeScript
+        "blood" => .Blood
+        _ => .Unknown
+    }
+}
+
+fn co_is_document(l: Language) -> bool { l is .Docx | .Pptx | .Xlsx | .Pdf | .Notebook }
+
+fn co_can_minify(l: Language) -> bool { l is .JavaScript | .TypeScript | .Css | .Json | .Html }
+
+fn co_judge(path: str, head: [u8]) -> (Language, str) {
+    let name = co_name_of(path)
+    if co_is_lock(name) || co_is_minified_name(name) || is_session_log(path) { return (.Unknown, "") }
+    let language = co_by_path(path)
+    if language is .Docx | .Pptx | .Xlsx | .Pdf { return (language, "") }
+    if language == .Unknown && co_extension(name).len() == 0 { language = co_by_shebang(head) }
+    if language == .Unknown { return (language, "") }
+    if std.bytes.find_byte(head, 0, head.len(), 0) < head.len() { return (.Unknown, "binary") }
+    if co_can_minify(language) && head.len() >= 2000 && head.len() / (std.bytes.count_byte(head, '\n') + 1) > 500 {
+        return (.Unknown, "minified")
+    }
+    (language, "")
+}
+
+pub fn language_of(path: str, head: [u8]) -> Language { co_judge(path, head).0 }
+
+fn co_real_path(c: Checkout, path: str) -> str fails { Refusal } {
+    if !co_inside(path) { fail .NotFound }
+    "${c.root}/$path"
+}
+
+pub fn read_file(c: Checkout, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    let full = co_real_path(c, path)?
+    let st = std.sys.Fs.stat(full) catch { std.sys.IoError { kind, .. } => fail co_io(kind) }
+    if st.kind is .Symlink {
+        let target = std.sys.Fs.read_link(full) catch { std.sys.IoError { kind, .. } => fail co_io(kind) }
+        return std.bytes.of_str(target)
+    }
+    if !(st.kind is .File) { fail .NotReadable }
+    if st.len > CO_READ_LIMIT { fail .TooLarge }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(full, CO_READ_LIMIT) catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+    }
+    data.into_vec()
+}
+
+fn co_read_head(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(CO_HEAD_BYTES)
+    let _ = std.sys.Fs.read_at(fd, 0, CO_HEAD_BYTES, mut out)?
+    out
+}
+
+fn co_index(path: str) -> git.index.Index needs { std.sys.Fs } fails { Refusal } {
+    try { git.index.parse_with(std.sys.Fs.read(path)?, git.index.Options.all_with_oids())? } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        _ => fail .BadGit
+    }
+}
+
+fn co_index_path(c: Checkout) -> str { std.path.join(c.git_dir, "index") }
+
+fn co_look_followed(path: str) -> TreeStat needs { TreeKernel } {
+    match tr_look_at(std.os.AT_FDCWD, tr_cstr(path), TR_FOLLOWED) {
+        .Seen(st) => st
+        .Missing | .Denied => tree_no_stat()
+    }
+}
+
+fn co_untracked() -> CoTracked {
+    CoTracked { seen: [], unread: [], index: git.index.Index.empty(), stat: tree_no_stat(), sum: 0, broken: false }
+}
+
+fn co_tracked(c: Checkout) -> CoTracked needs { std.sys.Fs, TreeKernel } {
+    let out = co_untracked()
+    if c.git_dir.len() == 0 { return out }
+    let path = co_index_path(c)
+    out.stat = co_look_followed(path)
+    match move (try co_index(path)) {
+        .Ok(found) => out.index = found
+        .Err(why) => {
+            if why != .NotFound {
+                out.unread.push(path)
+                out.broken = true
+            }
+            return out
+        }
+    }
+    out.seen.reserve(out.index.len())
+    for i in 0..out.index.len() {
+        let .Some(e) = out.index.entry(i) else { continue }
+        if (e.mode & 0xF000) == git.index.MODE_GITLINK { continue }
+        let name = std.bytes.to_str(e.path(out.index)) catch {
+            std.Malformed { .. } => {
+                out.unread.push(std.text.from_utf8_lossy(e.path(out.index)))
+                continue
+            }
+        }
+        if !co_inside(name) {
+            out.unread.push(name)
+            continue
+        }
+        if out.seen.len() > 0 && out.seen[out.seen.len() - 1].path == name { continue }
+        out.seen.push(CoSeen { path: name, entry: i.to_u32(), old: NONE, tracked: true, walked: false })
+    }
+    if !out.index.is_sorted() { out.seen.sort_by { a, b => a.path.cmp(b.path) } }
+    for s in out.seen { out.sum = std.hash.xxh64(s.path, out.sum.wrapping_add(1)) }
+    out
+}
+
+fn co_index_oid(t: CoTracked, entry: u32, st: TreeStat) -> str {
+    if entry == NONE || st.size == 0 || std.num.max(st.mtime_ns, st.ctime_ns) >= t.stat.mtime_ns { return "" }
+    let i = entry.to_u64()
+    let .Some(e) = t.index.entry(i) else { return "" }
+    if !e.stage0() || e.intent_to_add() || e.size != st.size.to_u32() { return "" }
+    if e.mtime_s.to_i64() * CO_SECOND_NS + (t.index.entry_mtime_ns(i) ?? 0).to_i64() != st.mtime_ns { return "" }
+    let whole = std.sys.Stat {
+        kind: .File
+        len: st.size
+        modified: std.time.Timestamp { ns: st.mtime_ns }
+        inode: st.inode
+        changed: std.time.Timestamp { ns: st.ctime_ns }
+    }
+    if !git.internal.index_stat_matches(t.index, i, whole) { return "" }
+    let oid = match t.index.entry_oid(i) {
+        .Some(o) => o.to_hex()
+        .None => ""
+    }
+    if oid.len() == 40 { oid } else { "" }
+}
+
+pub fn tree_settled(st: TreeStat, now_ns: i64) -> bool {
+    std.num.max(st.mtime_ns, st.ctime_ns) < now_ns - CO_SECOND_NS
+}
+
+fn tr_join(folder: str, name: str) -> str { if folder.len() == 0 { name.clone() } else { "$folder/$name" } }
+
+fn tr_folder_of(path: str) -> str {
+    match std.bytes.rfind_byte(path, '/') {
+        .Some(at) => path[0..at].clone()
+        .None => ""
+    }
+}
+
+fn tr_is_quiet(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .NotFound | .NotDir | .IsDir | .Denied | .NotPermitted => true
+        .Other { code } => code == std.os.ELOOP
+        _ => false
+    }
+}
+
+fn tr_read_rules(path: str) -> (TreeWatch, Option<std.bytes.Bytes>) needs { std.sys.Fs, TreeKernel } {
+    let out = TreeWatch { path: path.clone(), kind: TREE_RULES, stat: co_look_followed(path), sum: 0 }
+    match move walk.read_ignore_file_fs(path) {
+        .Ok { data } => {
+            out.sum = std.hash.xxh64(data, 1)
+            (out, .Some(data))
+        }
+        .Skipped => (out, .None)
+        .Io { kind } => {
+            if !tr_is_quiet(kind) { out.sum = 2 }
+            (out, .None)
+        }
+    }
+}
+
+fn tr_load_rules(mut w: TrWalk, folder: str, path: str, tier: walk.Tier) needs { std.sys.Fs, TreeKernel } {
+    let (watch, data) = tr_read_rules(path)
+    if watch.sum == 2 { w.unread.push(std.text.strip_prefix(path, "${w.root}/") ?? path.clone()) }
+    w.watches.push(watch)
+    if data is .Some(bytes) { w.rules.add_bytes_tiered_raw(folder, .UnderRoot, bytes, tier) }
+}
+
+fn tr_git_kind(kind: u8) -> std.sys.FileKind {
+    if kind == TREE_FOLDER { .Dir } else if kind == TREE_LINK { .Symlink } else { .File }
+}
+
+fn tr_load_folder_rules(mut w: TrWalk, rel: str, git: u8, rules: bool) needs { std.sys.Fs, TreeKernel } {
+    let full = if rel.len() == 0 { w.root.clone() } else { "${w.root}/$rel" }
+    if git != TREE_NOTHING && git != TREE_OTHER {
+        w.repo = true
+        if rel.len() > 0 { let _ = w.rules.enter_repo() }
+        if walk.git_exclude_path(full, tr_git_kind(git)) is .Some(p) {
+            tr_load_rules(mut w, rel, std.text.from_utf8_lossy(p), .Exclude)
+        }
+    }
+    if rules && (w.repo || w.always) { tr_load_rules(mut w, rel, "$full/.gitignore", .Gitignore) }
+}
+
+fn tr_is_shut(mut w: TrWalk, rel: str, git: u8) -> bool needs { TreeKernel } {
+    if rel.len() == 0 || git == TREE_NOTHING { return false }
+    if git != TREE_FOLDER { return true }
+    let head = "$rel/.git/HEAD"
+    let there = !(tr_look(w.root_fd, head) is .Missing | .Denied)
+    w.watches.push(TreeWatch { path: head, kind: TREE_HEAD, stat: tree_no_stat(), sum: if there { 1 } else { 0 } })
+    there
+}
+
+fn tr_push_names(mut w: TrWalk, rel: str, l: TrListing) -> Vec<str> {
+    let folders: Vec<str> = []
+    let ruled = w.rules.has_any_rules()
+    for n in l.names {
+        if n.kind == TREE_OTHER { continue }
+        let raw = l.slab.view_of()[n.from.to_u64()..n.from.to_u64() + n.len.to_u64()]
+        let name = std.bytes.to_str(raw) catch { std.Malformed { .. } => continue }
+        let path = tr_join(rel, name)
+        let kind: walk.EntryKind = if n.kind == TREE_FOLDER { .Dir } else { .File }
+        if ruled && w.rules.ignored_bytes(path, kind) { continue }
+        if n.kind == TREE_FOLDER { folders.push(path) } else { w.files.push(path) }
+    }
+    folders
+}
+
+fn tr_enter(mut w: TrWalk, rel: str) needs { std.sys.Fs, TreeKernel } {
+    let row = TreeFolder { path: rel.clone(), stat: tree_no_stat(), sum: 0, marks: TREE_WALKED }
+    let fd = tr_open_list(w.root_fd, rel) catch {
+        std.os.Errno { .. } => {
+            if tr_look(w.root_fd, if rel.len() == 0 { "." } else { rel }) is .Seen(st) { row.stat = st }
+            row.marks |= TREE_UNREAD
+            w.unread.push(if rel.len() == 0 { w.root.clone() } else { rel.clone() })
+            w.folders.push(row)
+            return
+        }
+    }
+    if tr_look_itself(fd) is .Seen(st) { row.stat = st }
+    let listed = try tr_list(fd, mut w.room)
+    tr_shut(fd)
+    match move listed {
+        .Ok(l) => {
+            row.sum = l.sum
+            if tr_is_shut(mut w, rel, l.git) {
+                row.marks |= TREE_SHUT
+                w.folders.push(row)
+                return
+            }
+            w.folders.push(row)
+            let mark = w.rules.mark()
+            let floor = w.rules.peek_repo()
+            let repo = w.repo
+            tr_load_folder_rules(mut w, rel, l.git, l.rules)
+            let folders = tr_push_names(mut w, rel, l)
+            w.stack.push(TrFrame { folders: folders, mark: mark, floor: floor, repo: repo })
+        }
+        .Err(_) => {
+            row.marks |= TREE_UNREAD
+            w.unread.push(rel.clone())
+            w.folders.push(row)
+        }
+    }
+}
+
+fn tr_run_walk(mut w: TrWalk, from: str) needs { std.sys.Fs, TreeKernel } {
+    tr_enter(mut w, from)
+    while w.stack.len() > 0 {
+        let top = w.stack.len() - 1
+        if w.stack[top].folders.len() == 0 {
+            let f = w.stack.pop() catch { NotFound { .. } => return }
+            w.repo = f.repo
+            w.rules.rewind(f.mark)
+            w.rules.restore_repo(f.floor)
+            continue
+        }
+        let next = w.stack[top].folders.pop() catch { NotFound { .. } => return }
+        if top + 1 >= TR_DEPTH {
+            w.unread.push(next)
+            continue
+        }
+        tr_enter(mut w, next)
+    }
+}
+
+fn tr_walk_new(c: Checkout, root_fd: i32) -> TrWalk {
+    TrWalk {
+        root: c.root.clone()
+        root_fd: root_fd
+        always: c.git_dir.len() == 0
+        repo: false
+        rules: walk.Ignore.empty()
+        room: []
+        files: []
+        folders: []
+        watches: []
+        unread: []
+        stack: []
+    }
+}
+
+fn co_join(move tracked: Vec<CoSeen>, move walked: Vec<str>, previous: [TreeRow]) -> Vec<CoSeen> {
+    let out: Vec<CoSeen> = Vec.with_capacity(tracked.len() + walked.len() / 8)
+    let at: u64 = 0
+    for s in move tracked {
+        while at < walked.len() && walked[at] < s.path {
+            out.push(CoSeen { path: std.mem.take(mut walked[at]), entry: NONE, old: NONE, tracked: false, walked: true })
+            at += 1
+        }
+        if at < walked.len() && walked[at] == s.path {
+            s.walked = true
+            at += 1
+        }
+        out.push(s)
+    }
+    while at < walked.len() {
+        out.push(CoSeen { path: std.mem.take(mut walked[at]), entry: NONE, old: NONE, tracked: false, walked: true })
+        at += 1
+    }
+    let k: u64 = 0
+    for s in mut out {
+        while k < previous.len() && previous[k].file.path < s.path { k += 1 }
+        if k < previous.len() && previous[k].file.path == s.path { s.old = k.to_u32() }
+    }
+    out
+}
+
+fn co_row(path: str, oid: str, st: TreeStat, language: Language, unreadable: str) -> SourceFile {
+    SourceFile {
+        path: path.clone()
+        oid: oid.clone()
+        size: st.size
+        mtime_ns: st.mtime_ns
+        inode: st.inode
+        language: language
+        lines: 0
+        first_symbol: 0
+        symbol_count: 0
+        unreadable: unreadable.clone()
+    }
+}
+
+fn tr_judged(oid: str, language: Language, why: str) -> TrJudged {
+    TrJudged { oid: oid.clone(), language: language, why: why.clone(), denied: false, gone: false }
+}
+
+fn tr_failed(kind: std.sys.IoKind, likely: Language) -> TrJudged {
+    if kind is .NotFound | .NotDir { return TrJudged { oid: "", language: .Unknown, why: "", denied: false, gone: true } }
+    TrJudged { oid: "", language: likely, why: CO_DENIED, denied: true, gone: false }
+}
+
+fn tr_whole(full: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded_nofollow(full, limit)?
+}
+
+fn tr_unknown(full: str, st: TreeStat, oid: str, why: str, whole: bool) -> TrJudged needs { std.sys.Fs } {
+    if !whole || oid.len() > 0 || st.size > CO_DOCUMENT_LIMIT { return tr_judged(oid, .Unknown, why) }
+    let src = tr_whole(full, CO_DOCUMENT_LIMIT) catch { std.sys.IoError { kind, .. } => return tr_failed(kind, .Unknown) }
+    tr_judged(blob_id(src), .Unknown, why)
+}
+
+priv fn tr_judge(root: str, path: str, st: TreeStat, oid: str, whole: bool, verify: bool) -> TrJudged needs { std.sys.Fs } {
+    let full = "$root/$path"
+    if st.kind == TREE_LINK {
+        let target = std.sys.Fs.read_link(full) catch { std.sys.IoError { kind, .. } => return tr_failed(kind, .Unknown) }
+        return tr_judged(blob_id(target), .Unknown, "")
+    }
+    if is_session_log(path) { return tr_judged(oid, .Unknown, "") }
+    let likely = co_by_path(path)
+    let limit = if co_is_document(likely) { CO_DOCUMENT_LIMIT } else { CO_CODE_LIMIT }
+    if st.size > limit {
+        let why = if likely == .Unknown {
+            ""
+        } else if co_is_document(likely) {
+            "over 50 MB"
+        } else {
+            "over 4 MB"
+        }
+        return tr_unknown(full, st, oid, why, verify)
+    }
+    if likely == .Unknown && co_extension(co_name_of(path)).len() > 0 { return tr_unknown(full, st, oid, "", verify) }
+    if whole && oid.len() == 0 {
+        let src = tr_whole(full, CO_DOCUMENT_LIMIT) catch { std.sys.IoError { kind, .. } => return tr_failed(kind, likely) }
+        let (language, why) = co_judge(path, src.view_of()[0..std.num.min(src.len(), CO_HEAD_BYTES)])
+        return tr_judged(if language != .Unknown || verify { blob_id(src) } else { "" }, language, why)
+    }
+    let head = co_read_head(full) catch { std.sys.IoError { kind, .. } => return tr_failed(kind, likely) }
+    let (language, why) = co_judge(path, head)
+    if language == .Unknown { return tr_unknown(full, st, oid, why, verify) }
+    tr_judged(oid, language, why)
+}
+
+fn tr_same(old: TreeRow, now: TrJudged) -> bool {
+    let was_denied = (old.marks & TREE_UNREAD) != 0
+    if was_denied || now.denied { return was_denied && now.denied }
+    if old.file.language != now.language { return false }
+    if now.language != .Unknown { return old.file.oid == now.oid }
+    if is_session_log(old.file.path) { return true }
+    old.file.unreadable == now.why && old.file.oid == now.oid
+}
+
+priv fn tr_marks(st: TreeStat, s: CoSeen, now_ns: i64) -> u8 {
+    let out: u8 = 0
+    if tree_settled(st, now_ns) { out |= TREE_SETTLED }
+    if s.tracked { out |= TREE_TRACKED }
+    if s.walked { out |= TREE_WALKED }
+    if st.kind == TREE_LINK { out |= TREE_IS_LINK }
+    out
+}
+
+fn tr_gone(path: str, denied: bool) -> TreeRow {
+    TreeRow {
+        file: co_row(path, "", tree_no_stat(), .Unknown, "")
+        ctime_ns: 0
+        marks: if denied { TREE_UNREAD } else { 0 }
+        fate: .Gone
+    }
+}
+
+fn tr_has_stat(old: TreeRow, st: TreeStat) -> bool {
+    old.file.size == st.size && old.file.mtime_ns == st.mtime_ns && old.ctime_ns == st.ctime_ns && old.file.inode == st.inode
+        && ((old.marks & TREE_IS_LINK) != 0) == (st.kind == TREE_LINK)
+}
+
+fn tr_probe(root: str, root_fd: i32, s: CoSeen, t: CoTracked, old: Option<view TreeRow>, again: bool, now_ns: i64) -> TreeRow needs { std.sys.Fs, TreeKernel } {
+    let st = match tr_look(root_fd, s.path) {
+        .Seen(x) => x
+        .Missing => return tr_gone(s.path, false)
+        .Denied => return tr_gone(s.path, true)
+    }
+    if st.kind != TREE_FILE && st.kind != TREE_LINK { return tr_gone(s.path, false) }
+    let marks = tr_marks(st, s, now_ns)
+    let verify = false
+    if old is .Some(o) {
+        let known = o.file.language != .Unknown || ((o.marks & TREE_TRACKED) != 0) == s.tracked
+        if known && tr_has_stat(o, st) && (o.marks & (TREE_SETTLED | TREE_UNREAD)) == TREE_SETTLED {
+            return TreeRow { file: o.file.clone(), ctime_ns: st.ctime_ns, marks: marks | TREE_SETTLED, fate: .Same }
+        }
+        verify = s.tracked && o.file.oid.len() > 0
+    }
+    let oid = co_index_oid(t, s.entry, st)
+    if oid.len() == 0 && st.size == 0 { oid = blob_id([]) }
+    let now = tr_judge(root, s.path, st, oid, again, verify)
+    if now.gone { return tr_gone(s.path, false) }
+    let out = TreeRow {
+        file: co_row(s.path, now.oid, st, now.language, now.why)
+        ctime_ns: st.ctime_ns
+        marks: if now.denied { marks | TREE_UNREAD } else { marks }
+        fate: .Added
+    }
+    if old is .Some(o) {
+        if tr_same(o, now) {
+            out.fate = .Same
+            out.file.unreadable = o.file.unreadable.clone()
+            out.file.language = o.file.language
+        } else {
+            out.fate = .Changed
+        }
+    }
+    out
+}
+
+pub fn tree_folder_at(folders: [TreeFolder], path: str) -> u32 {
+    let low: u64 = 0
+    let high = folders.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match folders[middle].path.cmp(path) {
+            .Less => low = middle + 1
+            .Equal => return middle.to_u32()
+            .Greater => high = middle
+        }
+    }
+    NONE
+}
+
+fn tr_mark_above(mut folders: Vec<TreeFolder>, path: str) {
+    let at = path.clone()
+    while at.len() > 0 {
+        at = tr_folder_of(at)
+        let i = tree_folder_at(folders, at)
+        if i != NONE { folders[i.to_u64()].marks |= TREE_UNREAD }
+    }
+}
+
+fn tr_absent(path: str) -> TreeWatch { TreeWatch { path: path.clone(), kind: TREE_ABSENT, stat: tree_no_stat(), sum: 0 } }
+
+pub fn no_sweep() -> Sweep {
+    Sweep { rows: [], folders: [], watches: [], unread: [], index: tree_no_stat(), index_sum: 0, at_ns: 0 }
+}
+
+pub fn sweep(c: Checkout, previous: [TreeRow], now_ns: i64) -> Sweep needs { std.sys.Fs, std.tasks.Tasks, TreeKernel } fails { Refusal } {
+    let root = std.sys.Fs.stat(c.root) catch { std.sys.IoError { kind, .. } => fail co_io(kind) }
+    if !(root.kind is .Dir) { fail .NotFound }
+    if previous.len() >= NONE.to_u64() { fail .TooLarge }
+    let root_fd = tr_open_root(c.root) catch { std.os.Errno { .. } => fail .NotReadable }
+    defer tr_shut(root_fd)
+    let tracked = co_tracked(c)
+    let w = tr_walk_new(c, root_fd)
+    tr_run_walk(mut w, "")
+    w.files.sort()
+    let seen = co_join(std.mem.take(mut tracked.seen), move w.files, previous)
+    let again = previous.len() > 0
+    let probes = std.tasks.par_map_dynamic(seen, 64, { s =>
+        let old: Option<view TreeRow> = if s.old == NONE { .None } else { .Some(previous[s.old.to_u64()]) }
+        tr_probe(c.root, root_fd, s, tracked, old, again, now_ns)
+    })
+    let out = Sweep {
+        rows: Vec.with_capacity(probes.len())
+        folders: w.folders
+        watches: w.watches
+        unread: tracked.unread
+        index: tracked.stat
+        index_sum: tracked.sum
+        at_ns: now_ns
+    }
+    w.unread.sort()
+    for u in move w.unread { out.unread.push(u) }
+    out.folders.sort_by { a, b => a.path.cmp(b.path) }
+    let k: u64 = 0
+    for p in move probes {
+        let was_tracked = seen[k].tracked
+        k += 1
+        if (p.marks & TREE_UNREAD) != 0 { out.unread.push(p.file.path.clone()) }
+        if p.fate is .Gone {
+            if (p.marks & TREE_UNREAD) != 0 { tr_mark_above(mut out.folders, p.file.path) }
+            if was_tracked { out.watches.push(tr_absent(p.file.path)) }
+            continue
+        }
+        out.rows.push(p)
+    }
+    if out.rows.len() >= NONE.to_u64() { fail .TooLarge }
+    out
+}
+
+pub fn store_root() -> str needs { std.sys.Env } fails { Refusal } {
+    if std.sys.Env.var("VEINS_HOME") is .Some(p) && p.len() > 0 {
+        if !std.path.is_abs(p) { fail .NotWritable }
+        return p
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(p) && std.path.is_abs(p) { return std.path.join(p, "veins") }
+    if std.sys.Env.var("HOME") is .Some(p) && std.path.is_abs(p) { return std.path.join(p, ".cache/veins") }
+    fail .NotFound
+}
+
+fn co_make_folders(folder: str) needs { std.sys.Fs } fails { Refusal } {
+    let missing: Vec<str> = []
+    let at = folder.clone()
+    loop {
+        let there = std.sys.Fs.exists(at) catch { std.sys.IoError { .. } => fail .NotWritable }
+        if there { break }
+        missing.push(at.clone())
+        at = std.path.parent(at) catch { std.NotFound { .. } => break }
+        if at.len() == 0 { break }
+    }
+    missing.reverse()
+    for m in missing {
+        let made = try std.sys.Fs.create_dir_mode(m, 448)
+        if made is .Err(e) && !(e.kind is .Exists) { fail .NotWritable }
+    }
+}
+
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Refusal } {
+    let folder = std.path.parent(path) catch { std.NotFound { .. } => fail .NotWritable }
+    if folder.len() > 0 { co_make_folders(folder)? }
+    let staged = std.sys.AtomicFile.create(path, 384) catch { std.sys.IoError { .. } => fail .NotWritable }
+    let written = try {
+        staged.write_all(bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !written {
+        std.sys.AtomicFile.abort(move staged)
+        fail .NotWritable
+    }
+    std.sys.AtomicFile.commit(move staged) catch { std.sys.IoError { .. } => fail .NotWritable }
+}

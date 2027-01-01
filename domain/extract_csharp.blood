@@ -1,0 +1,135 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum CsxTag { Other, Namespace, FileNamespace, Class, Record, Struct, Enum, Interface, Method, Constructor, Local, Property, Call, Construct }
+
+const CSX_KINDS: [(str, CsxTag); 13] = [
+    ("namespace_declaration", .Namespace), ("file_scoped_namespace_declaration", .FileNamespace),
+    ("class_declaration", .Class), ("record_declaration", .Record), ("struct_declaration", .Struct),
+    ("enum_declaration", .Enum), ("interface_declaration", .Interface),
+    ("method_declaration", .Method), ("constructor_declaration", .Constructor),
+    ("local_function_statement", .Local), ("property_declaration", .Property),
+    ("invocation_expression", .Call), ("object_creation_expression", .Construct)
+]
+
+fn csx_tag(tags: Vec<CsxTag>, kind: u16) -> CsxTag {
+    if kind.to_u64() < tags.len() { tags[kind.to_u64()] } else { .Other }
+}
+
+fn csx_count(t: SyntaxTree, list: u32) -> u16 {
+    if list == NONE { return ANY_ARGS }
+    let count: u32 = 0
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && !n.extra { count += 1 }
+        c = n.next
+    }
+    if count > 60000 { ANY_ARGS } else { count.to_u16() }
+}
+
+pub fn extract_csharp(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let tags = rs_tag_table(g, CSX_KINDS, CsxTag.Other)
+    let b = rs_book(.CSharp, t, src)
+    let name_field = field_of(g, "name")
+    let body_field = field_of(g, "body")
+    let arguments_field = field_of(g, "arguments")
+    let function_field = field_of(g, "function")
+    let expression_field = field_of(g, "expression")
+    let type_field = field_of(g, "type")
+    let accessors_field = field_of(g, "accessors")
+    let value_field = field_of(g, "value")
+    let identifier = kind_of(g, "identifier")
+    let generic = kind_of(g, "generic_name")
+    let member = kind_of(g, "member_access_expression")
+    let conditional = kind_of(g, "conditional_access_expression")
+    let binding = kind_of(g, "member_binding_expression")
+    let qualified = kind_of(g, "qualified_name")
+    let condition_field = field_of(g, "condition")
+    let names = [identifier]
+    let home: u32 = 0
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        let (owner, _) = rs_enter(mut b, n, at, home)
+        i += 1
+        let tag = csx_tag(tags, n.kind)
+        match tag {
+            .Namespace | .FileNamespace | .Class | .Record | .Struct | .Enum | .Interface | .Method | .Constructor | .Local | .Property => {
+                let name = rs_text_at(t, src, field_child(t, at, name_field))
+                if name.len() == 0 { continue }
+                if tag == .Constructor { name = ".ctor" }
+                let body = field_child(t, at, body_field)
+                if tag == .Property {
+                    body = field_child(t, at, accessors_field)
+                    if body == NONE { body = field_child(t, at, value_field) }
+                }
+                let kind: SymbolKind = match tag {
+                    .Namespace | .FileNamespace => .Module
+                    .Class | .Record => .Class
+                    .Struct => .Struct
+                    .Enum => .Enum
+                    .Interface => .Interface
+                    .Method | .Constructor => .Method
+                    .Local => .Function
+                    _ => .Field
+                }
+                if tag == .Record {
+                    let c = n.child
+                    while c != NONE {
+                        let child = t.nodes[c.to_u64()]
+                        if !child.named && rs_is_text(src, child, "struct") {
+                            kind = .Struct
+                            break
+                        }
+                        c = child.next
+                    }
+                }
+                let id = rs_add(mut b, t, src, at, RsItem { kind: kind, name: name, owner: owner, body: body, exported: true })
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+                if tag == .FileNamespace { home = id }
+                if tag is .Method | .Constructor | .Local | .Property { rs_print(mut b, t, src, id, body, names) }
+            }
+            .Call | .Construct => {
+                let word = field_child(t, at, if tag == .Call { function_field } else { type_field })
+                if word == NONE { continue }
+                let receiver = ""
+                if tag == .Call && t.nodes[word.to_u64()].kind == member {
+                    let object = field_child(t, word, expression_field)
+                    receiver = rs_path_at(t, src, object)
+                    if receiver.len() == 0 { receiver = "?" }
+                    word = field_child(t, word, name_field)
+                } else if tag == .Call && t.nodes[word.to_u64()].kind == conditional {
+                    let object = field_child(t, word, condition_field)
+                    receiver = rs_path_at(t, src, object)
+                    if receiver.len() == 0 { receiver = "?" }
+                    let c = t.nodes[word.to_u64()].child
+                    word = NONE
+                    while c != NONE {
+                        let child = t.nodes[c.to_u64()]
+                        if child.kind == binding {
+                            word = field_child(t, c, name_field)
+                            break
+                        }
+                        c = child.next
+                    }
+                }
+                if word == NONE { continue }
+                if tag == .Construct && t.nodes[word.to_u64()].kind == qualified { word = field_child(t, word, name_field) }
+                if word == NONE { continue }
+                if t.nodes[word.to_u64()].kind == generic { word = first_named_child(t, word) }
+                if word == NONE { continue }
+                if t.nodes[word.to_u64()].kind != identifier { continue }
+                let name = rs_text_at(t, src, word)
+                if name.len() == 0 || name == "?" { continue }
+                let args = csx_count(t, field_child(t, at, arguments_field))
+                rs_refer(mut b, if tag == .Call { .Call } else { .Construct }, name, receiver, owner, n.line, args)
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

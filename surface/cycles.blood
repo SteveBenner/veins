@@ -1,0 +1,150 @@
+namespace veins
+
+const CY_USAGE: str = "cycles [FOLDER] [--limit N]"
+
+struct CyWalk {
+    order: Vec<u32>
+    low: Vec<u32>
+    held: Vec<bool>
+    stack: Vec<u32>
+    groups: Vec<Vec<u32>>
+}
+
+@derive(Copy)
+struct CyStep {
+    file: u32
+    next: u64
+}
+
+fn cy_enter(mut w: CyWalk, file: u32, clock: u32) {
+    let at = file.to_u64()
+    w.order[at] = clock
+    w.low[at] = clock
+    w.held[at] = true
+    w.stack.push(file)
+}
+
+fn cy_leave(mut w: CyWalk, file: u32) {
+    if w.low[file.to_u64()] != w.order[file.to_u64()] { return }
+    let group: Vec<u32> = []
+    while (try w.stack.pop()) is .Ok(one) {
+        w.held[one.to_u64()] = false
+        group.push(one)
+        if one == file { break }
+    }
+    if group.len() > 1 { w.groups.push(move group) }
+}
+
+fn cy_groups(next: [Vec<u32>]) -> Vec<Vec<u32>> {
+    let n = next.len()
+    let w = CyWalk { order: Vec.filled(n, NONE), low: Vec.filled(n, NONE), held: Vec.filled(n, false), stack: [], groups: [] }
+    let clock: u32 = 0
+    for from in 0..n {
+        if w.order[from] != NONE || next[from].len() == 0 { continue }
+        let work: Vec<CyStep> = [CyStep { file: from.to_u32(), next: 0 }]
+        cy_enter(mut w, from.to_u32(), clock)
+        clock += 1
+        while work.len() > 0 {
+            let top = work.len() - 1
+            let here = work[top].file.to_u64()
+            if work[top].next < next[here].len() {
+                let to = next[here][work[top].next]
+                work[top].next += 1
+                if w.order[to.to_u64()] == NONE {
+                    cy_enter(mut w, to, clock)
+                    clock += 1
+                    work.push(CyStep { file: to, next: 0 })
+                } else if w.held[to.to_u64()] {
+                    w.low[here] = std.num.min(w.low[here], w.order[to.to_u64()])
+                }
+                continue
+            }
+            cy_leave(mut w, here.to_u32())
+            work.truncate(top)
+            if work.len() > 0 {
+                let above = work[work.len() - 1].file.to_u64()
+                w.low[above] = std.num.min(w.low[above], w.low[here])
+            }
+        }
+    }
+    w.groups
+}
+
+fn cy_circle(next: [Vec<u32>], group: [u32]) -> Vec<u32> {
+    let first = group[0]
+    let inside: Set<u32> = Set.new()
+    for f in group { let _ = inside.insert(f) }
+    let from: Map<u32, u32> = Map.new()
+    let queue: Vec<u32> = [first]
+    let at: u64 = 0
+    while at < queue.len() {
+        let here = queue[at]
+        at += 1
+        for to in next[here.to_u64()] {
+            if to == first {
+                let back: Vec<u32> = [first]
+                let step = here
+                while step != first {
+                    back.push(step)
+                    step = from.get_cloned(step) ?? first
+                }
+                back.push(first)
+                back.reverse()
+                return back
+            }
+            if !inside.contains(to) || from.contains(to) { continue }
+            from.insert(to, here)
+            queue.push(to)
+        }
+    }
+    []
+}
+
+fn cy_answer(s: Session, folder: str, limit: u64, root: str) -> Answer needs { std.sys.Stdio, std.sys.Fs } {
+    let g = s.graph
+    let found = li_find_cached(s, if folder.len() == 0 { "" } else { "$folder/" }, root)
+    let next: Vec<Vec<u32>> = []
+    for _ in 0..file_count(g) { next.push([]) }
+    for l in found.links { if l.imports > 0 { next[l.from.to_u64()].push(l.to) } }
+    let paths = found.paths.clone()
+    let groups = cy_groups(next)
+    for i in 0..groups.len() { groups[i].sort_by { x, y => paths[x.to_u64()].cmp(paths[y.to_u64()]) } }
+    groups.sort_by { x, y => if x.len() != y.len() { y.len().cmp(x.len()) } else { paths[x[0].to_u64()].cmp(paths[y[0].to_u64()]) } }
+    let total: u64 = 0
+    for group in groups { total += group.len() }
+    let where = if folder.len() == 0 { s.checkout.name.clone() } else { "$folder/" }
+    let a = answer_new()
+    if groups.len() == 0 {
+        a.lines.push("no files of $where import each other in a circle, ${lk_count(found.files.len(), "file")} checked")
+        a.status = 1
+    } else {
+        a.lines.push("$where ${lk_count(total, "file")} in ${lk_count(groups.len(), "group")} that import each other in a circle")
+    }
+    for i in 0..std.num.min(groups.len(), limit) {
+        let ring = cy_circle(next, groups[i])
+        let names = [paths[f.to_u64()].clone() for f in ring]
+        a.lines.push("group of ${groups[i].len()}: ${std.text.join(names, " -> ")}")
+        let rest = ["  ${paths[f.to_u64()]}" for f in groups[i] if !ring.contains(f)]
+        put_cut(mut a, rest, limit)
+        if i == 0 { a.next = "veins links ${shell_word(paths[groups[i][0].to_u64()])}" }
+    }
+    if groups.len() > limit { a.lines.push("${groups.len() - limit} more groups, use --limit ${groups.len()}") }
+    put_unread(mut a, g, [i for i in files_unread(g) if paths[i.to_u64()].len() > 0])
+    a
+}
+
+pub fn cmd_cycles(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let given = read_args(args, [], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() > 1 { return usage(CY_USAGE) }
+    let c = find_checkout(start)?
+    let root = store_root() ?? ""
+    let s = open_session(c)?
+    let folder = if given.words.len() == 0 { Option<str>.Some("") } else { lk_folder(s, given.words[0], start) }
+    let out = if folder is .Some(path) {
+        cy_answer(s, path, list_limit(given), root)
+    } else {
+        nothing("no folder ${given.words[0]} in ${s.checkout.name}, ${file_count(s.graph)} files searched")
+    }
+    close_session(move s)
+    out
+}

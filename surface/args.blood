@@ -1,0 +1,64 @@
+namespace veins
+
+pub struct Args {
+    words: Vec<str>
+    switches: Vec<str>
+    values: Map<str, str>
+    wrong: str
+}
+
+fn listed(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+fn is_number(s: str) -> bool {
+    if s.len() == 0 || s.len() > 12 { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    true
+}
+
+pub fn read_args(args: [str], switches: [str], valued: [str]) -> Args {
+    let out = Args { words: [], switches: [], values: Map.new(), wrong: "" }
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain || !a.starts_with("--") {
+            out.words.push(move a)
+            continue
+        }
+        if a.len() == 2 {
+            plain = true
+            continue
+        }
+        let name = a[2..].clone()
+        if listed(switches, name) {
+            out.switches.push(move name)
+        } else if listed(valued, name) && i < args.len() && (name == "in" || is_number(args[i])) {
+            out.values.insert(move name, args[i].clone())
+            i += 1
+        } else {
+            out.wrong = a.clone()
+            return out
+        }
+    }
+    out
+}
+
+pub fn has_switch(a: Args, name: str) -> bool { listed(a.switches, name) }
+
+pub fn value_of(a: Args, name: str) -> str { a.values.get(name) ?? "" }
+
+pub fn number_of(a: Args, name: str, otherwise: u64) -> u64 {
+    let s = value_of(a, name)
+    if !is_number(s) { return otherwise }
+    let n: u64 = 0
+    for i in 0..s.len() { n = n * 10 + (s.byte(i) - '0').to_u64() }
+    n
+}
+
+pub fn list_limit(a: Args) -> u64 { std.num.max(number_of(a, "limit", 30), 1) }

@@ -1,0 +1,152 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum PhpTag { Other, Namespace, Class, Interface, Trait, Enum, Function, Method, Call, MemberCall, ScopedCall, Construct }
+
+const PHP_KINDS: [(str, PhpTag); 12] = [
+    ("namespace_definition", .Namespace), ("class_declaration", .Class),
+    ("interface_declaration", .Interface), ("trait_declaration", .Trait),
+    ("enum_declaration", .Enum), ("function_definition", .Function),
+    ("method_declaration", .Method), ("function_call_expression", .Call),
+    ("member_call_expression", .MemberCall), ("nullsafe_member_call_expression", .MemberCall),
+    ("scoped_call_expression", .ScopedCall), ("object_creation_expression", .Construct)
+]
+
+fn php_tag(tags: Vec<PhpTag>, kind: u16) -> PhpTag {
+    if kind.to_u64() < tags.len() { tags[kind.to_u64()] } else { .Other }
+}
+
+fn php_path(raw: str) -> (str, str) {
+    let i = raw.len()
+    while i > 0 {
+        if raw.byte(i - 1) == '\\' { return (raw[..i - 1].clone(), raw[i..].clone()) }
+        i -= 1
+    }
+    ("", raw.clone())
+}
+
+fn php_count(t: SyntaxTree, list: u32, argument: u16, unpack: u16) -> u16 {
+    if list == NONE { return ANY_ARGS }
+    let count: u32 = 0
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && !n.extra {
+            if n.kind != argument { return ANY_ARGS }
+            let part = n.child
+            while part != NONE {
+                let item = t.nodes[part.to_u64()]
+                if item.kind == unpack { return ANY_ARGS }
+                part = item.next
+            }
+            count += 1
+        }
+        c = n.next
+    }
+    if count > 60000 { ANY_ARGS } else { count.to_u16() }
+}
+
+fn php_self(b: RsBook, owner: u32) -> str {
+    let at = owner
+    while at != NONE && at != 0 {
+        let symbol = b.out.symbols[at.to_u64()]
+        if symbol.kind is .Class | .Interface | .Trait | .Enum { return symbol.name.clone() }
+        at = symbol.owner
+    }
+    "?"
+}
+
+pub fn extract_php(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let tags = rs_tag_table(g, PHP_KINDS, PhpTag.Other)
+    let b = rs_book(.Php, t, src)
+    let name_field = field_of(g, "name")
+    let body_field = field_of(g, "body")
+    let arguments_field = field_of(g, "arguments")
+    let function_field = field_of(g, "function")
+    let object_field = field_of(g, "object")
+    let scope_field = field_of(g, "scope")
+    let name_kind = kind_of(g, "name")
+    let qualified = kind_of(g, "qualified_name")
+    let relative = kind_of(g, "relative_name")
+    let variable = kind_of(g, "variable_name")
+    let relative_scope = kind_of(g, "relative_scope")
+    let arguments_kind = kind_of(g, "arguments")
+    let argument_kind = kind_of(g, "argument")
+    let unpack_kind = kind_of(g, "variadic_unpacking")
+    let names = [name_kind]
+    let home: u32 = 0
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        if php_tag(tags, n.kind) == .Namespace && n.parent == 0 { home = 0 }
+        let (owner, _) = rs_enter(mut b, n, at, home)
+        i += 1
+        let tag = php_tag(tags, n.kind)
+        match tag {
+            .Namespace | .Class | .Interface | .Trait | .Enum | .Function | .Method => {
+                let name = rs_text_at(t, src, field_child(t, at, name_field))
+                if name.len() == 0 { continue }
+                let body = field_child(t, at, body_field)
+                let kind: SymbolKind = match tag {
+                    .Namespace => .Module
+                    .Class => .Class
+                    .Interface => .Interface
+                    .Trait => .Trait
+                    .Enum => .Enum
+                    .Method => .Method
+                    _ => .Function
+                }
+                let id = rs_add(mut b, t, src, at, RsItem { kind: kind, name: name, owner: owner, body: body, exported: true })
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+                if tag == .Namespace && body == NONE { home = id }
+                if tag is .Method | .Function { rs_print(mut b, t, src, id, body, names) }
+            }
+            .Call | .MemberCall | .ScopedCall | .Construct => {
+                let word: u32 = NONE
+                let arguments = field_child(t, at, arguments_field)
+                if tag == .Construct {
+                    let c = n.child
+                    while c != NONE {
+                        let child = t.nodes[c.to_u64()]
+                        if child.kind == arguments_kind { arguments = c }
+                        if child.kind == name_kind || child.kind == qualified || child.kind == relative { word = c }
+                        c = child.next
+                    }
+                } else if tag == .Call {
+                    word = field_child(t, at, function_field)
+                } else {
+                    word = field_child(t, at, name_field)
+                }
+                if word == NONE { continue }
+                let word_kind = t.nodes[word.to_u64()].kind
+                if tag is .MemberCall | .ScopedCall {
+                    if word_kind != name_kind { continue }
+                } else if word_kind != name_kind && word_kind != qualified && word_kind != relative { continue }
+                let (receiver, name) = php_path(rs_text_at(t, src, word))
+                if tag is .MemberCall | .ScopedCall {
+                    let object = field_child(t, at, if tag == .MemberCall { object_field } else { scope_field })
+                    receiver = "?"
+                    if object != NONE {
+                        let object_kind = t.nodes[object.to_u64()].kind
+                        if object_kind == variable {
+                            let raw = rs_text_at(t, src, object)
+                            if raw == "$$this" { receiver = "this" }
+                            else if raw.len() > 1 { receiver = raw[1..].clone() }
+                        } else if object_kind == name_kind || object_kind == qualified || object_kind == relative || object_kind == relative_scope {
+                            receiver = rs_text_at(t, src, object)
+                            if receiver == "self" || receiver == "static" { receiver = php_self(b, owner) }
+                        }
+                    }
+                }
+                if name.len() == 0 { continue }
+                let args = php_count(t, arguments, argument_kind, unpack_kind)
+                rs_refer(mut b, if tag == .Construct { .Construct } else { .Call }, name, receiver, owner, n.line, args)
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

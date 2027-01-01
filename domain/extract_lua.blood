@@ -1,0 +1,247 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum LuaTag {
+    Other
+    Name
+    Declaration
+    Function
+    Call
+    Dot
+    Method
+    Arguments
+    Parameters
+    Vararg
+    Assignment
+    Variables
+    Expressions
+    Table
+    Field
+    String
+    Comment
+    Return
+}
+
+const LUA_KINDS: [(str, LuaTag); 17] = [
+    ("identifier", LuaTag.Name)
+    ("function_declaration", LuaTag.Declaration)
+    ("function_definition", LuaTag.Function)
+    ("function_call", LuaTag.Call)
+    ("dot_index_expression", LuaTag.Dot)
+    ("method_index_expression", LuaTag.Method)
+    ("arguments", LuaTag.Arguments)
+    ("parameters", LuaTag.Parameters)
+    ("vararg_expression", LuaTag.Vararg)
+    ("assignment_statement", LuaTag.Assignment)
+    ("variable_list", LuaTag.Variables)
+    ("expression_list", LuaTag.Expressions)
+    ("table_constructor", LuaTag.Table)
+    ("field", LuaTag.Field)
+    ("string", LuaTag.String)
+    ("comment", LuaTag.Comment)
+    ("return_statement", LuaTag.Return)
+]
+
+struct LuaLang {
+    tags: Vec<LuaTag>
+    name: u16
+    table: u16
+    field: u16
+    method: u16
+    value: u16
+    parameters: u16
+    body: u16
+    arguments: u16
+    content: u16
+}
+
+fn lua_tag(l: LuaLang, t: SyntaxTree, at: u32) -> LuaTag {
+    if at == NONE { return .Other }
+    let k = t.nodes[at.to_u64()].kind.to_u64()
+    if k < l.tags.len() { l.tags[k] } else { .Other }
+}
+
+fn lua_next(t: SyntaxTree, at: u32) -> u32 {
+    if at == NONE { return NONE }
+    let c = t.nodes[at.to_u64()].next
+    while c != NONE {
+        if t.nodes[c.to_u64()].named { return c }
+        c = t.nodes[c.to_u64()].next
+    }
+    NONE
+}
+
+fn lua_count(l: LuaLang, t: SyntaxTree, at: u32) -> (u16, u16) {
+    if at == NONE { return (0, 0) }
+    let count: u32 = 0
+    let variadic = false
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && lua_tag(l, t, c) != .Comment {
+            if lua_tag(l, t, c) == .Vararg { variadic = true } else { count += 1 }
+        }
+        c = n.next
+    }
+    let least = if count > 60000 { 60000 } else { count.to_u16() }
+    (least, if variadic { ANY_ARGS } else { least })
+}
+
+fn lua_member(l: LuaLang, t: SyntaxTree, src: [u8], at: u32) -> (str, str) {
+    let tag = lua_tag(l, t, at)
+    if tag == .Name { return (rs_text_at(t, src, at), "") }
+    if tag != .Dot && tag != .Method { return ("", "") }
+    let table = field_child(t, at, l.table)
+    if lua_tag(l, t, table) != .Name && lua_tag(l, t, table) != .Dot { return ("", "") }
+    let key = if tag == .Dot { l.field } else { l.method }
+    (rs_text_at(t, src, field_child(t, at, key)), rs_text_at(t, src, table))
+}
+
+fn lua_add(mut b: RsBook, l: LuaLang, t: SyntaxTree, src: [u8], at: u32, name: str, owner: u32, kind: SymbolKind, exported: bool) -> u32 {
+    let body = field_child(t, at, l.body)
+    let id = rs_add(mut b, t, src, at, RsItem { kind: kind, name: name.clone(), owner: owner, body: body, exported: exported })
+    let (least, most) = lua_count(l, t, field_child(t, at, l.parameters))
+    b.out.symbols[id.to_u64()].min_args = least
+    b.out.symbols[id.to_u64()].max_args = most
+    id
+}
+
+fn lua_local(t: SyntaxTree, src: [u8], at: u32) -> bool {
+    if at == NONE { return false }
+    let n = t.nodes[at.to_u64()]
+    let start = n.start.to_u64()
+    start + 6 <= src.len() && src[start] == 'l' && src[start + 1] == 'o' && src[start + 2] == 'c' && src[start + 3] == 'a' && src[start + 4] == 'l' && (src[start + 5] == ' ' || src[start + 5] == '\n' || src[start + 5] == '\t')
+}
+
+fn lua_require_path(l: LuaLang, t: SyntaxTree, src: [u8], at: u32) -> str {
+    if lua_tag(l, t, at) != .Call { return "" }
+    let target = field_child(t, at, l.name)
+    if lua_tag(l, t, target) != .Name || rs_text_at(t, src, target) != "require" { return "" }
+    let args = field_child(t, at, l.arguments)
+    if args == NONE { return "" }
+    let literal = first_named_child(t, args)
+    if lua_tag(l, t, literal) != .String || lua_next(t, literal) != NONE { return "" }
+    let content = field_child(t, literal, l.content)
+    if content == NONE { return "" }
+    let path = rs_text_at(t, src, content)
+    let bytes = std.bytes.of_str(path)
+    if bytes.len() == 0 { return "" }
+    for c in bytes {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '-') { return "" }
+    }
+    path
+}
+
+pub fn extract_lua(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let l = LuaLang {
+        tags: rs_tag_table(g, LUA_KINDS, LuaTag.Other)
+        name: field_of(g, "name")
+        table: field_of(g, "table")
+        field: field_of(g, "field")
+        method: field_of(g, "method")
+        value: field_of(g, "value")
+        parameters: field_of(g, "parameters")
+        body: field_of(g, "body")
+        arguments: field_of(g, "arguments")
+        content: field_of(g, "content")
+    }
+    let b = rs_book(.Lua, t, src)
+    let tables: Map<str, u32> = Map.new()
+    let definitions: Map<u32, u32> = Map.new()
+    let aliases: Map<u32, str> = Map.new()
+    let require_shadowed = false
+    for i in 0..t.nodes.len() {
+        let at = i.to_u32()
+        let n = t.nodes[i]
+        let (owner, _) = rs_enter(mut b, n, at, 0)
+        if definitions.lookup(at) is .Some(id) { b.scope[i] = id }
+        match lua_tag(l, t, at) {
+            .Assignment => {
+                let local = lua_local(t, src, n.parent)
+                let vars = first_named_child(t, at)
+                let values = lua_next(t, vars)
+                if lua_tag(l, t, vars) != .Variables || lua_tag(l, t, values) != .Expressions { continue }
+                let left = first_named_child(t, vars)
+                let right = first_named_child(t, values)
+                while left != NONE && right != NONE {
+                    let (name, receiver) = lua_member(l, t, src, left)
+                    if name == "require" && receiver.len() == 0 { require_shadowed = true }
+                    let tag = lua_tag(l, t, right)
+                    if name.len() > 0 && tag == .Table && receiver.len() == 0 {
+                        let id = rs_add(mut b, t, src, left, RsItem { kind: .Variable, name: name.clone(), owner: owner, body: NONE, exported: owner == 0 && !local })
+                        if owner == 0 { tables.insert(name, id) }
+                        definitions.insert(right, id)
+                    } else if name.len() > 0 && tag == .Function {
+                        let home = if receiver.len() > 0 { tables.lookup(receiver) ?? owner } else { owner }
+                        let id = lua_add(mut b, l, t, src, right, name, home, if receiver.len() > 0 { .Method } else { .Function }, receiver.len() > 0 || (owner == 0 && !local))
+                        definitions.insert(right, id)
+                    } else if name.len() > 0 && receiver.len() == 0 && tag == .Call {
+                        aliases.insert(right, name)
+                    }
+                    left = lua_next(t, left)
+                    right = lua_next(t, right)
+                }
+            }
+            .Declaration => {
+                let target = field_child(t, at, l.name)
+                let (name, receiver) = lua_member(l, t, src, target)
+                if name == "require" && receiver.len() == 0 { require_shadowed = true }
+                if name.len() == 0 { continue }
+                let home = if receiver.len() > 0 { tables.lookup(receiver) ?? owner } else { owner }
+                let id = lua_add(mut b, l, t, src, at, name, home, if receiver.len() > 0 { .Method } else { .Function }, receiver.len() > 0 || (owner == 0 && !lua_local(t, src, at)))
+                b.scope[i] = id
+            }
+            .Field => {
+                let key = field_child(t, at, l.name)
+                let value = field_child(t, at, l.value)
+                if lua_tag(l, t, key) == .Name && lua_tag(l, t, value) == .Function {
+                    let name = rs_text_at(t, src, key)
+                    let id = lua_add(mut b, l, t, src, value, name, owner, .Method, owner != 0)
+                    definitions.insert(value, id)
+                }
+            }
+            .Return => {
+                if owner != 0 { continue }
+                let values = first_named_child(t, at)
+                if values == NONE { continue }
+                let value = first_named_child(t, values)
+                if lua_tag(l, t, value) == .Name && lua_next(t, value) == NONE {
+                    let name = rs_text_at(t, src, value)
+                    if tables.lookup(name) is .Some(id) {
+                        if b.out.symbols[id.to_u64()].owner == 0 {
+                            b.out.symbols[id.to_u64()].exported = true
+                            b.out.symbols[0].returns = name.clone()
+                        }
+                    }
+                }
+            }
+            .Call => {
+                let target = field_child(t, at, l.name)
+                let (name, receiver) = lua_member(l, t, src, target)
+                if (lua_tag(l, t, target) == .Dot || lua_tag(l, t, target) == .Method) && !require_shadowed {
+                    let base = field_child(t, target, l.table)
+                    let path = lua_require_path(l, t, src, base)
+                    if path.len() > 0 {
+                        let key = if lua_tag(l, t, target) == .Dot { l.field } else { l.method }
+                        name = rs_text_at(t, src, field_child(t, target, key))
+                        receiver = "require('${path}')"
+                    }
+                }
+                let args = field_child(t, at, l.arguments)
+                if name == "require" && receiver.len() == 0 && !require_shadowed {
+                    let path = lua_require_path(l, t, src, at)
+                    if path.len() > 0 {
+                        let alias = aliases.lookup(at) ?? ""
+                        if n.parent != NONE && (lua_tag(l, t, n.parent) == .Dot || lua_tag(l, t, n.parent) == .Method) { alias = "require('${path}')" }
+                        b.out.imports.push(ImportFact { path: path, name: "", alias: alias, line: n.line })
+                    }
+                }
+                let (count, _) = lua_count(l, t, args)
+                if name.len() > 0 { rs_refer(mut b, .Call, name, receiver, owner, n.line, count) }
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

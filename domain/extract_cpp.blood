@@ -1,0 +1,167 @@
+namespace veins
+
+fn cpp_declared(l: CLang, t: SyntaxTree, start: u32, qualified: u16, destructor: u16, operator: u16) -> CDeclared {
+    let at = start
+    let parameters = NONE
+    let callable = false
+    while at != NONE {
+        let n = t.nodes[at.to_u64()]
+        let tag = c_tag(l, n.kind)
+        if tag is .Name | .TypeName | .FieldName || n.kind == destructor || n.kind == operator {
+            return CDeclared { name: at, parameters: parameters, callable: callable }
+        }
+        if n.kind == qualified {
+            let leaf = field_child(t, at, l.f_name)
+            if leaf != NONE { at = leaf; continue }
+        }
+        if tag == .Called { callable = true; parameters = field_child(t, at, l.f_parameters) }
+        let inner = field_child(t, at, l.f_declarator)
+        if inner == NONE && tag == .Grouped { inner = first_named_child(t, at) }
+        at = inner
+    }
+    CDeclared { name: NONE, parameters: parameters, callable: callable }
+}
+
+fn cpp_holder(mut b: RsBook, mut spaces: Map<str, u32>, t: SyntaxTree, src: [u8], scope: u32, home: u32) -> u32 {
+    let path = rs_text_at(t, src, scope)
+    let bytes: [u8] = path
+    let owner = home
+    let start: u64 = 0
+    for _ in 0..64 {
+        let end = std.bytes.find(bytes, start, bytes.len(), b"::")
+        if end > start {
+            let name = path[start..end].clone()
+            let key = "${owner}:${name}"
+            if spaces.get_view_str(key) is .Some(id) {
+                owner = id
+            } else {
+                owner = c_item(mut b, t, src, scope, .Module, name, owner, NONE)
+                spaces.insert(key, owner)
+            }
+        }
+        if end >= path.len() { break }
+        start = end + 2
+    }
+    owner
+}
+
+fn cpp_qualifier(l: CLang, t: SyntaxTree, start: u32, qualified: u16) -> u32 {
+    let at = start
+    while at != NONE {
+        if t.nodes[at.to_u64()].kind == qualified { return at }
+        let next = field_child(t, at, l.f_declarator)
+        if next == NONE { break }
+        at = next
+    }
+    NONE
+}
+
+pub fn extract_cpp(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let l = c_lang(g)
+    let b = rs_book(.Cpp, t, src)
+    let spaces: Map<str, u32> = Map.new()
+    let qualified = kind_of(g, "qualified_identifier")
+    let destructor = kind_of(g, "destructor_name")
+    let operator = kind_of(g, "operator_name")
+    let space = kind_of(g, "namespace_definition")
+    let class = kind_of(g, "class_specifier")
+    let alias = kind_of(g, "alias_declaration")
+    let template_function = kind_of(g, "template_function")
+    let template_method = kind_of(g, "template_method")
+    let f_scope = field_of(g, "scope")
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        let at = i.to_u32()
+        let (owner, limit) = rs_enter(mut b, n, at, 0)
+        i += 1
+        let tag = c_tag(l, n.kind)
+        if tag == .Include {
+            i = c_include(mut b, l, t, src, at)
+        } else if n.kind == space || n.kind == class || tag is .Struct | .Enum {
+            let name = field_child(t, at, l.f_name)
+            let body = field_child(t, at, l.f_body)
+            if name != NONE && body != NONE {
+                let kind = if n.kind == space { SymbolKind.Module } else if n.kind == class { SymbolKind.Class } else if tag == .Enum { SymbolKind.Enum } else { SymbolKind.Struct }
+                let label = rs_text_at(t, src, name)
+                let id = c_item(mut b, t, src, at, kind, label, owner, body)
+                spaces.insert("${owner}:${label}", id)
+                b.scope[at.to_u64()] = id
+                b.limit[at.to_u64()] = n.end
+            }
+        } else if n.kind == alias {
+            let name = field_child(t, at, l.f_name)
+            if name != NONE { b.scope[at.to_u64()] = c_item(mut b, t, src, at, .Alias, rs_text_at(t, src, name), owner, NONE) }
+        } else if tag is .Fn | .Decl | .Field {
+            let c = n.child
+            let first = true
+            while c != NONE {
+                let k = t.nodes[c.to_u64()]
+                if k.field == l.f_declarator && k.named {
+                    let d = cpp_declared(l, t, c, qualified, destructor, operator)
+                    if d.name != NONE {
+                        let inside = c_in_function(b, owner) || b.out.symbols[owner.to_u64()].kind == .Method
+                        let name = rs_text_at(t, src, d.name)
+                        if inside {
+                            rs_cover(mut b.locals, name, k.start, limit)
+                        } else {
+                            let id: u32 = 0
+                            if d.callable || tag == .Fn {
+                                let target = owner
+                                let q = cpp_qualifier(l, t, c, qualified)
+                                if q != NONE {
+                                    let scope = field_child(t, q, f_scope)
+                                    if scope != NONE { target = cpp_holder(mut b, mut spaces, t, src, scope, owner) }
+                                }
+                                id = c_function(mut b, l, t, src, at, d, target, true)
+                                if b.out.symbols[target.to_u64()].kind is .Class | .Struct || q != NONE { b.out.symbols[id.to_u64()].kind = .Method }
+                            } else {
+                                id = c_item(mut b, t, src, at, if tag == .Field { SymbolKind.Field } else { SymbolKind.Variable }, name, owner, NONE)
+                            }
+                            if first { b.scope[at.to_u64()] = id }
+                            first = false
+                        }
+                    }
+                }
+                c = k.next
+            }
+            b.limit[at.to_u64()] = n.end
+        } else if tag == .Param {
+            let d = cpp_declared(l, t, field_child(t, at, l.f_declarator), qualified, destructor, operator)
+            if d.name != NONE { rs_cover(mut b.locals, rs_text_at(t, src, d.name), n.start, limit) }
+        } else if tag == .Call {
+            let args = field_child(t, at, l.f_arguments)
+            let count: u32 = 0
+            if args != NONE {
+                let c = t.nodes[args.to_u64()].child
+                while c != NONE {
+                    let k = t.nodes[c.to_u64()]
+                    if k.named && c_tag(l, k.kind) != .Comment { count += 1 }
+                    c = k.next
+                }
+            }
+            let written: u16 = if args == NONE || count > 60000 { ANY_ARGS } else { count.to_u16() }
+            let f = field_child(t, at, l.f_function)
+            if f != NONE {
+                let name = f
+                let receiver: str = ""
+                if c_tag_at(l, t, f) == .Dot {
+                    name = field_child(t, f, l.f_field)
+                    receiver = rs_path_at(t, src, field_child(t, f, l.f_argument))
+                } else if t.nodes[f.to_u64()].kind == qualified {
+                    name = field_child(t, f, l.f_name)
+                    receiver = rs_text_at(t, src, field_child(t, f, f_scope))
+                }
+                if name != NONE && (t.nodes[name.to_u64()].kind == template_function || t.nodes[name.to_u64()].kind == template_method) {
+                    name = field_child(t, name, l.f_name)
+                }
+                if name != NONE {
+                    let called = rs_text_at(t, src, name)
+                    if receiver.len() > 0 || !rs_covered(b.locals, called, n.start) { rs_refer(mut b, .Call, called, receiver, owner, n.line, written) }
+                }
+            }
+        }
+    }
+    let done = move b.out
+    done
+}

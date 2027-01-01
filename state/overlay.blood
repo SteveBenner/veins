@@ -1,0 +1,298 @@
+namespace veins
+
+const LAY_MAGIC: u32 = 1380405846
+const LAY_VERSION: u32 = 1
+const LAY_HEADER: u64 = 64
+const LAY_SPAN: u64 = 64
+
+fn lay_push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+fn lay_full_spans(g: Graph, inner: Graph, spans: [StoreSpan]) -> Vec<StoreSpan> {
+    let out: Vec<StoreSpan> = []
+    let last = store_blank_span()
+    for p in spans {
+        let own = p
+        let from = p.raw_symbol
+        let to = p.raw_symbol + p.symbols
+        let (edge, edge_end) = if p.layer == 0 { lay_reach(g, STORE_EDGE_STARTS, from, to) } else { lay_reach(inner, STORE_EDGE_STARTS, from, to) }
+        let (loose, loose_end) = if p.layer == 0 { lay_reach(g, STORE_LOOSE_STARTS, from, to) } else { lay_reach(inner, STORE_LOOSE_STARTS, from, to) }
+        let action = if p.layer == 0 { lay_action(g, from) } else { lay_action(inner, from) }
+        let action_end = if p.layer == 0 { lay_action(g, to) } else { lay_action(inner, to) }
+        own = StoreSpan {
+            edge: last.edge + last.edges
+            raw_edge: edge
+            edges: edge_end - edge
+            loose: last.loose + last.looses
+            raw_loose: loose
+            looses: loose_end - loose
+            action: last.action + last.actions
+            raw_action: action
+            actions: action_end - action
+            ..p
+        }
+        out.push(own)
+        last = own
+    }
+    out
+}
+
+fn lay_reach(g: Graph, section: u64, from: u32, to: u32) -> (u32, u32) {
+    (store_field(g, 0, section, from.to_u64(), 0), store_field(g, 0, section, to.to_u64(), 0))
+}
+
+fn lay_action(g: Graph, symbol: u32) -> u32 {
+    let low: u64 = 0
+    let high = store_rows(g, 0, STORE_ACTION_ROWS)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if store_field(g, 0, STORE_ACTION_ROWS, middle, 2) < symbol { low = middle + 1 } else { high = middle }
+    }
+    low.to_u32()
+}
+
+fn lay_encode(g: Graph, side: RlSide, changes: [TreeChange], now_ns: i64) -> Vec<u8> needs { std.sys.Stdio } {
+    let linked = Linked { qualified: [], edges: [], loose: [], actions: [] }
+    for own in side.qualified { for text in own { linked.qualified.push(text.clone()) } }
+    for e in side.out.edges { linked.edges.push(Edge { source: lay_lower(side, e.source), ..e }) }
+    for r in side.out.loose { linked.loose.push(LooseRef { source: lay_lower(side, r.source), ..r.clone() }) }
+    for r in side.out.actions { linked.actions.push(ActionRow { source: lay_lower(side, r.source), ..r.clone() }) }
+    let body = encode_graph(side.files, side.facts, linked, "", now_ns)
+    lay_finish(g, side.spans, side.moved, changes, body)
+}
+
+fn lay_reuse(g: Graph, pairs: [RlPair], changes: [TreeChange], now_ns: i64) -> Vec<u8> needs { std.sys.Stdio } {
+    let files: Vec<SourceFile> = []
+    let facts: Vec<Facts> = []
+    let raws: Vec<u32> = []
+    let counts: Vec<u32> = []
+    let moved: Map<u32, u32> = Map.new()
+    let linked = Linked { qualified: [], edges: [], loose: [], actions: [] }
+    for p in pairs {
+        let start = rl_first_symbol(g, p.raw)
+        let count = p.after.symbols.len().to_u32()
+        if count != p.was.symbol_count || count == 0 { return [] }
+        let offset = linked.qualified.len().to_u32()
+        files.push(p.now.clone())
+        facts.push(p.after.clone())
+        raws.push(p.raw)
+        counts.push(count)
+        for id in start..start + count {
+            let local = offset + (id - start)
+            moved.insert(id, id)
+            linked.qualified.push(store_str(g, 0, STORE_SYMBOLS, id.to_u64(), 1))
+            for e in edges_from(g, id) { linked.edges.push(Edge { source: local, ..e }) }
+            for item in move loose_from(g, id) { linked.loose.push(LooseRef { source: local, ..item }) }
+        }
+        for i in lay_action(g, start)..lay_action(g, start + count) {
+            let k = i.to_u64()
+            let .Some(action) = store_action(store_field(g, 0, STORE_ACTION_ROWS, k, 4)) else { return [] }
+            linked.actions.push(ActionRow {
+                source: offset + (store_field(g, 0, STORE_ACTION_ROWS, k, 2) - start)
+                line: store_field(g, 0, STORE_ACTION_ROWS, k, 3)
+                action
+                name: store_str(g, 0, STORE_ACTION_ROWS, k, 0)
+                operand: store_str(g, 0, STORE_ACTION_ROWS, k, 1)
+            })
+        }
+    }
+    let spans = rl_spans(g, files, raws, counts, [])
+    let body = encode_graph(files, facts, linked, "", now_ns)
+    lay_finish(g, spans, moved, changes, body)
+}
+
+fn lay_finish(g: Graph, layout: [StoreSpan], relocations: Map<u32, u32>, changes: [TreeChange], body: Vec<u8>) -> Vec<u8> needs { std.sys.Stdio } {
+    let opened = try graph_from_bytes(body.clone())
+    let spans: Vec<StoreSpan> = []
+    if move opened is .Ok(inner) {
+        spans = lay_full_spans(g, inner, layout)
+        let into: Vec<u64> = []
+        for i in 0..store_rows(inner, 0, STORE_EDGES) { into.push((store_field(inner, 0, STORE_EDGES, i, 1).to_u64() << 32) | i) }
+        into.sort_u64()
+        close_graph(move inner)
+        return lay_write(g, relocations, spans, into, changes, body)
+    }
+    []
+}
+
+fn lay_lower(side: RlSide, s: u32) -> u32 {
+    let p = store_span_at(side.spans, s, 1)
+    s - p.symbol + p.raw_symbol
+}
+
+fn lay_write(g: Graph, relocations: Map<u32, u32>, spans: [StoreSpan], into: [u64], changes: [TreeChange], body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(LAY_HEADER + spans.len() * LAY_SPAN + into.len() * 4 + body.len() + 4096)
+    for _ in 0..LAY_HEADER / 8 { out.push_u64_le(0) }
+    for p in spans {
+        for x in [p.layer, p.count, p.file, p.raw_file, p.symbol, p.raw_symbol, p.symbols, p.edge, p.raw_edge, p.edges, p.loose, p.raw_loose, p.looses, p.action, p.raw_action, p.actions] { out.push_u32_le(x) }
+    }
+    let moved: Vec<u64> = []
+    for (raw, to) in relocations.entries() { moved.push(ln_key(raw, to)) }
+    moved.sort_u64()
+    for row in moved {
+        out.push_u32_le((row >> 32).to_u32())
+        out.push_u32_le(row.to_u32())
+    }
+    for x in into { out.push_u32_le(x.to_u32()) }
+    for x in changes {
+        out.push_u32_le(match x.fate {
+            .Changed => 0
+            .Added => 1
+            .Gone => 2
+        })
+        out.push_u32_le(store_language_code(x.file.language))
+        out.push_u32_le(x.file.lines)
+        out.push_u64_le(x.file.size)
+        out.push_u64_le(x.file.mtime_ns.to_u64())
+        out.push_u64_le(x.file.inode)
+        lay_push_text(mut out, x.path)
+        lay_push_text(mut out, x.file.path)
+        lay_push_text(mut out, x.file.oid)
+        lay_push_text(mut out, x.file.unreadable)
+    }
+    let inner = out.len()
+    out.push_bytes(body)
+    out.put_u32_le(0, LAY_MAGIC)
+    out.put_u32_le(4, LAY_VERSION)
+    out.put_u64_le(8, out.len())
+    out.put_u64_le(24, graph_id(g))
+    out.put_u32_le(32, spans.len().to_u32())
+    out.put_u32_le(36, moved.len().to_u32())
+    out.put_u32_le(40, into.len().to_u32())
+    out.put_u32_le(44, changes.len().to_u32())
+    out.put_u64_le(48, inner)
+    out.put_u64_le(16, std.hash.xxh64(out.view_of()[24..], 0))
+    out.into_vec()
+}
+
+pub fn overlay_path(root: str, c: Checkout) -> str { "${graph_path(root, c)}.over" }
+
+fn lay_span(bytes: [u8], at: u64) -> StoreSpan {
+    let x: [u32; 16] = [0; 16]
+    for i in 0..16 { x[i] = std.bytes.load_u32_le(bytes, at + i * 4) }
+    StoreSpan { layer: x[0], count: x[1], file: x[2], raw_file: x[3], symbol: x[4], raw_symbol: x[5], symbols: x[6], edge: x[7], raw_edge: x[8], edges: x[9], loose: x[10], raw_loose: x[11], looses: x[12], action: x[13], raw_action: x[14], actions: x[15] }
+}
+
+fn lay_within(from: u32, count: u32, limit: u64) -> bool { from.to_u64() + count.to_u64() <= limit }
+
+fn lay_start(bytes: [u8], starts: [u64], section: u64, row: u32, field: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, starts[section] + row.to_u64() * STORE_ROW_SIZES[section % STORE_SECTIONS] + field * 4)
+}
+
+fn lay_check(g: Graph, bytes: [u8], mut starts: Vec<u64>, mut counts: Vec<u64>, mut spans: Vec<StoreSpan>, mut side: [u64; 4], mut sums: [u32; 4]) fails { Refusal } {
+    store_check_head(bytes, LAY_MAGIC, LAY_VERSION, LAY_HEADER)?
+    if std.bytes.load_u64_le(bytes, 16) != std.hash.xxh64(bytes[24..], 0) { fail Refusal.Corrupt }
+    if std.bytes.load_u64_le(bytes, 24) != graph_id(g) { fail Refusal.WrongVersion }
+    let count = std.bytes.load_u32_le(bytes, 32).to_u64()
+    let moved = std.bytes.load_u32_le(bytes, 36).to_u64()
+    let into = std.bytes.load_u32_le(bytes, 40).to_u64()
+    let inner = std.bytes.load_u64_le(bytes, 48)
+    side[0] = LAY_HEADER + count * LAY_SPAN
+    side[1] = moved
+    side[2] = side[0] + moved * 8
+    side[3] = inner
+    if count == 0 || inner > bytes.len() || side[2] + into * 4 > inner { fail Refusal.Corrupt }
+    store_check_graph(bytes[inner..], mut starts, mut counts, inner)?
+    if into != counts[STORE_SECTIONS + STORE_EDGES] { fail Refusal.Corrupt }
+    let ends: [u32; 5] = [0; 5]
+    let raws: [u32; 2] = [0, 0]
+    for i in 0..count {
+        let p = lay_span(bytes, LAY_HEADER + i * LAY_SPAN)
+        if p.layer > 1 || p.count == 0 { fail Refusal.Corrupt }
+        let at = p.layer.to_u64() * STORE_SECTIONS
+        let fits = lay_within(p.raw_file, p.count, counts[at + STORE_FILES]) && lay_within(p.raw_symbol, p.symbols, counts[at + STORE_SYMBOLS])
+            && lay_within(p.raw_edge, p.edges, counts[at + STORE_EDGES]) && lay_within(p.raw_loose, p.looses, counts[at + STORE_LOOSE])
+            && lay_within(p.raw_action, p.actions, counts[at + STORE_ACTION_ROWS])
+        let follows = p.file == ends[0] && p.symbol == ends[1] && p.edge == ends[2] && p.loose == ends[3] && p.action == ends[4] && p.raw_file >= raws[p.layer.to_u64()]
+        if !fits || !follows { fail Refusal.Corrupt }
+        let own: [u8] = if p.layer == 0 { g.map.view_of() } else { bytes }
+        let last = p.raw_file + p.count
+        let end = if last.to_u64() == counts[at + STORE_FILES] { counts[at + STORE_SYMBOLS].to_u32() } else { lay_start(own, starts, at + STORE_FILES, last, 11) }
+        let whole = lay_start(own, starts, at + STORE_FILES, p.raw_file, 11) == p.raw_symbol && end == p.raw_symbol + p.symbols
+        let edged = lay_start(own, starts, at + STORE_EDGE_STARTS, p.raw_symbol, 0) == p.raw_edge && lay_start(own, starts, at + STORE_EDGE_STARTS, p.raw_symbol + p.symbols, 0) == p.raw_edge + p.edges
+        let loosed = lay_start(own, starts, at + STORE_LOOSE_STARTS, p.raw_symbol, 0) == p.raw_loose && lay_start(own, starts, at + STORE_LOOSE_STARTS, p.raw_symbol + p.symbols, 0) == p.raw_loose + p.looses
+        if !whole || !edged || !loosed { fail Refusal.Corrupt }
+        let total = p.file.to_u64() + p.count.to_u64() + p.symbol.to_u64() + p.symbols.to_u64() + p.edge.to_u64() + p.edges.to_u64() + p.loose.to_u64() + p.looses.to_u64()
+        if total >= 2147483648 { fail Refusal.Corrupt }
+        ends[0] = p.file + p.count
+        ends[1] = p.symbol + p.symbols
+        ends[2] = p.edge + p.edges
+        ends[3] = p.loose + p.looses
+        ends[4] = p.action + p.actions
+        raws[p.layer.to_u64()] = p.raw_file + p.count
+        spans.push(p)
+    }
+    for i in 0..moved { if std.bytes.load_u32_le(bytes, side[0] + i * 8 + 4) >= ends[1] { fail Refusal.Corrupt } }
+    for i in 0..4 { sums[i] = ends[i] }
+}
+
+pub fn layers_from(move base: Graph, move overlay: Vec<u8>) -> Graph needs { std.sys.Stdio } fails { Refusal } {
+    lay_over(move base, std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move overlay)), true)?
+}
+
+fn lay_over(move base: Graph, move over: std.ReadMap, strict: bool) -> Graph needs { std.sys.Stdio } fails { Refusal } {
+    let starts = base.starts.clone()
+    let counts = base.counts.clone()
+    let spans: Vec<StoreSpan> = []
+    let side: [u64; 4] = [0; 4]
+    let sums: [u32; 4] = [0; 4]
+    let checked = try lay_check(base, over.view_of(), mut starts, mut counts, mut spans, mut side, mut sums)
+    if checked is .Err(e) {
+        store_unmap(move over)
+        if !strict { return move base }
+        close_graph(move base)
+        fail e
+    }
+    let Graph { map, over: blank, .. } = move base
+    store_unmap(move blank)
+    let low = [p for p in spans if p.layer == 0]
+    let high = [p for p in spans if p.layer == 1]
+    Graph { map: move map, over: move over, starts: move starts, counts: move counts, spans: move spans, low: move low, high: move high, sums, side }
+}
+
+pub fn open_layers(base_path: str, over_path: str) -> Graph needs { std.sys.Stdio, std.sys.Fs } fails { Refusal } {
+    let base = open_graph(base_path)?
+    let over = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(over_path))
+    if move over is .Ok(map) { return lay_over(move base, move map, false)? }
+    base
+}
+
+fn lay_text(bytes: [u8], mut at: u64) -> str {
+    if at + 4 > bytes.len() { return "" }
+    let size = std.bytes.load_u32_le(bytes, at).to_u64()
+    at += 4
+    if size > bytes.len() - at { return "" }
+    at += size
+    std.text.from_utf8_lossy(bytes[at - size..at])
+}
+
+pub fn overlay_changes(g: Graph) -> Vec<TreeChange> {
+    let out: Vec<TreeChange> = []
+    if !graph_is_layered(g) { return out }
+    let bytes = g.over.view_of()
+    let count = std.bytes.load_u32_le(bytes, 44)
+    let at = g.side[2] + std.bytes.load_u32_le(bytes, 40).to_u64() * 4
+    let own = bytes[0..g.side[3]]
+    for _ in 0..count {
+        if at + 36 > own.len() { break }
+        let fate: Fate = match std.bytes.load_u32_le(own, at) {
+            0 => .Changed
+            1 => .Added
+            _ => .Gone
+        }
+        let language = store_language(std.bytes.load_u32_le(own, at + 4)) ?? .Unknown
+        let lines = std.bytes.load_u32_le(own, at + 8)
+        let size = std.bytes.load_u64_le(own, at + 12)
+        let mtime_ns = std.bytes.load_u64_le(own, at + 20).to_i64()
+        let inode = std.bytes.load_u64_le(own, at + 28)
+        at += 36
+        let path = lay_text(own, mut at)
+        let file_path = lay_text(own, mut at)
+        let oid = lay_text(own, mut at)
+        let unreadable = lay_text(own, mut at)
+        out.push(TreeChange { path, fate, file: SourceFile { path: file_path, oid, size, mtime_ns, inode, language, lines, first_symbol: 0, symbol_count: 0, unreadable } })
+    }
+    out
+}

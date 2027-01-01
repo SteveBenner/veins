@@ -1,0 +1,268 @@
+namespace veins
+
+const RE_TRACE_USAGE: str = "trace FROM TO"
+const RE_PATHS_SHOWN: u64 = 3
+const RE_PATHS_TRIED: u64 = 50
+const RE_WAYS_KEPT: u64 = 8
+
+struct ReWay {
+    paths: Vec<Vec<Edge>>
+    many: bool
+}
+
+fn re_all_of(g: Graph, ids: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for id in ids {
+        for m in re_with_members(g, id) { if seen.insert(m) { out.push(m) } }
+    }
+    out
+}
+
+fn re_add_way(mut into: Map<u32, Vec<Edge>>, e: Edge) {
+    let ways = into.lookup(e.target) ?? []
+    for w in mut ways {
+        if w.source != e.source { continue }
+        if re_certainty_rank(e.certainty) < re_certainty_rank(w.certainty) { w = e }
+        into.insert(e.target, ways)
+        return
+    }
+    if ways.len() < RE_WAYS_KEPT { ways.push(e) }
+    into.insert(e.target, ways)
+}
+
+struct GmSide {
+    level: Map<u32, u32>
+    border: Vec<u32>
+    depth: u32
+    work: u64
+}
+
+struct GmMeet {
+    found: bool
+    ahead: GmSide
+    behind: GmSide
+    into: Map<u32, Vec<Edge>>
+    ends: Vec<Edge>
+}
+
+fn gm_side(ids: [u32]) -> GmSide {
+    let out = GmSide { level: Map.new(), border: [], depth: 0, work: 0 }
+    for id in ids {
+        if out.level.contains(id) { continue }
+        out.level.insert(id, 0)
+        out.border.push(id)
+    }
+    out
+}
+
+fn gm_is_step(e: Edge, weakest: Certainty) -> bool {
+    e.kind is .Call | .Construct && re_certainty_rank(e.certainty) <= re_certainty_rank(weakest)
+}
+
+fn gm_note_step(mut side: GmSide, mut into: Map<u32, Vec<Edge>>, mut next: Vec<u32>, e: Edge) {
+    let seen = side.level.get(e.target) ?? NONE
+    if seen == NONE {
+        side.level.insert(e.target, side.depth)
+        next.push(e.target)
+        seen = side.depth
+    }
+    if seen == side.depth { re_add_way(mut into, e) }
+}
+
+fn gm_grow_ahead(g: Graph, weakest: Certainty, mut m: GmMeet) {
+    m.ahead.depth += 1
+    let next: Vec<u32> = []
+    for id in m.ahead.border {
+        let edges = edges_from(g, id)
+        m.ahead.work += edges.len()
+        for e in edges {
+            if !gm_is_step(e, weakest) { continue }
+            let left = m.behind.level.get(e.target) ?? NONE
+            if left != NONE { m.found = true }
+            if left == 0 {
+                gm_put_end(mut m.ends, e)
+                continue
+            }
+            gm_note_step(mut m.ahead, mut m.into, mut next, e)
+        }
+    }
+    m.ahead.border = next
+}
+
+fn gm_grow_behind(g: Graph, weakest: Certainty, mut m: GmMeet) {
+    m.behind.depth += 1
+    let next: Vec<u32> = []
+    for id in m.behind.border {
+        let edges = edges_into(g, id)
+        m.behind.work += edges.len()
+        for e in edges {
+            if !gm_is_step(e, weakest) { continue }
+            if (m.ahead.level.get(e.source) ?? NONE) == m.ahead.depth { m.found = true }
+            if m.behind.level.contains(e.source) { continue }
+            m.behind.level.insert(e.source, m.behind.depth)
+            next.push(e.source)
+        }
+    }
+    m.behind.border = next
+}
+
+fn gm_steps(g: Graph, starts: u64, ids: [u32]) -> u64 {
+    let n: u64 = 0
+    for id in ids { n += edge_span(g, starts, id) }
+    n
+}
+
+fn gm_meet(g: Graph, from: [u32], to: [u32], weakest: Certainty) -> GmMeet {
+    let m = GmMeet { found: false, ahead: gm_side(from), behind: gm_side(to), into: Map.new(), ends: [] }
+    while !m.found && m.ahead.border.len() > 0 && m.behind.border.len() > 0 {
+        if gm_steps(g, STORE_EDGE_STARTS, m.ahead.border) <= gm_steps(g, STORE_INTO_STARTS, m.behind.border) * 2 {
+            gm_grow_ahead(g, weakest, mut m)
+        } else {
+            gm_grow_behind(g, weakest, mut m)
+        }
+    }
+    m
+}
+
+fn gm_put_end(mut ends: Vec<Edge>, e: Edge) {
+    for x in ends { if x.source == e.source && x.target == e.target { return } }
+    if ends.len() < RE_PATHS_TRIED { ends.push(e) }
+}
+
+fn gm_replay(g: Graph, weakest: Certainty, mut m: GmMeet) {
+    let border: Vec<u32> = []
+    for id in m.ahead.border {
+        let left = m.behind.level.get(id) ?? NONE
+        if left == m.behind.depth || left == 0 { border.push(id) }
+    }
+    for left in 1..=m.behind.depth {
+        let want = m.behind.depth - left
+        m.ahead.depth += 1
+        let next: Vec<u32> = []
+        for id in border {
+            let edges = edges_from(g, id)
+            m.ahead.work += edges.len()
+            for e in edges {
+                if !gm_is_step(e, weakest) || (m.behind.level.get(e.target) ?? NONE) != want { continue }
+                if want == 0 { gm_put_end(mut m.ends, e) } else { gm_note_step(mut m.ahead, mut m.into, mut next, e) }
+            }
+        }
+        border = next
+    }
+}
+
+fn re_search_forward(g: Graph, from: [u32], to: [u32], weakest: Certainty) -> ReWay {
+    let m = gm_meet(g, from, to, weakest)
+    if !m.found { return ReWay { paths: [], many: false } }
+    gm_replay(g, weakest, mut m)
+    re_unwind(m.into, m.ahead.level, m.ends)
+}
+
+fn re_unwind(into: Map<u32, Vec<Edge>>, level: Map<u32, u32>, ends: [Edge]) -> ReWay {
+    let out = ReWay { paths: [], many: false }
+    let open: Vec<Vec<Edge>> = []
+    for i in 0..ends.len() {
+        let alone: Vec<Edge> = [ends[ends.len() - 1 - i]]
+        open.push(alone)
+    }
+    while open.try_pop() is .Some(path) {
+        if out.paths.len() == RE_PATHS_TRIED {
+            out.many = true
+            break
+        }
+        let head = path[path.len() - 1]
+        if (level.get(head.source) ?? 0) == 0 {
+            let whole = path.clone()
+            whole.reverse()
+            out.paths.push(whole)
+            continue
+        }
+        let ways = into.lookup(head.source) ?? []
+        for i in 0..ways.len() {
+            let longer = path.clone()
+            longer.push(ways[ways.len() - 1 - i])
+            open.push(longer)
+        }
+    }
+    out.paths.sort_by { a, b => re_path_rank(a).cmp(re_path_rank(b)) }
+    out
+}
+
+fn re_path_rank(path: [Edge]) -> u64 {
+    let n: u64 = 0
+    for e in path {
+        n += match e.certainty {
+            .Proven => 0
+            .Inferred => 1
+            .Ambiguous => 1000
+        }
+    }
+    n
+}
+
+fn re_find_way(g: Graph, from: [u32], to: [u32]) -> ReWay {
+    let sure = re_search_forward(g, from, to, .Inferred)
+    if sure.paths.len() > 0 { sure } else { re_search_forward(g, from, to, .Ambiguous) }
+}
+
+fn re_edge_text(g: Graph, e: Edge) -> str {
+    re_step_text(g, ReStep {
+        id: e.source
+        target: e.target
+        line: e.line
+        kind: e.kind
+        certainty: e.certainty
+        own: e.certainty
+        depth: 0
+        candidates: re_candidates(g, e)
+    })
+}
+
+fn re_put_way(g: Graph, way: ReWay, from: str, to: str, mut a: Answer) {
+    let shown = std.num.min(way.paths.len(), RE_PATHS_SHOWN)
+    let steps = way.paths[0].len()
+    let all = if way.many { "more than ${way.paths.len()}" } else { "${way.paths.len()}" }
+    let paths = if way.paths.len() == 1 { "1 shortest path" } else if shown == way.paths.len() { "$shown shortest paths" } else { "$shown of $all shortest paths" }
+    a.lines.push("$from reaches $to in ${re_many(steps, "step")}, $paths")
+    for i in 0..shown {
+        if shown > 1 { a.lines.push("path ${i + 1}") }
+        for e in way.paths[i] { a.lines.push("  ${re_edge_text(g, e)}") }
+    }
+    let middle = way.paths[0][steps / 2]
+    let id = if symbol_kind(g, middle.source) == .File { middle.target } else { middle.source }
+    a.next = "veins pack ${shell_word(shown_name(symbol_row(g, id)))}"
+}
+
+fn re_trace(g: Graph, from: str, to: str) -> Answer {
+    let a = re_named(g, from, "")
+    if a.len() == 0 { return re_unknown_name(g, from, "") }
+    let b = re_named(g, to, "")
+    if b.len() == 0 { return re_unknown_name(g, to, "") }
+    let starts = re_all_of(g, a)
+    let ends = re_all_of(g, b)
+    let out = answer_new()
+    let there = re_find_way(g, starts, ends)
+    if there.paths.len() > 0 {
+        re_put_way(g, there, from, to, mut out)
+        return out
+    }
+    let back = re_find_way(g, ends, starts)
+    if back.paths.len() > 0 {
+        out.lines.push("no calls lead from $from to $to, but the other way round")
+        re_put_way(g, back, to, from, mut out)
+        return out
+    }
+    let none = nothing("no calls lead from $from to $to or back, searched ${re_many(edge_count(g).to_u64(), "edge")}")
+    none.next = "veins impact ${shell_word(to)}"
+    none
+}
+
+pub fn cmd_trace(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let a = read_args(args, [], [])
+    if a.wrong.len() > 0 || a.words.len() != 2 { return usage(RE_TRACE_USAGE) }
+    let s = open_session(find_checkout(start)?)?
+    let out = re_trace(s.graph, a.words[0], a.words[1])
+    close_session(move s)
+    out
+}

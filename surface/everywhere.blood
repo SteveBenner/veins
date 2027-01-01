@@ -1,0 +1,456 @@
+namespace veins
+
+struct PaDef {
+    repo: u32
+    place: str
+    kind: SymbolKind
+    name: str
+    qualified: str
+    owner: str
+    points: Vec<str>
+    member_uses: u64
+}
+
+struct PaUse {
+    repo: u32
+    path: str
+    line: u32
+    who: str
+    kind: RefKind
+    text: str
+    certainty: Certainty
+    candidates: u64
+    target: u32
+}
+
+struct PaImport {
+    parts: Vec<str>
+    name: str
+    local: str
+}
+
+struct PaScope {
+    imports: Vec<PaImport>
+    types: Map<str, str>
+}
+
+struct PaHome {
+    defs: Vec<PaDef>
+    uses: Vec<PaUse>
+    unread: Vec<str>
+}
+
+struct PaAway {
+    uses: Vec<PaUse>
+    unlike: u64
+}
+
+fn pa_folded(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in s {
+        if b == '-' || b == '_' || b == '@' { continue }
+        out.push_byte(std.text.ascii_lower(b))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn pa_parts(text: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        let cut = i == text.len() || !(is_word_byte(text[i]) || text[i] == '-' || text[i] == '@' || text[i] == '?' || text[i] == '!')
+        if !cut { continue }
+        if i > from { out.push(std.text.from_utf8_lossy(text[from..i])) }
+        from = i + 1
+    }
+    out
+}
+
+fn pa_is_common_folder(part: str) -> bool {
+    match part {
+        "src" | "lib" | "app" | "apps" | "main" | "test" | "tests" | "spec" | "bin" | "exe" | "crates" | "packages" => true
+        "core" | "common" | "util" | "utils" | "shared" | "server" | "client" | "web" | "ui" | "config" | "scripts" => true
+        "tools" | "docs" | "index" | "mod" | "cli" | "api" | "models" | "public" | "components" => true
+        _ => part.len() < 3
+    }
+}
+
+fn pa_point(mut into: Vec<str>, part: str) {
+    let folded = pa_folded(part)
+    if !pa_is_common_folder(folded) && !into.contains(folded) { into.push(folded) }
+}
+
+fn pa_points(repo: str, path: str, qualified: str) -> Vec<str> {
+    let out: Vec<str> = []
+    pa_point(mut out, repo)
+    let folders = std.text.split(path, "/")
+    for i in 1..folders.len() {
+        let before = folders[i - 1]
+        if before == "lib" && path.ends_with(".rb") { pa_point(mut out, std.text.split(folders[i], ".")[0]) }
+        if folders[i] == "src" || folders[i] == "lib" { pa_point(mut out, before) }
+    }
+    let parts = pa_parts(qualified)
+    if parts.len() > 1 && std.bytes.find_byte(qualified, 0, qualified.len(), ':') < qualified.len() { pa_point(mut out, parts[0]) }
+    out
+}
+
+fn pa_packages(g: Graph) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..file_count(g) {
+        let path = file_row(g, i).path
+        let file = std.path.file_name(path) ?? ""
+        if file.ends_with(".gemspec") {
+            pa_point(mut out, file[0..file.len() - 8])
+        } else if file == "Cargo.toml" || file == "package.json" || file == "pyproject.toml" {
+            pa_point(mut out, std.path.file_name(std.path.parent(path) ?? "") ?? "")
+        }
+    }
+    out
+}
+
+fn pa_is_defined(k: SymbolKind) -> bool { !(k is .File | .Key | .Section) }
+
+fn pa_defined_as(g: Graph, name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let firm = false
+    for id in symbols_named(g, name) {
+        let kind = symbol_kind(g, id)
+        if !pa_is_defined(kind) || pa_left_out(file_row(g, symbol_file(g, id)).path) { continue }
+        if !(kind is .Variable | .Field) { firm = true }
+        out.push(id)
+    }
+    if firm { out.retain { id => !(symbol_kind(g, id) is .Variable | .Field) } }
+    out
+}
+
+fn pa_ref_word(k: RefKind) -> str {
+    match k {
+        .Call => "calls"
+        .Construct => "constructs"
+        .Import => "imports"
+        .Inherit => "inherits"
+        .TypeUse => "has the type"
+        .ValueUse => "uses"
+        .Mention => "mentions"
+    }
+}
+
+fn pa_who(g: Graph, id: u32) -> str {
+    if symbol_kind(g, id) is .File { "" } else { shown_name(symbol_row(g, id)) }
+}
+
+fn pa_home_uses(g: Graph, repo: u32, def: u32, id: u32, mut out: PaHome) {
+    for e in edges_into(g, id) {
+        let path = file_row(g, symbol_file(g, e.source)).path
+        let ambiguous = e.certainty is .Ambiguous
+        let candidates: u64 = 0
+        if ambiguous {
+            for x in edges_from(g, e.source) {
+                if x.line == e.line && x.kind == e.kind && x.certainty is .Ambiguous && symbol_row(g, x.target).name == symbol_row(g, id).name { candidates += 1 }
+            }
+        }
+        out.uses.push(PaUse {
+            repo: repo
+            path: path
+            line: e.line
+            who: pa_who(g, e.source)
+            kind: e.kind
+            text: shown_name(symbol_row(g, id))
+            certainty: e.certainty
+            candidates: candidates
+            target: def
+        })
+    }
+}
+
+fn pa_member_uses(g: Graph, s: SymbolRow) -> u64 {
+    if !(s.kind is .Module | .Class | .Struct | .Enum | .Interface | .Trait) { return 0 }
+    let f = file_row(g, s.file)
+    let n: u64 = 0
+    for id in s.id + 1..f.first_symbol + f.symbol_count {
+        if symbol_owner(g, id) != s.id { continue }
+        for e in edges_into(g, id) {
+            if !(e.certainty is .Ambiguous) && symbol_owner(g, e.source) != s.id && e.source != s.id { n += 1 }
+        }
+    }
+    n
+}
+
+fn pa_def_line(d: PaDef) -> str {
+    let members = if d.member_uses == 0 { "" } else { ", its members are used ${pa_counted(d.member_uses, "time", "times")} from outside" }
+    "${d.place} ${kind_word(d.kind)} ${d.qualified}$members"
+}
+
+fn pa_home(root: str, c: Checkout, repo: u32, name: str) -> PaHome needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let out = PaHome { defs: [], uses: [], unread: [] }
+    let lead = if repo == 0 { "" } else { "${c.name}:" }
+    match move (try open_session_at(root, c)) {
+        .Ok(s) => {
+            let ids = pa_defined_as(s.graph, name)
+            let packages: Vec<str> = []
+            if ids.len() > 0 { packages = pa_packages(s.graph) }
+            for id in ids {
+                let row = symbol_row(s.graph, id)
+                let path = file_row(s.graph, row.file).path
+                pa_home_uses(s.graph, repo, out.defs.len().to_u32(), id, mut out)
+                let points = pa_points(c.name, path, row.qualified)
+                for p in packages { pa_point(mut points, p) }
+                out.defs.push(PaDef {
+                    repo: repo
+                    place: "$lead${pa_lines(path, row.start_line, row.end_line)}"
+                    kind: row.kind
+                    name: row.name.clone()
+                    qualified: shown_name(row)
+                    owner: if row.owner == NONE || symbol_kind(s.graph, row.owner) is .File { "" } else { symbol_row(s.graph, row.owner).name }
+                    points: points
+                    member_uses: pa_member_uses(s.graph, row)
+                })
+            }
+            out.unread = pa_unread(s, lead)
+            close_session(move s)
+        }
+        .Err(e) => out.unread.push("$lead${c.root} (${refusal_word(e)})")
+    }
+    out
+}
+
+fn pa_keys(defs: [PaDef]) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    for d in defs {
+        let _ = out.insert(d.name.clone())
+        let _ = out.insert(d.qualified.clone())
+        for i in 0..d.qualified.len() {
+            let b = d.qualified.byte(i)
+            if (b == ':' || b == '.' || b == '#') && i + 1 < d.qualified.len() && is_word_byte(d.qualified.byte(i + 1)) {
+                let _ = out.insert(d.qualified[i + 1..].clone())
+            }
+        }
+        if d.owner.len() > 0 {
+            for sep in ["::", "#", "."] { let _ = out.insert("${d.owner}$sep${d.name}") }
+        }
+    }
+    out.items_view().to_vec()
+}
+
+fn pa_scope(root: str, g: Graph, file: u32) -> PaScope needs { std.sys.Fs } {
+    let out = PaScope { imports: [], types: Map.new() }
+    let f = file_row(g, file)
+    let .Some(facts) = cached_facts(root, f.oid, f.language) else { return out }
+    for i in facts.imports {
+        let local = if i.alias.len() > 0 { i.alias.clone() } else { i.name.clone() }
+        out.imports.push(PaImport { parts: pa_parts(i.path), name: i.name.clone(), local: local })
+    }
+    for b in facts.bindings {
+        if b.type_name.len() > 0 { out.types.insert(b.name.clone(), b.type_name.clone()) }
+    }
+    out
+}
+
+fn pa_names_any(parts: [str], points: [str]) -> bool {
+    for p in parts { if listed(points, pa_folded(p)) { return true } }
+    false
+}
+
+fn pa_fit_import(d: PaDef, i: PaImport, head: str, bare: bool) -> Option<Certainty> {
+    if !pa_names_any(i.parts, d.points) { return .None }
+    if head.len() > 0 && i.local == head { return if !bare || i.name == d.name { .Some(.Inferred) } else { .None } }
+    if i.name.len() == 0 || i.name == "*" { .Some(.Ambiguous) } else { .None }
+}
+
+fn pa_fit(d: PaDef, r: LooseRef, scope: PaScope) -> Option<Certainty> {
+    let mine = pa_parts(r.name)
+    if r.kind is .Import { return if pa_names_any(mine, d.points) { .Some(.Inferred) } else { .None } }
+    let through = pa_parts(r.receiver)
+    let typed = false
+    if through.len() == 1 && scope.types.get_cloned(through[0].replace("@", "")) is .Some(t) {
+        through = pa_parts(t)
+        typed = true
+    }
+    let bare = through.len() == 0 && mine.len() < 2
+    let head = if through.len() > 0 { through[0].clone() } else if mine.len() > 0 { mine[0].clone() } else { "" }
+    if !bare && listed(d.points, pa_folded(head)) { return .Some(.Inferred) }
+    let last = if through.len() > 0 { through[through.len() - 1].clone() } else if mine.len() > 1 { mine[mine.len() - 2].clone() } else { "" }
+    let same_type = d.owner.len() > 0 && pa_folded(last) == pa_folded(d.owner)
+    if !bare && d.owner.len() > 0 && !same_type { return .None }
+    let near = false
+    for i in scope.imports {
+        let .Some(c) = pa_fit_import(d, i, head, bare) else { continue }
+        if c is .Inferred { return .Some(c) }
+        near = true
+    }
+    if typed && !same_type { return .None }
+    if same_type || near { return .Some(.Ambiguous) }
+    let telling = r.kind is .Construct | .TypeUse | .Inherit || (r.kind is .Mention && d.name.len() > 5)
+    if bare && telling { .Some(.Ambiguous) } else { .None }
+}
+
+fn pa_written(l: Language, r: LooseRef) -> str {
+    if r.receiver.len() == 0 || r.receiver == "?" { return r.name.clone() }
+    let path = r.receiver.contains("::") || (l is .Ruby && rs_upper(r.receiver) && rs_upper(r.name))
+    if path { "${r.receiver}::${r.name}" } else { "${r.receiver}.${r.name}" }
+}
+
+fn pa_judge(g: Graph, repo: u32, r: LooseRef, defs: [PaDef], scope: PaScope) -> Option<PaUse> {
+    let certainty: Certainty = .Ambiguous
+    let candidates: u64 = 0
+    let target = NONE
+    for i in 0..defs.len() {
+        if defs[i].repo == repo { continue }
+        let .Some(fit) = pa_fit(defs[i], r, scope) else { continue }
+        if fit is .Inferred && !(certainty is .Inferred) {
+            certainty = .Inferred
+            candidates = 0
+            target = NONE
+        }
+        if fit != certainty { continue }
+        candidates += 1
+        if target == NONE { target = i.to_u32() }
+    }
+    if target == NONE { return .None }
+    let text = pa_written(file_row(g, symbol_file(g, r.source)).language, r)
+    .Some(PaUse {
+        repo: repo
+        path: file_row(g, symbol_file(g, r.source)).path
+        line: r.line
+        who: pa_who(g, r.source)
+        kind: r.kind
+        text: text
+        certainty: certainty
+        candidates: candidates
+        target: target
+    })
+}
+
+fn pa_away(root: str, c: Checkout, repo: u32, defs: [PaDef], keys: [str]) -> PaAway needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let out = PaAway { uses: [], unlike: 0 }
+    let opened = try open_session_at(root, c)
+    if move opened is .Ok(s) {
+        let known: Map<u32, PaScope> = Map.new()
+        for k in keys {
+            for r in loose_named(s.graph, k) {
+                let file = symbol_file(s.graph, r.source)
+                if file == NONE { continue }
+                let path = file_row(s.graph, file).path
+                if pa_left_out(path) { continue }
+                if !known.contains(file) { known.insert(file, pa_scope(root, s.graph, file)) }
+                let .Some(scope) = known.get_view(file) else { continue }
+                match pa_judge(s.graph, repo, r, defs, scope) {
+                    .Some(u) => out.uses.push(u)
+                    .None => out.unlike += 1
+                }
+            }
+        }
+        close_session(move s)
+    }
+    out
+}
+
+fn pa_rank(c: Certainty) -> u8 {
+    match c {
+        .Proven => 0
+        .Inferred => 1
+        .Ambiguous => 2
+    }
+}
+
+fn pa_use_order(a: PaUse, b: PaUse) -> std.Ordering {
+    if a.repo != b.repo { return a.repo.cmp(b.repo) }
+    if a.certainty != b.certainty { return pa_rank(a.certainty).cmp(pa_rank(b.certainty)) }
+    let by_path = a.path.cmp(b.path)
+    if by_path != .Equal { return by_path }
+    if a.line != b.line { a.line.cmp(b.line) } else { a.text.cmp(b.text) }
+}
+
+fn pa_note(u: PaUse) -> str {
+    match u.certainty {
+        .Proven => ""
+        .Inferred => " (inferred)"
+        .Ambiguous => " (ambiguous, ${pa_counted(std.num.max(u.candidates, 1), "candidate", "candidates")})"
+    }
+}
+
+fn pa_use_line(u: PaUse, lead: str) -> str {
+    let who = if u.who.len() == 0 { "" } else { "${u.who} " }
+    "  $lead${u.path}:${u.line} $who${pa_ref_word(u.kind)} ${u.text}${pa_note(u)}"
+}
+
+fn pa_put_uses(mut a: Answer, uses: [PaUse], names: [str], limit: u64) {
+    let at: u64 = 0
+    while at < uses.len() {
+        let repo = uses[at].repo
+        let lead = if repo == 0 { "" } else { "${names[repo.to_u64()]}:" }
+        let lines: Vec<str> = []
+        while at < uses.len() && uses[at].repo == repo {
+            lines.push(pa_use_line(uses[at], lead))
+            at += 1
+        }
+        a.lines.push("${pa_counted(lines.len(), "use", "uses")} in ${names[repo.to_u64()]}")
+        put_cut(mut a, lines, limit)
+    }
+}
+
+fn pa_summary(name: str, uses: [PaUse], names: [str]) -> str {
+    let counts: Vec<u64> = Vec.filled(names.len(), 0)
+    for u in uses { counts[u.repo.to_u64()] += 1 }
+    let parts: Vec<str> = []
+    for i in 0..names.len() { if counts[i] > 0 { parts.push("${names[i]} ${counts[i]}") } }
+    let searched = pa_counted(names.len(), "repository", "repositories")
+    if parts.len() == 0 { "$name: no uses in $searched" } else { "$name: used in ${std.text.join(parts, ", ")}; searched $searched" }
+}
+
+fn pa_put_elsewhere(mut a: Answer, defs: [PaDef], counts: [u64], limit: u64) {
+    let lines: Vec<str> = []
+    for i in 0..defs.len() {
+        if defs[i].repo != 0 { lines.push("  ${defs[i].place} ${kind_word(defs[i].kind)} ${defs[i].qualified}, ${pa_counted(counts[i], "use", "uses")}") }
+    }
+    if lines.len() == 0 { return }
+    a.lines.push("the same name is defined ${pa_counted(lines.len(), "time", "times")} in other repositories, with uses of its own")
+    put_cut(mut a, lines, limit)
+}
+
+pub fn cmd_find_all(name: str, limit: u64, start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let c = find_checkout(start)?
+    let repos = pa_own_first(c, workspace(c))
+    let root = store_root()?
+    let numbers: Vec<u32> = [i.to_u32() for i in 0..repos.len()]
+    let homes = std.tasks.par_map_dynamic(numbers, 1, { i => pa_home(root, repos[i.to_u64()], i, name) })
+    let defs: Vec<PaDef> = []
+    let uses: Vec<PaUse> = []
+    let unread: Vec<str> = []
+    for h in move homes {
+        let base = defs.len().to_u32()
+        for u in h.unread { unread.push(u.clone()) }
+        for u in mut h.uses { u.target += base }
+        uses.append_move(move h.uses)
+        defs.append_move(move h.defs)
+    }
+    let names = [r.name.clone() for r in repos]
+    if defs.len() == 0 {
+        let a = nothing("no definition of $name in ${pa_counted(repos.len(), "repository", "repositories")}: ${std.text.join(names, ", ")}")
+        pa_put_unread(mut a, unread)
+        return a
+    }
+    let keys = pa_keys(defs)
+    let away = std.tasks.par_map_dynamic(numbers, 1, { i => pa_away(root, repos[i.to_u64()], i, defs, keys) })
+    let unlike: u64 = 0
+    for w in move away {
+        unlike += w.unlike
+        uses.append_move(move w.uses)
+    }
+    uses.sort_by { x, y => pa_use_order(x, y) }
+    uses.dedup_by { x, y => x.repo == y.repo && x.path == y.path && x.line == y.line && x.kind == y.kind && x.text == y.text }
+    let own = [d.clone() for d in defs if d.repo == 0]
+    let counts: Vec<u64> = Vec.filled(defs.len(), 0)
+    for u in uses { counts[u.target.to_u64()] += 1 }
+    if own.len() > 0 { uses.retain { u => defs[u.target.to_u64()].repo == 0 } }
+    let a = answer_new()
+    a.lines.push(pa_summary(name, uses, names))
+    let shown = if own.len() > 0 { own.view_of() } else { defs.view_of() }
+    put_cut(mut a, [pa_def_line(d) for d in shown], limit)
+    pa_put_uses(mut a, uses, names, limit)
+    if own.len() > 0 { pa_put_elsewhere(mut a, defs, counts, limit) }
+    if unlike > 0 { a.lines.push("${pa_counted(unlike, "other reference", "other references")} to such a name, with a receiver or import that points elsewhere or nowhere") }
+    pa_put_unread(mut a, unread)
+    if defs[0].repo == 0 { a.next = "veins pack ${shell_word(defs[0].qualified)}" }
+    a
+}

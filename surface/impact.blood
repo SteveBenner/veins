@@ -1,0 +1,739 @@
+namespace veins
+
+const RE_IMPACT_USAGE: str = "impact [NAME] [--in PATH_FRAGMENT] [--limit N]"
+const RE_DEPTH: u32 = 5
+const RE_FULL_ANSWERS: u64 = 5
+const RE_FAR_LIMIT: u64 = 10
+
+@derive(Copy)
+struct ReStep {
+    id: u32
+    target: u32
+    line: u32
+    kind: RefKind
+    certainty: Certainty
+    own: Certainty
+    depth: u32
+    candidates: u64
+}
+
+struct ReSide {
+    key: str
+    at: u32
+}
+
+@derive(Copy)
+enum ReShift {
+    Body
+    Signature
+    Added
+    Removed
+}
+
+struct ReDelta {
+    shift: ReShift
+    path: str
+    file: u32
+    new: u32
+    name: str
+    qualified: str
+    was: str
+    kind: SymbolKind
+    line: u32
+    body: u64
+}
+
+struct ReVersion {
+    facts: Facts
+    names: Vec<str>
+    prints: Vec<u64>
+    leaves: Vec<bool>
+    rest: u64
+}
+
+struct ReChanges {
+    deltas: Vec<ReDelta>
+    outside: Vec<str>
+    fresh: Vec<str>
+    fresh_ids: Set<u32>
+    gone: Vec<str>
+    broken: Vec<str>
+    plain: u64
+    logs: u64
+    files: Vec<u32>
+}
+
+fn re_is_container(k: SymbolKind) -> bool { k is .Module | .Class | .Struct | .Enum | .Interface | .Trait }
+
+fn re_is_code(k: SymbolKind) -> bool { !(k is .File | .Section | .Key) }
+
+fn re_certainty_rank(c: Certainty) -> u8 {
+    match c {
+        .Proven => 0
+        .Inferred => 1
+        .Ambiguous => 2
+    }
+}
+
+fn re_kind_verb(k: RefKind) -> str {
+    match k {
+        .Call => "calls"
+        .Construct => "constructs"
+        .Inherit => "inherits"
+        .TypeUse => "uses the type"
+        .Import => "imports"
+        .ValueUse => "uses"
+        .Mention => "mentions"
+    }
+}
+
+fn re_reaches(k: RefKind) -> bool { k is .Call | .Construct | .Inherit | .TypeUse }
+
+fn re_owner_name(g: Graph, id: u32) -> str {
+    if symbol_kind(g, id) == .File { "top level" } else { shown_name(symbol_row(g, id)) }
+}
+
+fn re_candidates(g: Graph, e: Edge) -> u64 {
+    if e.certainty != .Ambiguous { return 0 }
+    let name = symbol_row(g, e.target).name
+    let n: u64 = 0
+    for x in edges_from(g, e.source) {
+        if x.certainty == .Ambiguous && x.line == e.line && x.kind == e.kind && symbol_row(g, x.target).name == name { n += 1 }
+    }
+    n
+}
+
+fn re_spread(g: Graph, starts: [u32], weakest: Certainty, mut known: Vec<bool>, mut out: Vec<ReStep>) -> Vec<Vec<u32>> {
+    let seen: Vec<bool> = Vec.filled(known.len(), false)
+    for s in starts { if s < seen.len() { seen[s.to_u64()] = true } }
+    let first: Vec<u32> = [s for s in starts]
+    let levels: Vec<Vec<u32>> = [first]
+    for depth in 1..=RE_DEPTH {
+        let next: Vec<u32> = []
+        for id in levels[levels.len() - 1] {
+            for e in edges_into(g, id) {
+                if !re_reaches(e.kind) || re_certainty_rank(e.certainty) > re_certainty_rank(weakest) { continue }
+                let at = e.source.to_u64()
+                if at >= seen.len() || seen[at] { continue }
+                seen[at] = true
+                next.push(e.source)
+                if known[at] { continue }
+                known[at] = true
+                out.push(ReStep { id: e.source, target: id, line: e.line, kind: e.kind, certainty: weakest, own: e.certainty, depth: depth, candidates: 0 })
+            }
+        }
+        if next.len() == 0 { break }
+        levels.push(move next)
+    }
+    levels
+}
+
+fn re_reachers(g: Graph, starts: [u32]) -> Vec<ReStep> {
+    let out: Vec<ReStep> = []
+    let known: Vec<bool> = Vec.filled(symbol_count(g).to_u64(), false)
+    for s in starts { if s < known.len() { known[s.to_u64()] = true } }
+    let _ = re_spread(g, starts, .Proven, mut known, mut out)
+    let levels = re_spread(g, starts, .Inferred, mut known, mut out)
+    for depth in 0..std.num.min(levels.len(), RE_DEPTH.to_u64()) {
+        for id in levels[depth] {
+            for e in edges_into(g, id) {
+                if e.certainty != .Ambiguous || !re_reaches(e.kind) { continue }
+                let at = e.source.to_u64()
+                if at >= known.len() || known[at] { continue }
+                known[at] = true
+                out.push(ReStep {
+                    id: e.source
+                    target: id
+                    line: e.line
+                    kind: e.kind
+                    certainty: .Ambiguous
+                    own: .Ambiguous
+                    depth: depth.to_u32() + 1
+                    candidates: re_candidates(g, e)
+                })
+            }
+        }
+    }
+    out
+}
+
+fn re_target_name(g: Graph, source: u32, target: u32) -> str {
+    let s = symbol_row(g, target)
+    let name = shown_name(s)
+    let own = shown_name(symbol_row(g, source))
+    let lead = name.len() - std.num.min(name.len(), s.name.len())
+    if lead > 0 && own.len() > lead && own.is_char_boundary(lead) && own[0..lead] == name[0..lead] { s.name.clone() } else { name }
+}
+
+fn re_step_text(g: Graph, s: ReStep) -> str {
+    let path = file_row(g, symbol_file(g, s.id)).path
+    let target = re_target_name(g, s.id, s.target)
+    "$path:${s.line} ${re_owner_name(g, s.id)} ${re_kind_verb(s.kind)} $target${certainty_note(s.own, s.candidates)}"
+}
+
+fn re_reach_total(g: Graph, steps: [ReStep]) -> str {
+    let files: Set<u32> = Set.new()
+    let sure: u64 = 0
+    for s in steps {
+        if s.certainty == .Ambiguous { continue }
+        sure += 1
+        let _ = files.insert(symbol_file(g, s.id))
+    }
+    let perhaps = steps.len() - sure
+    if sure == 0 { return "reached by no proven or inferred use, perhaps by ${re_many(perhaps, "symbol")}" }
+    let more = if perhaps > 0 { ", perhaps by $perhaps more" } else { "" }
+    "reached by ${re_many(sure, "symbol")} in ${re_many(files.len(), "file")}$more"
+}
+
+fn re_guess_lines(g: Graph, guesses: [ReStep], each: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: Map<u32, u64> = Map.new()
+    let counts: Vec<u64> = []
+    let firsts: Vec<u64> = []
+    for i in 0..guesses.len() {
+        let k = at.get(guesses[i].target) ?? counts.len()
+        if k == counts.len() {
+            at.insert(guesses[i].target, k)
+            counts.push(0)
+            firsts.push(i)
+        }
+        counts[k] += 1
+    }
+    for i in 0..guesses.len() {
+        let k = at.get(guesses[i].target) ?? 0
+        let text = re_step_text(g, guesses[i])
+        if each || counts[k] <= 3 {
+            out.push("  $text")
+        } else if firsts[k] == i {
+            out.push("  $text, and ${counts[k] - 1} more like this, use --limit ${guesses.len()}")
+        }
+    }
+    out
+}
+
+fn re_put_reach(g: Graph, mut steps: Vec<ReStep>, limit: u64, chosen: bool, mut a: Answer) {
+    steps.sort_by { x, y =>
+        if x.depth != y.depth {
+            x.depth.cmp(y.depth)
+        } else if x.certainty != y.certainty {
+            re_certainty_rank(x.certainty).cmp(re_certainty_rank(y.certainty))
+        } else if symbol_file(g, x.id) != symbol_file(g, y.id) {
+            symbol_file(g, x.id).cmp(symbol_file(g, y.id))
+        } else {
+            x.line.cmp(y.line)
+        }
+    }
+    let at: u64 = 0
+    for depth in 1..=RE_DEPTH {
+        let lines: Vec<str> = []
+        let guesses: Vec<ReStep> = []
+        let from = at
+        while at < steps.len() && steps[at].depth == depth {
+            if steps[at].certainty == .Ambiguous { guesses.push(steps[at]) } else { lines.push("  ${re_step_text(g, steps[at])}") }
+            at += 1
+        }
+        if at == from { continue }
+        a.lines.push(if depth == 1 { "directly, ${at - from}" } else { "at distance $depth, ${at - from}" })
+        for l in re_guess_lines(g, guesses, chosen) { lines.push(l.clone()) }
+        put_cut(mut a, lines, if depth == 1 || chosen { limit } else { std.num.min(limit, RE_FAR_LIMIT) })
+    }
+}
+
+fn re_with_members(g: Graph, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = [id]
+    if !re_is_container(symbol_kind(g, id)) && symbol_kind(g, id) != .File { return out }
+    let f = file_row(g, symbol_file(g, id))
+    let inside: Set<u32> = Set.new()
+    let _ = inside.insert(id)
+    for i in id + 1..std.num.min(f.first_symbol + f.symbol_count, symbol_count(g)) {
+        if !inside.contains(symbol_owner(g, i)) { continue }
+        let _ = inside.insert(i)
+        out.push(i)
+    }
+    out
+}
+
+fn re_named(g: Graph, name: str, fragment: str) -> Vec<u32> {
+    let code: Vec<u32> = []
+    let files: Vec<u32> = []
+    for id in symbols_named(g, name) {
+        if fragment.len() > 0 && !file_row(g, symbol_file(g, id)).path.contains(fragment) { continue }
+        let kind = symbol_kind(g, id)
+        if re_is_code(kind) { code.push(id) } else if kind == .File { files.push(id) }
+    }
+    if code.len() > 0 { code } else { files }
+}
+
+fn re_groups(g: Graph, ids: [u32]) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let at: Map<str, u64> = Map.new()
+    for id in ids {
+        let s = symbol_row(g, id)
+        if re_is_container(s.kind) {
+            let key = shown_name(s)
+            let i = at.get(key) ?? out.len()
+            if i < out.len() {
+                out[i].push(id)
+                continue
+            }
+            at.insert(key, i)
+        }
+        let alone: Vec<u32> = [id]
+        out.push(alone)
+    }
+    out
+}
+
+fn re_heading(g: Graph, id: u32) -> str {
+    let s = symbol_row(g, id)
+    if s.kind == .File { "${place(g, id)} file" } else { "${place(g, id)} ${kind_word(s.kind)} ${shown_name(s)}" }
+}
+
+fn re_unknown_name(g: Graph, name: str, fragment: str) -> Answer {
+    let where = if fragment.len() > 0 { " in paths with '$fragment'" } else { "" }
+    let a = nothing("no symbol is named '$name'$where, searched ${re_many(symbol_count(g).to_u64(), "symbol")}")
+    let shown: Vec<str> = []
+    for id in symbols_like(g, name, 40) {
+        if shown.len() == 10 { break }
+        if !re_is_code(symbol_kind(g, id)) { continue }
+        shown.push("  ${re_heading(g, id)}")
+        if shown.len() == 1 { a.next = "veins find ${shell_word(shown_name(symbol_row(g, id)))}" }
+    }
+    if shown.len() > 0 { a.lines.push("similar names") }
+    for l in shown { a.lines.push(l.clone()) }
+    a
+}
+
+fn re_put_choices(g: Graph, name: str, ids: [u32], limit: u64, mut a: Answer) {
+    a.lines.push("${ids.len()} symbols are named '$name', choose one with its qualified name or --in PATH_FRAGMENT")
+    let lines: Vec<str> = []
+    for id in ids { lines.push("  ${re_heading(g, id)}") }
+    put_cut(mut a, lines, limit)
+}
+
+fn re_impact_of(g: Graph, name: str, fragment: str, limit: u64, chosen: bool) -> Answer {
+    let ids = re_named(g, name, fragment)
+    if ids.len() == 0 { return re_unknown_name(g, name, fragment) }
+    let a = answer_new()
+    let groups = re_groups(g, ids)
+    if groups.len() > RE_FULL_ANSWERS {
+        re_put_choices(g, name, ids, limit, mut a)
+        let path = file_row(g, symbol_file(g, ids[0])).path
+        a.next = "veins impact ${shell_word(shown_name(symbol_row(g, ids[0])))} --in ${shell_word(path)}"
+        return a
+    }
+    for group in groups {
+        let starts: Vec<u32> = []
+        for id in group { for m in re_with_members(g, id) { starts.push(m) } }
+        let steps = re_reachers(g, starts)
+        let told = if steps.len() == 0 { "nothing found that reaches it" } else { re_reach_total(g, steps) }
+        a.lines.push("${re_heading(g, group[0])}, $told")
+        for i in 1..group.len() { a.lines.push("${re_heading(g, group[i])}, part of the same") }
+        re_put_reach(g, mut steps, limit, chosen, mut a)
+    }
+    let loose = loose_named(g, symbol_row(g, ids[0]).name).len()
+    if loose > 0 { a.lines.push("${re_many(loose, "use")} of the same name could not be resolved and may belong here") }
+    a.next = "veins break"
+    a
+}
+
+fn re_dense(src: [u8], from: u64, to: u64, mut into: std.bytes.Bytes) {
+    for i in std.num.min(from, src.len())..std.num.min(to, src.len()) {
+        if src[i] > 32 { into.push_byte(src[i]) }
+    }
+}
+
+fn re_version(row: SourceFile, move facts: Facts, src: [u8]) -> ReVersion {
+    let n = facts.symbols.len()
+    let leaves: Vec<bool> = Vec.filled(n, true)
+    for s in facts.symbols { if s.owner < n { leaves[s.owner.to_u64()] = false } }
+    let prints: Vec<u64> = Vec.filled(n, 0)
+    let rest = std.bytes.Bytes.with_capacity(src.len())
+    let part = std.bytes.Bytes.new()
+    let covered: Vec<u32> = []
+    for i in 0..n {
+        let s = facts.symbols[i]
+        if s.kind is .Function | .Method {
+            prints[i] = s.body_hash
+            covered.push(i.to_u32())
+        } else if leaves[i] && s.kind is .Constant | .Field | .Variable | .Alias {
+            part.clear()
+            re_dense(src, s.start_byte.to_u64(), s.end_byte.to_u64(), mut part)
+            prints[i] = std.hash.xxh64(part, 0)
+            covered.push(i.to_u32())
+        }
+    }
+    covered.sort_by { a, b => facts.symbols[a.to_u64()].start_byte.cmp(facts.symbols[b.to_u64()].start_byte) }
+    let at: u64 = 0
+    for c in covered {
+        let from = facts.symbols[c.to_u64()].start_byte.to_u64()
+        if from > at { re_dense(src, at, from, mut rest) }
+        at = std.num.max(at, facts.symbols[c.to_u64()].end_byte.to_u64())
+    }
+    if at < src.len() { re_dense(src, at, src.len(), mut rest) }
+    let linked = link_facts([row.clone()], [facts.clone()])
+    ReVersion { names: linked.qualified, prints: prints, leaves: leaves, rest: std.hash.xxh64(rest, 0), facts: move facts }
+}
+
+fn re_sides(v: ReVersion) -> Vec<ReSide> {
+    let out: Vec<ReSide> = []
+    for i in 0..v.facts.symbols.len() {
+        if re_is_code(v.facts.symbols[i].kind) { out.push(ReSide { key: v.names[i].clone(), at: i.to_u32() }) }
+    }
+    out.sort_by { a, b => if a.key != b.key { a.key.cmp(b.key) } else { a.at.cmp(b.at) } }
+    out
+}
+
+fn re_same_signature(a: ReVersion, i: u32, b: ReVersion, k: u32) -> bool {
+    let x = a.facts.symbols[i.to_u64()]
+    let y = b.facts.symbols[k.to_u64()]
+    if x.signature == y.signature { return true }
+    x.kind is .Constant | .Field | .Variable && a.leaves[i.to_u64()] && b.leaves[k.to_u64()]
+}
+
+fn re_same_symbol(a: ReVersion, i: u32, b: ReVersion, k: u32) -> bool {
+    a.prints[i.to_u64()] == b.prints[k.to_u64()] && re_same_signature(a, i, b, k)
+}
+
+fn re_delta(shift: ReShift, path: str, file: u32, old: ReVersion, i: u32, new: ReVersion, k: u32) -> ReDelta {
+    let now = if k == NONE { old.facts.symbols[i.to_u64()] } else { new.facts.symbols[k.to_u64()] }
+    ReDelta {
+        shift: shift
+        path: path.clone()
+        file: file
+        new: k
+        name: now.name.clone()
+        qualified: if k == NONE { old.names[i.to_u64()].clone() } else { new.names[k.to_u64()].clone() }
+        was: if i == NONE { "" } else { old.facts.symbols[i.to_u64()].signature.clone() }
+        kind: now.kind
+        line: now.start_line
+        body: now.body_hash
+    }
+}
+
+fn re_unmatched(old: ReVersion, olds: [u32], new: ReVersion, mut news: Vec<u32>) -> Vec<u32> {
+    let left: Vec<u32> = []
+    for o in olds {
+        let at = news.len()
+        for n in 0..news.len() {
+            if re_same_symbol(old, o, new, news[n]) {
+                at = n
+                break
+            }
+        }
+        if news.try_remove(at) is .None { left.push(o) }
+    }
+    left
+}
+
+fn re_compare(path: str, file: u32, old: ReVersion, new: ReVersion, mut out: Vec<ReDelta>) {
+    let a = re_sides(old)
+    let b = re_sides(new)
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() || k < b.len() {
+        let from_old = k == b.len() || (i < a.len() && a[i].key <= b[k].key)
+        let key = if from_old { a[i].key.clone() } else { b[k].key.clone() }
+        let olds: Vec<u32> = []
+        let news: Vec<u32> = []
+        while i < a.len() && a[i].key == key {
+            olds.push(a[i].at)
+            i += 1
+        }
+        while k < b.len() && b[k].key == key {
+            news.push(b[k].at)
+            k += 1
+        }
+        if olds.len() * news.len() <= 4096 { olds = re_unmatched(old, olds, new, mut news) }
+        for n in 0..std.num.max(olds.len(), news.len()) {
+            if n >= olds.len() {
+                out.push(re_delta(.Added, path, file, old, NONE, new, news[n]))
+            } else if n >= news.len() {
+                out.push(re_delta(.Removed, path, file, old, olds[n], new, NONE))
+            } else if !re_same_signature(old, olds[n], new, news[n]) {
+                out.push(re_delta(.Signature, path, file, old, olds[n], new, news[n]))
+            } else if old.prints[olds[n].to_u64()] != new.prints[news[n].to_u64()] {
+                out.push(re_delta(.Body, path, file, old, olds[n], new, news[n]))
+            }
+        }
+    }
+}
+
+fn re_empty_version(language: Language) -> ReVersion {
+    ReVersion { facts: facts_new(language), names: [""], prints: [0], leaves: [true], rest: 0 }
+}
+
+fn re_old_version(c: Checkout, gs: Grammars, row: SourceFile, oid: str) -> ReVersion needs { std.sys.Fs, std.sys.Env, TreeSitter } fails { Refusal } {
+    let facts = facts_of(c, gs, row.path, oid)?
+    let src = read_blob(c, oid)?
+    re_version(row, move facts, src)
+}
+
+fn re_new_facts(c: Checkout, gs: Grammars, row: SourceFile, src: [u8]) -> Facts needs { std.sys.Fs, std.sys.Env, TreeSitter } {
+    facts_of(c, gs, row.path, row.oid) ?? extract_facts(gs, row.language, src)
+}
+
+fn re_new_version(c: Checkout, gs: Grammars, row: SourceFile) -> ReVersion needs { std.sys.Fs, std.sys.Env, TreeSitter } fails { Refusal } {
+    let src = read_file(c, row.path)?
+    let facts = re_new_facts(c, gs, row, src)
+    re_version(row, move facts, src)
+}
+
+fn re_symbol_total(v: ReVersion) -> u64 {
+    let n: u64 = 0
+    for s in v.facts.symbols { if re_is_code(s.kind) { n += 1 } }
+    n
+}
+
+fn re_changed_file(c: Checkout, gs: Grammars, row: SourceFile, id: u32, oid: str, mut out: ReChanges) needs { std.sys.Fs, std.sys.Env, TreeSitter } fails { Refusal } {
+    let new = if id == NONE { re_empty_version(row.language) } else { re_new_version(c, gs, row)? }
+    let old = if oid.len() == 0 { re_empty_version(row.language) } else { re_old_version(c, gs, row, oid)? }
+    let before = out.deltas.len()
+    re_compare(row.path, id, old, new, mut out.deltas)
+    if new.facts.parse_errors > old.facts.parse_errors {
+        out.broken.push("${row.path} has ${re_many(new.facts.parse_errors.to_u64(), "syntax error")}, its symbols may be incomplete")
+    }
+    if oid.len() == 0 {
+        out.fresh.push("  ${row.path} new file, ${re_many(re_symbol_total(new), "symbol")}")
+        let _ = out.fresh_ids.insert(id)
+    } else if id == NONE {
+        out.gone.push("  ${row.path} file removed, ${re_many(re_symbol_total(old), "symbol")}")
+    } else if old.rest != new.rest {
+        let told = false
+        for i in before..out.deltas.len() { if re_is_container(out.deltas[i].kind) { told = true } }
+        if !told { out.outside.push("  ${row.path} imports, top-level code, or comments") }
+    } else if out.deltas.len() == before {
+        out.outside.push("  ${row.path} layout or comments only")
+    }
+}
+
+fn re_absent_row(path: str) -> SourceFile {
+    SourceFile {
+        path: path.clone()
+        oid: ""
+        size: 0
+        mtime_ns: 0
+        inode: 0
+        language: language_of(path, "")
+        lines: 0
+        first_symbol: 0
+        symbol_count: 0
+        unreadable: ""
+    }
+}
+
+fn re_unindexed(s: Session, head: Map<str, str>) -> Map<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    for i in 0..file_count(s.graph) {
+        let f = file_row(s.graph, i)
+        if f.oid.len() >= 40 || is_session_log(f.path) || !head.contains(f.path) { continue }
+        paths.push(f.path.clone())
+    }
+    let ids = std.tasks.par_map_dynamic(paths, 1, { p =>
+        match try read_file(s.checkout, p) {
+            .Ok(src) => blob_id(src)
+            .Err(_) => "-"
+        }
+    })
+    let out: Map<str, str> = Map.new()
+    for i in 0..paths.len() { out.insert(paths[i].clone(), ids[i].clone()) }
+    out
+}
+
+fn re_changes(s: Session) -> ReChanges needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let c = s.checkout.clone()
+    let head = head_blobs(c)?
+    let out = ReChanges { deltas: [], outside: [], fresh: [], fresh_ids: Set.new(), gone: [], broken: [], plain: 0, logs: 0, files: [] }
+    let rows: Vec<SourceFile> = []
+    let ids: Vec<u32> = []
+    let oids: Vec<str> = []
+    let present: Set<str> = Set.new()
+    let unindexed = re_unindexed(s, head)
+    for i in 0..file_count(s.graph) {
+        let f = file_row(s.graph, i)
+        let _ = present.insert(f.path.clone())
+        let before = head.get(f.path) ?? ""
+        if f.oid.len() < 40 { f.oid = unindexed.get(f.path) ?? f.oid.clone() }
+        if before.len() >= 40 && before == f.oid { continue }
+        rows.push(move f)
+        ids.push(i)
+        oids.push(move before)
+    }
+    for p in head.keys_view() {
+        if present.contains(p) { continue }
+        rows.push(re_absent_row(p))
+        ids.push(NONE)
+        oids.push(head.get(p) ?? "")
+    }
+    if rows.len() == 0 { return out }
+    let gs = load_grammars()
+    for i in 0..rows.len() {
+        if is_session_log(rows[i].path) {
+            out.logs += 1
+            continue
+        }
+        if ids[i] != NONE { out.files.push(ids[i]) }
+        if re_code_rank(rows[i].language) != 2 {
+            out.plain += 1
+            continue
+        }
+        if rows[i].unreadable.len() > 0 { continue }
+        re_changed_file(c, gs, rows[i], ids[i], oids[i], mut out) catch {
+            e => out.broken.push("not compared: ${rows[i].path} (${refusal_word(e)})")
+        }
+    }
+    out
+}
+
+fn re_delta_id(g: Graph, d: ReDelta) -> u32 {
+    if d.file == NONE || d.new == NONE { return NONE }
+    let f = file_row(g, d.file)
+    if d.new < f.symbol_count { f.first_symbol + d.new } else { NONE }
+}
+
+fn re_moved_from(deltas: [ReDelta]) -> Map<u64, u64> {
+    let removed: Map<str, u64> = Map.new()
+    for i in 0..deltas.len() {
+        let d = deltas[i]
+        if d.shift is .Removed && d.body != 0 { removed.insert("${d.name} ${d.body}", i) }
+    }
+    let out: Map<u64, u64> = Map.new()
+    for i in 0..deltas.len() {
+        let d = deltas[i]
+        if !(d.shift is .Added) || d.body == 0 { continue }
+        if removed.remove("${d.name} ${d.body}") is .Some(from) { out.insert(i, from) }
+    }
+    out
+}
+
+fn re_put_list(mut a: Answer, title: str, lines: [str], limit: u64) {
+    if lines.len() == 0 { return }
+    a.lines.push("$title, ${lines.len()}")
+    put_cut(mut a, lines, limit)
+}
+
+fn re_owner_of(d: ReDelta) -> str {
+    let q: [u8] = d.qualified
+    let end = q.len() - std.num.min(q.len(), d.name.len())
+    while end > 0 && (q[end - 1] == ':' || q[end - 1] == '#' || q[end - 1] == '.') { end -= 1 }
+    std.text.from_utf8_lossy(q[0..end])
+}
+
+fn re_known_beside(g: Graph, d: ReDelta, source: u32) -> bool {
+    let language = file_row(g, symbol_file(g, source)).language
+    if language != language_of(d.path, "") { return true }
+    for id in symbols_named(g, d.name) {
+        if file_row(g, symbol_file(g, id)).language == language { return true }
+    }
+    false
+}
+
+fn re_fits(g: Graph, r: LooseRef, d: ReDelta) -> bool {
+    let owner = re_owner_of(d)
+    if r.container != NONE { return owner.len() > 0 && shown_name(symbol_row(g, r.container)) == owner }
+    if r.receiver.len() == 0 || r.receiver == "self" || r.receiver == "this" {
+        if owner.len() == 0 || file_row(g, symbol_file(g, r.source)).path == d.path { return true }
+        return re_is_container(d.kind) && !re_known_beside(g, d, r.source)
+    }
+    owner.len() > 0 && (owner == r.receiver || owner.ends_with("::${r.receiver}") || owner.ends_with(".${r.receiver}"))
+}
+
+fn re_put_orphans(g: Graph, deltas: [ReDelta], left: Set<u64>, limit: u64, mut a: Answer) {
+    let lines: Vec<str> = []
+    for i in 0..deltas.len() {
+        let d = deltas[i]
+        if !(d.shift is .Removed) || left.contains(i) || d.name.len() == 0 { continue }
+        for r in loose_named(g, d.name) {
+            if !re_fits(g, r, d) { continue }
+            let path = file_row(g, symbol_file(g, r.source)).path
+            let note = if r.certain { "" } else { certainty_note(.Inferred, 0) }
+            lines.push("  $path:${r.line} ${re_owner_name(g, r.source)} still ${re_kind_verb(r.kind)} ${d.qualified}$note")
+        }
+    }
+    re_put_list(mut a, "uses of removed symbols", lines, limit)
+}
+
+fn re_impact_of_changes(s: Session, limit: u64, chosen: bool) -> Answer needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    if s.checkout.head.len() == 0 { return nothing("${s.checkout.name} has no commit to compare with; name a symbol: veins impact NAME") }
+    let found = re_changes(s)?
+    if found.deltas.len() + found.outside.len() + found.fresh.len() + found.gone.len() + found.broken.len() + found.plain + found.files.len() == 0 {
+        let logs = if found.logs > 0 { ", apart from ${re_many(found.logs, "session log")}" } else { "" }
+        return nothing("nothing changed against HEAD in ${re_many(file_count(s.graph).to_u64(), "file")} of ${s.checkout.name}$logs")
+    }
+    let a = answer_new()
+    let moved = re_moved_from(found.deltas)
+    let left: Set<u64> = Set.new()
+    for v in moved.values_view() {
+        let _ = left.insert(v)
+    }
+    let body: Vec<str> = []
+    let signature: Vec<str> = []
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let shifted: Vec<str> = []
+    let starts: Vec<u32> = []
+    for l in found.fresh { added.push(l.clone()) }
+    for l in found.gone { removed.push(l.clone()) }
+    for i in 0..found.deltas.len() {
+        let d = found.deltas[i]
+        let id = re_delta_id(s.graph, d)
+        match d.shift {
+            .Body => {
+                body.push("  ${re_heading(s.graph, id)}")
+                starts.push(id)
+            }
+            .Signature => {
+                signature.push("  ${re_heading(s.graph, id)}, was ${re_excerpt(d.was, 0)}")
+                starts.push(id)
+            }
+            .Added => {
+                if moved.lookup(i) is .Some(from) {
+                    shifted.push("  ${re_heading(s.graph, id)}, was in ${found.deltas[from].path}")
+                    starts.push(id)
+                } else if !found.fresh_ids.contains(d.file) {
+                    added.push("  ${re_heading(s.graph, id)}")
+                }
+            }
+            .Removed => {
+                if !left.contains(i) && d.file != NONE { removed.push("  ${d.path} ${kind_word(d.kind)} ${d.qualified}, line ${d.line} at HEAD") }
+            }
+        }
+    }
+    re_put_list(mut a, "signature changed", signature, limit)
+    re_put_list(mut a, "changed", body, limit)
+    re_put_list(mut a, "removed", removed, limit)
+    re_put_list(mut a, "moved", shifted, limit)
+    re_put_list(mut a, "added", added, limit)
+    re_put_list(mut a, "changed outside of symbols", found.outside, limit)
+    if found.plain > 0 { a.lines.push("${re_many(found.plain, "changed file")} without code, such as documents and settings") }
+    re_put_orphans(s.graph, found.deltas, left, limit, mut a)
+    starts.retain { id => id != NONE }
+    if starts.len() > 0 {
+        let steps = re_reachers(s.graph, starts)
+        let told = if steps.len() == 0 { "found nothing else that reaches the changed symbols" } else { "the changed symbols are ${re_reach_total(s.graph, steps)}" }
+        a.lines.push(told)
+        re_put_reach(s.graph, mut steps, limit, chosen, mut a)
+    }
+    for b in found.broken { a.lines.push(b.clone()) }
+    put_unread(mut a, s.graph, found.files)
+    a.next = "veins break"
+    a
+}
+
+pub fn cmd_impact(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let a = read_args(args, [], ["limit", "in"])
+    if a.wrong.len() > 0 || a.words.len() > 1 { return usage(RE_IMPACT_USAGE) }
+    let c = find_checkout(start)?
+    if a.words.len() == 0 && c.git_dir.len() == 0 { return nothing("${c.name} is not a git repository; name a symbol: veins impact NAME") }
+    let limit = list_limit(a)
+    let chosen = value_of(a, "limit").len() > 0
+    let s = open_session(c)?
+    if a.words.len() > 0 {
+        let answer = re_impact_of(s.graph, a.words[0], value_of(a, "in"), limit, chosen)
+        close_session(move s)
+        return answer
+    }
+    let done = try re_impact_of_changes(s, limit, chosen)
+    close_session(move s)
+    done?
+}

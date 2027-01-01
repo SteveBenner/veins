@@ -1,0 +1,357 @@
+namespace veins
+
+const STORE_FACTS_MAGIC: u32 = 1128681046
+const STORE_FACTS_HEADER: u64 = 64
+const STORE_HASHED_FROM: u64 = 24
+
+const STORE_SYMBOL_FACT: u64 = 52
+const STORE_REF_FACT: u64 = 24
+const STORE_IMPORT_FACT: u64 = 16
+const STORE_BINDING_FACT: u64 = 24
+const STORE_PASSAGE_FACT: u64 = 12
+
+const STORE_LANGUAGES: [Language; 32] = [
+    .Unknown, .Ruby, .Rust, .TypeScript, .Tsx, .JavaScript, .Svelte, .Python, .Bash, .Blood, .C, .Css,
+    .Html, .Yaml, .Toml, .Json, .Markdown, .Text, .Docx, .Pptx, .Xlsx, .Pdf, .Notebook, .Go, .Java, .Cpp, .Starlark, .Lua,
+    .CSharp, .Php, .Kotlin, .Swift,
+]
+
+const STORE_SYMBOL_KINDS: [SymbolKind; 15] = [
+    .File, .Module, .Class, .Struct, .Enum, .Interface, .Trait, .Function, .Method, .Constant, .Variable,
+    .Field, .Alias, .Section, .Key,
+]
+
+const STORE_REF_KINDS: [RefKind; 7] = [.Call, .Construct, .Import, .Inherit, .TypeUse, .ValueUse, .Mention]
+
+const STORE_ACTIONS: [Action; 7] = [.Nothing, .Reads, .Writes, .Sends, .Deletes, .Spawns, .Raises]
+
+const STORE_CERTAINTIES: [Certainty; 3] = [.Proven, .Inferred, .Ambiguous]
+
+priv fn store_language_code(x: Language) -> u32 {
+    match x {
+        .Unknown => 0
+        .Ruby => 1
+        .Rust => 2
+        .TypeScript => 3
+        .Tsx => 4
+        .JavaScript => 5
+        .Svelte => 6
+        .Python => 7
+        .Bash => 8
+        .Blood => 9
+        .C => 10
+        .Css => 11
+        .Html => 12
+        .Yaml => 13
+        .Toml => 14
+        .Json => 15
+        .Markdown => 16
+        .Text => 17
+        .Docx => 18
+        .Pptx => 19
+        .Xlsx => 20
+        .Pdf => 21
+        .Notebook => 22
+        .Go => 23
+        .Java => 24
+        .Cpp => 25
+        .Starlark => 26
+        .Lua => 27
+        .CSharp => 28
+        .Php => 29
+        .Kotlin => 30
+        .Swift => 31
+    }
+}
+
+priv fn store_symbol_kind_code(x: SymbolKind) -> u32 {
+    match x {
+        .File => 0
+        .Module => 1
+        .Class => 2
+        .Struct => 3
+        .Enum => 4
+        .Interface => 5
+        .Trait => 6
+        .Function => 7
+        .Method => 8
+        .Constant => 9
+        .Variable => 10
+        .Field => 11
+        .Alias => 12
+        .Section => 13
+        .Key => 14
+    }
+}
+
+priv fn store_ref_kind_code(x: RefKind) -> u32 {
+    match x {
+        .Call => 0
+        .Construct => 1
+        .Import => 2
+        .Inherit => 3
+        .TypeUse => 4
+        .ValueUse => 5
+        .Mention => 6
+    }
+}
+
+priv fn store_action_code(x: Action) -> u32 {
+    match x {
+        .Nothing => 0
+        .Reads => 1
+        .Writes => 2
+        .Sends => 3
+        .Deletes => 4
+        .Spawns => 5
+        .Raises => 6
+    }
+}
+
+priv fn store_certainty_code(x: Certainty) -> u32 {
+    match x {
+        .Proven => 0
+        .Inferred => 1
+        .Ambiguous => 2
+    }
+}
+
+priv fn store_language(code: u32) -> Option<Language> {
+    if code < STORE_LANGUAGES.len().to_u32() { .Some(STORE_LANGUAGES[code.to_u64()]) } else { .None }
+}
+
+priv fn store_symbol_kind(code: u32) -> Option<SymbolKind> {
+    if code < 15 { .Some(STORE_SYMBOL_KINDS[code.to_u64()]) } else { .None }
+}
+
+priv fn store_ref_kind(code: u32) -> Option<RefKind> {
+    if code < 7 { .Some(STORE_REF_KINDS[code.to_u64()]) } else { .None }
+}
+
+priv fn store_action(code: u32) -> Option<Action> {
+    if code < 7 { .Some(STORE_ACTIONS[code.to_u64()]) } else { .None }
+}
+
+priv fn store_certainty(code: u32) -> Option<Certainty> {
+    if code < 3 { .Some(STORE_CERTAINTIES[code.to_u64()]) } else { .None }
+}
+
+priv fn store_flag(x: bool) -> u32 { if x { 1 } else { 0 } }
+
+priv fn store_args(least: u16, most: u16) -> u32 { least.to_u32() | (most.to_u32() << 16) }
+
+priv fn store_text_out(mut rows: std.bytes.Bytes, mut text: std.bytes.Bytes, s: str) {
+    rows.push_u32_le(s.len().to_u32())
+    text.push_str(s)
+}
+
+pub fn encode_facts(f: Facts) -> Vec<u8> {
+    let size = f.symbols.len() * STORE_SYMBOL_FACT + f.refs.len() * STORE_REF_FACT
+        + f.imports.len() * STORE_IMPORT_FACT + f.bindings.len() * STORE_BINDING_FACT
+        + f.passages.len() * STORE_PASSAGE_FACT
+    let out = std.bytes.Bytes.with_capacity(STORE_FACTS_HEADER + size * 2)
+    let text = std.bytes.Bytes.with_capacity(size)
+    out.push_u32_le(STORE_FACTS_MAGIC)
+    out.push_u32_le(FACTS_VERSION)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u32_le(store_language_code(f.language))
+    out.push_u32_le(f.lines)
+    out.push_u32_le(f.parse_errors)
+    out.push_u32_le(f.symbols.len().to_u32())
+    out.push_u32_le(f.refs.len().to_u32())
+    out.push_u32_le(f.imports.len().to_u32())
+    out.push_u32_le(f.bindings.len().to_u32())
+    out.push_u32_le(f.passages.len().to_u32())
+    store_text_out(mut out, mut text, f.unreadable)
+    out.push_u32_le(0)
+    let next_arrow: u64 = 0
+    let next_callback: u64 = 0
+    for i in 0..f.symbols.len() {
+        let s = f.symbols[i]
+        let arrow = store_symbol_flag(f.property_arrows, mut next_arrow, i.to_u32(), STORE_PROPERTY_ARROW)
+        let callback = store_symbol_flag(f.callbacks, mut next_callback, i.to_u32(), STORE_CALLBACK)
+        out.push_u32_le(store_symbol_kind_code(s.kind) | (store_flag(s.exported) << 8) | arrow | callback)
+        out.push_u32_le(store_args(s.min_args, s.max_args))
+        out.push_u32_le(s.owner)
+        out.push_u32_le(s.start_byte)
+        out.push_u32_le(s.end_byte)
+        out.push_u32_le(s.start_line)
+        out.push_u32_le(s.end_line)
+        out.push_u64_le(s.body_hash)
+        out.push_u32_le(s.body_tokens)
+        store_text_out(mut out, mut text, s.name)
+        store_text_out(mut out, mut text, s.signature)
+        store_text_out(mut out, mut text, s.returns)
+    }
+    for r in f.refs {
+        let kinds = store_ref_kind_code(r.kind) | (store_action_code(r.action) << 8)
+        out.push_u32_le(kinds | (r.args.to_u32() << 16))
+        out.push_u32_le(r.owner)
+        out.push_u32_le(r.line)
+        store_text_out(mut out, mut text, r.name)
+        store_text_out(mut out, mut text, r.receiver)
+        store_text_out(mut out, mut text, r.operand)
+    }
+    for i in f.imports {
+        out.push_u32_le(i.line)
+        store_text_out(mut out, mut text, i.path)
+        store_text_out(mut out, mut text, i.name)
+        store_text_out(mut out, mut text, i.alias)
+    }
+    for b in f.bindings {
+        out.push_u32_le(b.owner)
+        out.push_u32_le(b.line)
+        store_text_out(mut out, mut text, b.name)
+        store_text_out(mut out, mut text, b.type_name)
+        store_text_out(mut out, mut text, b.from_call)
+        store_text_out(mut out, mut text, b.from_receiver)
+    }
+    for p in f.passages {
+        out.push_u32_le(p.symbol)
+        out.push_u32_le(p.line)
+        store_text_out(mut out, mut text, p.text)
+    }
+    out.push_bytes(text)
+    let total = out.len()
+    out.put_u64_le(8, total)
+    let sum = std.hash.xxh64(out.view_of()[STORE_HASHED_FROM..], 0)
+    out.put_u64_le(16, sum)
+    out.into_vec()
+}
+
+priv fn store_word_in(bytes: [u8], mut at: u64) -> u32 {
+    let x = std.bytes.load_u32_le(bytes, at)
+    at += 4
+    x
+}
+
+priv fn store_text_in(bytes: [u8], mut at: u64, mut text: u64) -> str fails { Refusal } {
+    let size = store_word_in(bytes, mut at).to_u64()
+    if size > bytes.len() - text { fail Refusal.Corrupt }
+    let from = text
+    text += size
+    std.text.from_utf8_slice(bytes[from..text]) catch { std.Malformed { .. } => fail Refusal.Corrupt }
+}
+
+priv fn store_check_head(bytes: [u8], magic: u32, version: u32, least: u64) fails { Refusal } {
+    if bytes.len() < 24 || std.bytes.load_u32_le(bytes, 0) != magic { fail Refusal.Corrupt }
+    if std.bytes.load_u32_le(bytes, 4) != version { fail Refusal.WrongVersion }
+    if bytes.len() < least || std.bytes.load_u64_le(bytes, 8) != bytes.len() { fail Refusal.Corrupt }
+}
+
+pub fn decode_facts(bytes: [u8]) -> Facts fails { Refusal } {
+    store_check_head(bytes, STORE_FACTS_MAGIC, FACTS_VERSION, STORE_FACTS_HEADER)?
+    if std.bytes.load_u64_le(bytes, 16) != std.hash.xxh64(bytes[STORE_HASHED_FROM..], 0) { fail Refusal.Corrupt }
+    let at = STORE_HASHED_FROM
+    let .Some(language) = store_language(store_word_in(bytes, mut at)) else { fail Refusal.Corrupt }
+    let lines = store_word_in(bytes, mut at)
+    let parse_errors = store_word_in(bytes, mut at)
+    let symbols = store_word_in(bytes, mut at).to_u64()
+    let refs = store_word_in(bytes, mut at).to_u64()
+    let imports = store_word_in(bytes, mut at).to_u64()
+    let bindings = store_word_in(bytes, mut at).to_u64()
+    let passages = store_word_in(bytes, mut at).to_u64()
+    let text = STORE_FACTS_HEADER + symbols * STORE_SYMBOL_FACT + refs * STORE_REF_FACT
+        + imports * STORE_IMPORT_FACT + bindings * STORE_BINDING_FACT + passages * STORE_PASSAGE_FACT
+    if text > bytes.len() { fail Refusal.Corrupt }
+    let f = Facts {
+        language: language
+        lines: lines
+        parse_errors: parse_errors
+        unreadable: store_text_in(bytes, mut at, mut text)?
+        symbols: Vec.with_capacity(symbols)
+        property_arrows: []
+        callbacks: []
+        refs: Vec.with_capacity(refs)
+        imports: Vec.with_capacity(imports)
+        bindings: Vec.with_capacity(bindings)
+        passages: Vec.with_capacity(passages)
+    }
+    at = STORE_FACTS_HEADER
+    for i in 0..symbols {
+        let head = store_word_in(bytes, mut at)
+        if head & STORE_PROPERTY_ARROW != 0 { f.property_arrows.push(i.to_u32()) }
+        if head & STORE_CALLBACK != 0 { f.callbacks.push(i.to_u32()) }
+        let .Some(kind) = store_symbol_kind(head & 255) else { fail Refusal.Corrupt }
+        let args = store_word_in(bytes, mut at)
+        let owner = store_word_in(bytes, mut at)
+        let start_byte = store_word_in(bytes, mut at)
+        let end_byte = store_word_in(bytes, mut at)
+        let start_line = store_word_in(bytes, mut at)
+        let end_line = store_word_in(bytes, mut at)
+        let body_hash = std.bytes.load_u64_le(bytes, at)
+        at += 8
+        let body_tokens = store_word_in(bytes, mut at)
+        let name = store_text_in(bytes, mut at, mut text)?
+        let signature = store_text_in(bytes, mut at, mut text)?
+        let returns = store_text_in(bytes, mut at, mut text)?
+        f.symbols.push(SymbolFact {
+            kind: kind
+            name: name
+            owner: owner
+            start_byte: start_byte
+            end_byte: end_byte
+            start_line: start_line
+            end_line: end_line
+            signature: signature
+            returns: returns
+            min_args: args.to_u16()
+            max_args: (args >> 16).to_u16()
+            exported: (head >> 8) & 1 == 1
+            body_hash: body_hash
+            body_tokens: body_tokens
+        })
+    }
+    for _ in 0..refs {
+        let head = store_word_in(bytes, mut at)
+        let .Some(kind) = store_ref_kind(head & 255) else { fail Refusal.Corrupt }
+        let .Some(action) = store_action((head >> 8) & 255) else { fail Refusal.Corrupt }
+        let owner = store_word_in(bytes, mut at)
+        let line = store_word_in(bytes, mut at)
+        let name = store_text_in(bytes, mut at, mut text)?
+        let receiver = store_text_in(bytes, mut at, mut text)?
+        let operand = store_text_in(bytes, mut at, mut text)?
+        f.refs.push(RefFact {
+            kind: kind
+            name: name
+            receiver: receiver
+            owner: owner
+            line: line
+            args: (head >> 16).to_u16()
+            action: action
+            operand: operand
+        })
+    }
+    for _ in 0..imports {
+        let line = store_word_in(bytes, mut at)
+        let path = store_text_in(bytes, mut at, mut text)?
+        let name = store_text_in(bytes, mut at, mut text)?
+        let alias = store_text_in(bytes, mut at, mut text)?
+        f.imports.push(ImportFact { path: path, name: name, alias: alias, line: line })
+    }
+    for _ in 0..bindings {
+        let owner = store_word_in(bytes, mut at)
+        let line = store_word_in(bytes, mut at)
+        let name = store_text_in(bytes, mut at, mut text)?
+        let type_name = store_text_in(bytes, mut at, mut text)?
+        let from_call = store_text_in(bytes, mut at, mut text)?
+        let from_receiver = store_text_in(bytes, mut at, mut text)?
+        f.bindings.push(BindingFact {
+            owner: owner
+            name: name
+            type_name: type_name
+            from_call: from_call
+            from_receiver: from_receiver
+            line: line
+        })
+    }
+    for _ in 0..passages {
+        let symbol = store_word_in(bytes, mut at)
+        let line = store_word_in(bytes, mut at)
+        let words = store_text_in(bytes, mut at, mut text)?
+        f.passages.push(PassageFact { symbol: symbol, line: line, text: words })
+    }
+    if text != bytes.len() { fail Refusal.Corrupt }
+    f
+}

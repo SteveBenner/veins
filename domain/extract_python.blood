@@ -1,0 +1,1135 @@
+namespace veins
+
+const PY_NORMAL: u8 = 0
+const PY_SKIP: u8 = 1
+const PY_DECLARE: u8 = 2
+const PY_TYPES: u8 = 3
+const PY_BASES: u8 = 4
+const PY_CALLEE: u8 = 5
+const PY_ASSIGN: u8 = 6
+
+@derive(Copy, Eq)
+priv enum PyTag {
+    Other
+    Identifier
+    Attribute
+    Call
+    Arguments
+    Function
+    Class
+    Decorated
+    Decorator
+    Parameters
+    LambdaParameters
+    Lambda
+    Default
+    Typed
+    TypedDefault
+    ListSplat
+    MapSplat
+    Assignment
+    Augmented
+    Walrus
+    Type
+    Generic
+    Subscript
+    Text
+    Interpolation
+    Keyword
+    Import
+    ImportFrom
+    ImportFuture
+    Dotted
+    Aliased
+    Relative
+    Wildcard
+    ForLoop
+    Comprehension
+    AsTarget
+    AsPattern
+    Except
+    Raise
+    Global
+    CasePattern
+    ClassPattern
+    KeywordPattern
+    Generator
+    Tuple
+    PatternList
+    Await
+    Parenthesized
+    Binary
+    Either
+    Comment
+    Delete
+    Statement
+}
+
+@derive(Copy)
+priv struct PyFields {
+    name: u16
+    object: u16
+    attribute: u16
+    function: u16
+    arguments: u16
+    parameters: u16
+    returns: u16
+    superclasses: u16
+    body: u16
+    definition: u16
+    value: u16
+    type_of: u16
+    left: u16
+    right: u16
+    alias: u16
+    module: u16
+    pattern: u16
+}
+
+priv struct PyWalk {
+    tags: Vec<PyTag>
+    fields: PyFields
+    names: Vec<u16>
+    own: Vec<u32>
+    scope: Vec<u32>
+    mode: Vec<u8>
+    outer: Vec<u32>
+    locals: Set<u64>
+    types: Map<u64, str>
+    known: Set<str>
+    classes: Set<str>
+    imported: Map<str, str>
+    members: Map<u64, u32>
+    parents: Map<u32, str>
+    out: Facts
+}
+
+priv struct PyValue {
+    type_name: str
+    call: str
+    receiver: str
+}
+
+priv fn py_tag_table(g: Grammar) -> Vec<PyTag> {
+    let v: Vec<PyTag> = Vec.filled(2048, PyTag.Other)
+    let rows: Vec<(str, PyTag)> = [
+        ("identifier", .Identifier), ("attribute", .Attribute), ("call", .Call), ("argument_list", .Arguments),
+        ("function_definition", .Function), ("class_definition", .Class), ("decorated_definition", .Decorated),
+        ("decorator", .Decorator), ("parameters", .Parameters), ("lambda_parameters", .LambdaParameters),
+        ("lambda", .Lambda), ("default_parameter", .Default), ("typed_parameter", .Typed),
+        ("typed_default_parameter", .TypedDefault), ("list_splat", .ListSplat), ("list_splat_pattern", .ListSplat),
+        ("dictionary_splat", .MapSplat), ("dictionary_splat_pattern", .MapSplat), ("assignment", .Assignment),
+        ("augmented_assignment", .Augmented), ("named_expression", .Walrus), ("type", .Type), ("generic_type", .Generic),
+        ("subscript", .Subscript), ("string", .Text), ("concatenated_string", .Text), ("interpolation", .Interpolation),
+        ("keyword_argument", .Keyword), ("import_statement", .Import), ("import_from_statement", .ImportFrom),
+        ("future_import_statement", .ImportFuture), ("dotted_name", .Dotted), ("aliased_import", .Aliased),
+        ("relative_import", .Relative), ("wildcard_import", .Wildcard), ("for_statement", .ForLoop),
+        ("for_in_clause", .Comprehension), ("as_pattern_target", .AsTarget), ("as_pattern", .AsPattern),
+        ("except_clause", .Except), ("except_group_clause", .Except), ("raise_statement", .Raise), ("global_statement", .Global),
+        ("nonlocal_statement", .Global), ("case_pattern", .CasePattern), ("class_pattern", .ClassPattern),
+        ("keyword_pattern", .KeywordPattern), ("generator_expression", .Generator), ("tuple", .Tuple),
+        ("pattern_list", .PatternList), ("tuple_pattern", .PatternList), ("list_pattern", .PatternList), ("await", .Await),
+        ("parenthesized_expression", .Parenthesized), ("binary_operator", .Binary), ("boolean_operator", .Either), ("comment", .Comment),
+        ("delete_statement", .Delete), ("expression_statement", .Statement),
+    ]
+    for r in rows {
+        let k = kind_of(g, r.0).to_u64()
+        if k < v.len() { v[k] = r.1 }
+    }
+    v
+}
+
+priv fn py_field_table(g: Grammar) -> PyFields {
+    PyFields {
+        name: field_of(g, "name")
+        object: field_of(g, "object")
+        attribute: field_of(g, "attribute")
+        function: field_of(g, "function")
+        arguments: field_of(g, "arguments")
+        parameters: field_of(g, "parameters")
+        returns: field_of(g, "return_type")
+        superclasses: field_of(g, "superclasses")
+        body: field_of(g, "body")
+        definition: field_of(g, "definition")
+        value: field_of(g, "value")
+        type_of: field_of(g, "type")
+        left: field_of(g, "left")
+        right: field_of(g, "right")
+        alias: field_of(g, "alias")
+        module: field_of(g, "module_name")
+        pattern: field_of(g, "pattern")
+    }
+}
+
+priv fn py_tag(w: PyWalk, t: SyntaxTree, at: u32) -> PyTag {
+    if at == NONE { return .Other }
+    let k = t.nodes[at.to_u64()].kind.to_u64()
+    if k < w.tags.len() { w.tags[k] } else { .Other }
+}
+
+priv fn py_mark(mut w: PyWalk, at: u32, mode: u8) { if at != NONE { w.mode[at.to_u64()] = mode } }
+
+priv fn py_is_local(w: PyWalk, from: u32, name: [u8]) -> bool {
+    let s = from
+    for _ in 0..64 {
+        if s == 0 { return false }
+        if w.locals.contains(rb_key(s, name)) { return true }
+        s = w.outer[s.to_u64()]
+    }
+    false
+}
+
+priv fn py_type_of(w: PyWalk, from: u32, name: [u8]) -> str {
+    let s = from
+    for _ in 0..64 {
+        if w.types.lookup(rb_key(s, name)) is .Some(found) { return found }
+        if s == 0 { return "" }
+        s = w.outer[s.to_u64()]
+    }
+    ""
+}
+
+priv fn py_path(text: [u8]) -> str {
+    if text.len() == 0 || text.len() > 200 { return "?" }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in text {
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == '\\' { continue }
+        if !(is_word_byte(b) || b >= 128 || b == '.') { return "?" }
+        out.push_byte(b)
+    }
+    if out.len() == 0 || out.len() > 80 || (out.view_of()[0] >= '0' && out.view_of()[0] <= '9') { return "?" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn py_split(path: str) -> (str, str) {
+    let at = std.bytes.rfind_byte(path, '.')
+    if at is .Some(dot) { (path[..dot].clone(), path[dot + 1..].clone()) } else { ("", path.clone()) }
+}
+
+priv fn py_class_like(name: str) -> bool {
+    let i: u64 = 0
+    while i < name.len() && name.byte(i) == '_' { i += 1 }
+    if i >= name.len() || name.byte(i) < 'A' || name.byte(i) > 'Z' { return false }
+    for b in std.bytes.of_str(name) { if b >= 'a' && b <= 'z' { return true } }
+    false
+}
+
+priv fn py_loud(name: str) -> bool {
+    let letters: u64 = 0
+    for b in std.bytes.of_str(name) {
+        if b >= 'a' && b <= 'z' { return false }
+        if b >= 'A' && b <= 'Z' { letters += 1 }
+    }
+    letters > 0 && name.len() > 1
+}
+
+priv fn py_plain_type(name: str) -> bool {
+    match name {
+        "int" | "str" | "bool" | "float" | "bytes" | "bytearray" | "complex" | "object" | "None" | "type" | "memoryview" => true
+        "list" | "dict" | "set" | "tuple" | "frozenset" | "List" | "Dict" | "Set" | "Tuple" | "FrozenSet" | "Type" => true
+        "Any" | "Optional" | "Union" | "Callable" | "Iterable" | "Iterator" | "Sequence" | "Mapping" | "MutableMapping" => true
+        "Generator" | "Awaitable" | "Coroutine" | "AsyncIterator" | "AsyncIterable" | "AsyncGenerator" | "Collection" => true
+        "Literal" | "Final" | "ClassVar" | "Annotated" | "Generic" | "Protocol" | "NoReturn" | "Never" | "Self" | "TypeVar" => true
+        "typing" | "Hashable" | "Sized" | "Container" | "Reversible" | "MutableSequence" | "TypeAlias" | "True" | "False" => true
+        _ => false
+    }
+}
+
+priv fn py_inner_type(text: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(text)
+    for _ in 0..4 {
+        s = s.trim()
+        if s.len() >= 2 && (s.byte(0) == '"' || s.byte(0) == '\'') { s = s[1..s.floor_char_boundary(s.len() - 1)].clone() }
+        let cut = s.len()
+        for wrap in ["Optional[", "typing.Optional[", "Final[", "ClassVar[", "Awaitable[", "Union["] {
+            if s.starts_with(wrap) && s.ends_with("]") { s = s[wrap.len()..s.len() - 1].clone() }
+        }
+        if !s.contains("[") {
+            let kept: str = ""
+            let count: u64 = 0
+            for part in s.replace(",", "|").split("|") {
+                let p = part.trim()
+                if p.len() > 0 && !(p == "None") {
+                    kept = p
+                    count += 1
+                }
+            }
+            if count == 1 { s = kept } else { return "" }
+        }
+        if s.len() == cut { break }
+    }
+    let path = py_path(std.bytes.of_str(s))
+    if path == "?" { return "" }
+    let (_, last) = py_split(path)
+    if py_plain_type(last) { "" } else { path }
+}
+
+pub fn extract_python(g: Grammar, t: SyntaxTree, src: [u8], language: Language) -> Facts {
+    let out = facts_new(language)
+    rb_file(mut out, src, t.errors)
+    let w = PyWalk {
+        tags: py_tag_table(g)
+        fields: py_field_table(g)
+        names: [kind_of(g, "identifier")]
+        own: Vec.filled(t.nodes.len(), 0u32)
+        scope: Vec.filled(t.nodes.len(), 0u32)
+        mode: Vec.filled(t.nodes.len(), RB_INHERIT)
+        outer: [0]
+        locals: Set.new()
+        types: Map.new()
+        known: Set.new()
+        classes: Set.new()
+        imported: Map.new()
+        members: Map.new()
+        parents: Map.new()
+        out: out
+    }
+    for i in 0..t.nodes.len() {
+        let at = i.to_u32()
+        let tag = py_tag(w, t, at)
+        if tag == .Function || tag == .Class {
+            let name = field_child(t, at, w.fields.name)
+            if name != NONE {
+                let _ = w.known.insert(rb_str(t, src, name))
+                if tag == .Class { let _ = w.classes.insert(rb_str(t, src, name)) }
+            }
+        }
+    }
+    for i in 0..t.nodes.len() { py_visit(mut w, t, src, i.to_u32()) }
+    move w.out
+}
+
+priv fn py_visit(mut w: PyWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let i = at.to_u64()
+    let n = t.nodes[i]
+    let o: u32 = 0
+    let s: u32 = 0
+    let m = w.mode[i]
+    if n.parent != NONE {
+        let p = n.parent.to_u64()
+        o = w.own[p]
+        s = w.scope[p]
+        if m == RB_INHERIT { m = w.mode[p] }
+    } else if m == RB_INHERIT {
+        m = PY_NORMAL
+    }
+    w.own[i] = o
+    w.scope[i] = s
+    w.mode[i] = m
+    if !n.named { return }
+    match py_tag(w, t, at) {
+        .Identifier => py_identifier(mut w, src, n, o, s, m)
+        .Attribute => py_attribute(mut w, t, src, at, n, o, s, m)
+        .Call => py_call(mut w, t, src, at, n, o, s, m)
+        .Function => py_function(mut w, t, src, at, n, o, s)
+        .Class => py_class(mut w, t, src, at, n, o, s)
+        .Decorator => {
+            w.mode[i] = PY_NORMAL
+            let c = rb_named(t, n.child)
+            let target = if py_tag(w, t, c) == .Call { field_child(t, c, w.fields.function) } else { c }
+            if target != NONE {
+                let (head, last) = py_split(py_path(rb_bytes(t, src, target)))
+                if last.len() > 0 && !(last == "?") {
+                    rb_ref(mut w.out, .TypeUse, last, head, o, n.line, 0)
+                    py_mark_decorator(mut w, c, target)
+                }
+            }
+        }
+        .Lambda => {
+            w.scope[i] = py_open_scope(mut w, s)
+            w.mode[i] = PY_NORMAL
+            py_mark(mut w, field_child(t, at, w.fields.parameters), PY_DECLARE)
+        }
+        .Default => py_mark(mut w, field_child(t, at, w.fields.value), PY_NORMAL)
+        .Typed | .TypedDefault => {
+            let kind = field_child(t, at, w.fields.type_of)
+            py_mark(mut w, field_child(t, at, w.fields.value), PY_NORMAL)
+            let name = field_child(t, at, w.fields.name)
+            if name == NONE { name = rb_named(t, n.child) }
+            if kind != NONE && py_tag(w, t, name) == .Identifier { py_bind_type(mut w, t, src, name, kind, o, s) }
+        }
+        .Type => w.mode[i] = PY_TYPES
+        .Generic => {
+            let head = rb_named(t, n.child)
+            if head != NONE {
+                let (_, last) = py_split(py_path(rb_bytes(t, src, head)))
+                if last == "Literal" { w.mode[i] = PY_SKIP }
+            }
+        }
+        .Text => if m == PY_TYPES && !(py_tag(w, t, n.parent) == .Text) { py_type_text(mut w, rb_between(t, src, at), o, n.line) }
+        .Interpolation => w.mode[i] = PY_NORMAL
+        .Assignment => py_assign(mut w, t, src, at, n, o, s)
+        .Walrus => {
+            let name = field_child(t, at, w.fields.name)
+            let value = field_child(t, at, w.fields.value)
+            py_mark(mut w, name, PY_DECLARE)
+            if name != NONE && value != NONE { py_bind(mut w, t, src, name, value, o, s) }
+        }
+        .Keyword => {
+            w.mode[i] = PY_NORMAL
+            py_mark(mut w, field_child(t, at, w.fields.name), PY_SKIP)
+        }
+        .Import | .ImportFrom => py_import(mut w, t, src, at, n)
+        .ImportFuture => w.mode[i] = PY_SKIP
+        .ForLoop => py_mark(mut w, field_child(t, at, w.fields.left), PY_ASSIGN)
+        .Comprehension => py_mark(mut w, field_child(t, at, w.fields.left), PY_DECLARE)
+        .Augmented => {
+            let left = field_child(t, at, w.fields.left)
+            if py_tag(w, t, left) == .Identifier { py_unknown(mut w, node_text(src, t.nodes[left.to_u64()]), o, s, n.line) }
+            if py_tag(w, t, left) == .Attribute { py_unknown_field(mut w, t, src, left, o) }
+        }
+        .AsTarget => w.mode[i] = PY_ASSIGN
+        .Except => py_except(mut w, t, src, n, o)
+        .Raise => py_raise(mut w, t, src, n, o)
+        .Global => w.mode[i] = PY_SKIP
+        .CasePattern => w.mode[i] = PY_ASSIGN
+        .ClassPattern => {
+            let c = rb_named(t, n.child)
+            if py_tag(w, t, c) == .Dotted {
+                let (head, last) = py_split(py_path(rb_bytes(t, src, c)))
+                rb_ref(mut w.out, .TypeUse, last, head, o, n.line, 0)
+                py_mark(mut w, c, PY_SKIP)
+            }
+        }
+        .KeywordPattern => py_mark(mut w, rb_named(t, n.child), PY_SKIP)
+        .Dotted => if (m == PY_DECLARE || m == PY_ASSIGN) && std.bytes.rfind_byte(rb_bytes(t, src, at), '.') is .Some(_) { w.mode[i] = PY_SKIP }
+        .Subscript => {
+            if m == PY_BASES || m == PY_TYPES {
+                let c = rb_named(t, n.child)
+                while c != NONE {
+                    if t.nodes[c.to_u64()].field != w.fields.value { py_mark(mut w, c, PY_TYPES) }
+                    c = rb_named(t, t.nodes[c.to_u64()].next)
+                }
+            } else {
+                w.mode[i] = PY_NORMAL
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn py_mark_decorator(mut w: PyWalk, node: u32, target: u32) {
+    if node != target { py_mark(mut w, node, PY_CALLEE) }
+    py_mark(mut w, target, PY_SKIP)
+}
+
+priv fn py_open_scope(mut w: PyWalk, outer: u32) -> u32 {
+    let id = w.outer.len().to_u32()
+    w.outer.push(outer)
+    id
+}
+
+priv fn py_identifier(mut w: PyWalk, src: [u8], n: SyntaxNode, o: u32, s: u32, m: u8) {
+    if m == PY_SKIP { return }
+    let text = node_text(src, n)
+    if m == PY_ASSIGN { py_unknown(mut w, text, o, s, n.line) }
+    if m == PY_DECLARE || m == PY_ASSIGN {
+        if s > 0 { let _ = w.locals.insert(rb_key(s, text)) } else { py_module_name(mut w, n, std.text.from_utf8_lossy(text), std.text.from_utf8_lossy(text)) }
+        return
+    }
+    let name = std.text.from_utf8_lossy(text)
+    if m == PY_TYPES || m == PY_BASES {
+        if m == PY_BASES {
+            rb_ref(mut w.out, .Inherit, name, "", o, n.line, 0)
+        } else if !py_plain_type(name) {
+            rb_ref(mut w.out, .TypeUse, name, "", o, n.line, 0)
+        }
+        return
+    }
+    if name == "_" || py_is_local(w, s, text) { return }
+    if w.known.contains(name) || w.imported.contains(name) || (py_loud(name) && !(name == "_")) || w.members.contains(rb_key(0, text)) {
+        rb_ref(mut w.out, .ValueUse, name, "", o, n.line, 0)
+    }
+}
+
+priv fn py_none(t: SyntaxTree, src: [u8], at: u32) -> bool { at == NONE || rb_bytes(t, src, at) == b"None" }
+
+priv fn py_unknown(mut w: PyWalk, name: [u8], o: u32, s: u32, line: u32) {
+    if name.len() == 0 { return }
+    w.types.insert(rb_key(s, name), "")
+    w.out.bindings.push(BindingFact {
+        owner: o
+        name: std.text.from_utf8_lossy(name)
+        type_name: ""
+        from_call: ""
+        from_receiver: ""
+        line: line
+    })
+}
+
+priv fn py_unknown_field(mut w: PyWalk, t: SyntaxTree, src: [u8], at: u32, o: u32) {
+    let path = py_path(rb_bytes(t, src, at))
+    let owner = py_type_owner(w, o)
+    if owner == 0 || !(path.starts_with("self.") || path.starts_with("cls.")) { return }
+    let field = path[path.find(".") ?? 0..][1..].clone()
+    if field.len() == 0 || field.contains(".") { return }
+    w.out.bindings.push(BindingFact {
+        owner: owner
+        name: field
+        type_name: ""
+        from_call: ""
+        from_receiver: ""
+        line: t.nodes[at.to_u64()].line
+    })
+}
+
+priv fn py_module_name(mut w: PyWalk, n: SyntaxNode, move name: str, move signature: str) -> u32 {
+    let key = rb_key(0, name)
+    if name.len() == 0 || name == "_" || w.members.contains(key) { return 0 }
+    let kind: SymbolKind = if py_loud(name) { .Constant } else { .Variable }
+    let hidden = name.starts_with("_")
+    let id = rb_symbol(mut w.out, kind, name, 0, n, signature)
+    w.out.symbols[id.to_u64()].exported = !hidden
+    w.members.insert(key, id)
+    id
+}
+
+priv fn py_attribute(mut w: PyWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32, m: u8) {
+    let object = field_child(t, at, w.fields.object)
+    let last_at = field_child(t, at, w.fields.attribute)
+    py_mark(mut w, last_at, PY_SKIP)
+    if m == PY_SKIP { return }
+    w.mode[at.to_u64()] = PY_NORMAL
+    if object == NONE || last_at == NONE { return }
+    let receiver = py_path(rb_bytes(t, src, object))
+    let name = rb_str(t, src, last_at)
+    if m == PY_TYPES || m == PY_BASES {
+        py_mark(mut w, object, PY_SKIP)
+        if m == PY_BASES {
+            rb_ref(mut w.out, .Inherit, name, receiver, o, n.line, 0)
+        } else if !py_plain_type(name) {
+            rb_ref(mut w.out, .TypeUse, name, receiver, o, n.line, 0)
+        }
+        return
+    }
+    if m == PY_ASSIGN { py_unknown_field(mut w, t, src, at, o) }
+    if m == PY_DECLARE || m == PY_ASSIGN { return }
+    let base = py_base(receiver)
+    let from_module = w.imported.contains(base) && !py_is_local(w, s, std.bytes.of_str(base))
+    if from_module { py_mark(mut w, object, PY_SKIP) }
+    if w.known.contains(name) || from_module || (py_loud(name) && !(receiver == "?")) {
+        rb_ref(mut w.out, .ValueUse, name, receiver.clone(), o, n.line, 0)
+        if receiver == base && w.classes.contains(base) { py_mark(mut w, object, PY_SKIP) }
+    }
+}
+
+priv fn py_base(path: str) -> str {
+    let i: u64 = 0
+    while i < path.len() && path.byte(i) != '.' { i += 1 }
+    path[..i].clone()
+}
+
+priv fn py_function(mut w: PyWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32) {
+    let name_at = field_child(t, at, w.fields.name)
+    if rb_blank(t, name_at) { return }
+    let parameters = field_child(t, at, w.fields.parameters)
+    let returned = field_child(t, at, w.fields.returns)
+    let body = field_child(t, at, w.fields.body)
+    let member = w.out.symbols[o.to_u64()].kind == .Class
+    let fixed = member && py_decorated(w, t, src, n.parent, "staticmethod")
+    let signature = rb_header(t, src, at, if returned != NONE { returned } else if parameters != NONE { parameters } else { name_at })
+    let name = rb_str(t, src, name_at)
+    let hidden = name.starts_with("_") && !name.ends_with("__")
+    let key = rb_key(o, name)
+    let kind: SymbolKind = if member { .Method } else { .Function }
+    let nested = w.out.symbols[o.to_u64()].kind == .Function || w.out.symbols[o.to_u64()].kind == .Method
+    let id = rb_symbol(mut w.out, kind, name, o, n, signature)
+    w.members.insert(key, id)
+    let (need, most) = py_arity(w, t, parameters, member && !fixed)
+    let k = id.to_u64()
+    w.out.symbols[k].min_args = need
+    w.out.symbols[k].max_args = most
+    w.out.symbols[k].exported = !hidden
+    if returned != NONE {
+        let inner = py_inner_type(rb_bytes(t, src, returned))
+        w.out.symbols[k].returns = if inner.len() > 0 { inner } else { collapse_space(rb_bytes(t, src, returned), 80) }
+    }
+    if body != NONE && !nested {
+        let (hash, tokens) = body_fingerprint(t, src, body, w.names)
+        w.out.symbols[k].body_hash = hash
+        w.out.symbols[k].body_tokens = tokens
+    }
+    if s > 0 { let _ = w.locals.insert(rb_key(s, rb_bytes(t, src, name_at))) }
+    py_mark(mut w, name_at, PY_SKIP)
+    py_mark(mut w, parameters, PY_DECLARE)
+    w.own[at.to_u64()] = id
+    w.scope[at.to_u64()] = py_open_scope(mut w, s)
+    w.mode[at.to_u64()] = PY_NORMAL
+}
+
+priv fn py_decorated(w: PyWalk, t: SyntaxTree, src: [u8], parent: u32, name: str) -> bool {
+    if py_tag(w, t, parent) != .Decorated { return false }
+    let c = rb_named(t, t.nodes[parent.to_u64()].child)
+    while c != NONE {
+        if py_tag(w, t, c) == .Decorator {
+            let d = rb_named(t, t.nodes[c.to_u64()].child)
+            if d != NONE && std.text.from_utf8_lossy(rb_bytes(t, src, d)) == name { return true }
+        }
+        c = rb_named(t, t.nodes[c.to_u64()].next)
+    }
+    false
+}
+
+priv fn py_arity(w: PyWalk, t: SyntaxTree, parameters: u32, method: bool) -> (u16, u16) {
+    if parameters == NONE { return (0, 0) }
+    let need: u32 = 0
+    let most: u32 = 0
+    let open = false
+    let skip = method
+    let c = rb_named(t, t.nodes[parameters.to_u64()].child)
+    while c != NONE {
+        let counted = true
+        match py_tag(w, t, c) {
+            .ListSplat | .MapSplat => {
+                open = true
+                counted = false
+            }
+            .Typed => {
+                let inner = py_tag(w, t, rb_named(t, t.nodes[c.to_u64()].child))
+                if inner == .ListSplat || inner == .MapSplat {
+                    open = true
+                    counted = false
+                } else if !skip {
+                    need += 1
+                }
+            }
+            .Identifier | .PatternList => if !skip { need += 1 }
+            .Default | .TypedDefault => ()
+            _ => counted = false
+        }
+        if counted {
+            if !skip { most += 1 }
+            skip = false
+        }
+        c = rb_named(t, t.nodes[c.to_u64()].next)
+    }
+    (rb_small(need), if open { ANY_ARGS } else { rb_small(most) })
+}
+
+priv fn py_class(mut w: PyWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32) {
+    let name_at = field_child(t, at, w.fields.name)
+    if rb_blank(t, name_at) { return }
+    let bases = field_child(t, at, w.fields.superclasses)
+    let name = rb_str(t, src, name_at)
+    let hidden = name.starts_with("_")
+    let key = rb_key(o, name)
+    let id = rb_symbol(mut w.out, .Class, name, o, n, rb_header(t, src, at, if bases == NONE { name_at } else { bases }))
+    w.members.insert(key, id)
+    w.out.symbols[id.to_u64()].exported = !hidden
+    if s > 0 { let _ = w.locals.insert(rb_key(s, rb_bytes(t, src, name_at))) }
+    py_mark(mut w, name_at, PY_SKIP)
+    if bases != NONE {
+        py_mark(mut w, bases, PY_BASES)
+        let count: u32 = 0
+        let only: str = ""
+        let c = rb_named(t, t.nodes[bases.to_u64()].child)
+        while c != NONE {
+            if py_tag(w, t, c) != .Keyword && py_tag(w, t, c) != .Comment {
+                count += 1
+                only = py_path(rb_bytes(t, src, c))
+            }
+            c = rb_named(t, t.nodes[c.to_u64()].next)
+        }
+        if count == 1 && !(only == "?") { w.parents.insert(id, only) }
+    }
+    w.own[at.to_u64()] = id
+    w.mode[at.to_u64()] = PY_NORMAL
+}
+
+priv fn py_type_owner(w: PyWalk, from: u32) -> u32 {
+    let o = from
+    for _ in 0..64 {
+        if o == 0 || w.out.symbols[o.to_u64()].kind == .Class { return o }
+        o = w.out.symbols[o.to_u64()].owner
+    }
+    0
+}
+
+priv fn py_type_text(mut w: PyWalk, text: [u8], o: u32, line: u32) {
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        while i < text.len() && (is_word_byte(text[i]) || text[i] == '.') { i += 1 }
+        if i > from {
+            let (head, last) = py_split(std.text.from_utf8_lossy(text[from..i]))
+            let digit = last.len() > 0 && last.byte(0) >= '0' && last.byte(0) <= '9'
+            if last.len() > 0 && !digit && !py_plain_type(last) { rb_ref(mut w.out, .TypeUse, last, head, o, line, 0) }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn py_push_binding(mut w: PyWalk, owner: u32, move name: str, move value: PyValue, line: u32) {
+    let PyValue { type_name, call, receiver } = move value
+    if name.len() == 0 { return }
+    w.out.bindings.push(BindingFact {
+        owner: owner
+        name: name
+        type_name: type_name
+        from_call: call
+        from_receiver: receiver
+        line: line
+    })
+}
+
+priv fn py_bind_type(mut w: PyWalk, t: SyntaxTree, src: [u8], name: u32, kind: u32, o: u32, s: u32) {
+    let inner = py_inner_type(rb_bytes(t, src, kind))
+    if inner.len() == 0 { return }
+    w.types.insert(rb_key(s, rb_bytes(t, src, name)), inner.clone())
+    py_push_binding(mut w, o, rb_str(t, src, name), PyValue { type_name: inner, call: "", receiver: "" }, t.nodes[name.to_u64()].line)
+}
+
+priv fn py_value(w: PyWalk, t: SyntaxTree, src: [u8], from: u32, s: u32) -> PyValue {
+    let at = from
+    for _ in 0..8 {
+        match py_tag(w, t, at) {
+            .Await | .Parenthesized => at = rb_named(t, t.nodes[at.to_u64()].child)
+            .Either => at = field_child(t, at, w.fields.right)
+            .Identifier => return PyValue { type_name: py_type_of(w, s, rb_bytes(t, src, at)), call: "", receiver: "" }
+            .Call => {
+                let function = py_unwrap(w, t, field_child(t, at, w.fields.function))
+                if function == NONE { return PyValue { type_name: "", call: "", receiver: "" } }
+                let path = py_path(rb_bytes(t, src, function))
+                if path == "?" {
+                    if py_tag(w, t, function) != .Attribute { return PyValue { type_name: "", call: "", receiver: "" } }
+                    let last = field_child(t, function, w.fields.attribute)
+                    return PyValue { type_name: "", call: if last == NONE { "" } else { rb_str(t, src, last) }, receiver: "?" }
+                }
+                let (head, last) = py_split(path)
+                if py_class_like(last) || w.classes.contains(last) { return PyValue { type_name: path, call: "", receiver: "" } }
+                return PyValue { type_name: "", call: last, receiver: head }
+            }
+            _ => return PyValue { type_name: "", call: "", receiver: "" }
+        }
+    }
+    PyValue { type_name: "", call: "", receiver: "" }
+}
+
+priv fn py_bind(mut w: PyWalk, t: SyntaxTree, src: [u8], left: u32, right: u32, o: u32, s: u32) {
+    let value = py_value(w, t, src, right, s)
+    if value.type_name.len() > 0 && py_tag(w, t, left) == .Identifier { w.types.insert(rb_key(s, rb_bytes(t, src, left)), value.type_name.clone()) }
+    if py_tag(w, t, left) != .Identifier { return }
+    let line = t.nodes[left.to_u64()].line
+    if value.type_name.len() == 0 && value.call.len() == 0 {
+        if !py_none(t, src, right) { py_unknown(mut w, rb_bytes(t, src, left), o, s, line) }
+    } else {
+        py_push_binding(mut w, o, rb_str(t, src, left), value, line)
+    }
+}
+
+priv fn py_assign(mut w: PyWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32) {
+    let left = field_child(t, at, w.fields.left)
+    let right = field_child(t, at, w.fields.right)
+    let kind = field_child(t, at, w.fields.type_of)
+    w.mode[at.to_u64()] = PY_NORMAL
+    if left == NONE { return }
+    let line = t.nodes[left.to_u64()].line
+    match py_tag(w, t, left) {
+        .Identifier => {
+            let name = rb_str(t, src, left)
+            py_mark(mut w, left, PY_SKIP)
+            if name.len() == 0 { return }
+            let holder = w.out.symbols[o.to_u64()].kind
+            if holder == .Class {
+                if !w.members.contains(rb_key(o, name)) {
+                    let id = rb_symbol(mut w.out, .Field, name.clone(), o, n, collapse_space(rb_bytes(t, src, at), 240))
+                    w.out.symbols[id.to_u64()].exported = !name.starts_with("_")
+                    w.members.insert(rb_key(o, name), id)
+                }
+            } else if s == 0 {
+                if o == 0 {
+                    let id = py_module_name(mut w, n, name.clone(), collapse_space(rb_bytes(t, src, at), 240))
+                    if id > 0 { w.own[at.to_u64()] = id }
+                }
+            } else {
+                let _ = w.locals.insert(rb_key(s, name))
+            }
+            if kind != NONE {
+                if py_inner_type(rb_bytes(t, src, kind)).len() > 0 {
+                    py_bind_type(mut w, t, src, left, kind, o, s)
+                } else if !py_none(t, src, right) {
+                    py_unknown(mut w, rb_bytes(t, src, left), o, s, line)
+                }
+            } else if right != NONE {
+                py_bind(mut w, t, src, left, right, o, s)
+            }
+        }
+        .PatternList => py_mark(mut w, left, PY_ASSIGN)
+        .Attribute => {
+            let path = py_path(rb_bytes(t, src, left))
+            let owner = py_type_owner(w, o)
+            if (path.starts_with("self.") || path.starts_with("cls.")) && owner != 0 {
+                let field = path[path.find(".") ?? 0..][1..].clone()
+                if field.len() > 0 && !field.contains(".") {
+                    if !w.members.contains(rb_key(owner, field)) {
+                        let id = rb_symbol(mut w.out, .Field, field.clone(), owner, t.nodes[left.to_u64()], collapse_space(rb_bytes(t, src, at), 120))
+                        w.out.symbols[id.to_u64()].exported = !field.starts_with("_")
+                        w.members.insert(rb_key(owner, field), id)
+                    }
+                    let value = if kind != NONE {
+                        PyValue { type_name: py_inner_type(rb_bytes(t, src, kind)), call: "", receiver: "" }
+                    } else {
+                        py_value(w, t, src, right, s)
+                    }
+                    if !py_none(t, src, right) || value.type_name.len() > 0 { py_push_binding(mut w, owner, field, value, line) }
+                }
+            }
+            py_mark(mut w, left, PY_DECLARE)
+        }
+        _ => ()
+    }
+}
+
+priv fn py_except(mut w: PyWalk, t: SyntaxTree, src: [u8], n: SyntaxNode, o: u32) {
+    let value = rb_named(t, n.child)
+    let target = NONE
+    if py_tag(w, t, value) == .AsPattern {
+        target = field_child(t, value, w.fields.alias)
+        value = rb_named(t, t.nodes[value.to_u64()].child)
+    }
+    let what = py_tag(w, t, value)
+    if what != .Identifier && what != .Attribute && what != .Tuple { return }
+    py_mark(mut w, value, PY_TYPES)
+    if target == NONE || what == .Tuple { return }
+    let name = rb_named(t, t.nodes[target.to_u64()].child)
+    let kind = py_path(rb_bytes(t, src, value))
+    if name != NONE && !(kind == "?") {
+        py_push_binding(mut w, o, rb_str(t, src, name), PyValue { type_name: kind, call: "", receiver: "" }, n.line)
+        py_mark(mut w, name, PY_DECLARE)
+    }
+}
+
+priv fn py_raise(mut w: PyWalk, t: SyntaxTree, src: [u8], n: SyntaxNode, o: u32) {
+    let c = rb_named(t, n.child)
+    let args: u16 = 1
+    let operand: str = ""
+    match py_tag(w, t, c) {
+        .Call => {
+            let function = field_child(t, c, w.fields.function)
+            operand = rb_operand(t, src, function)
+        }
+        .Other => if c == NONE { args = 0 } else { operand = rb_operand(t, src, c) }
+        _ => {
+            operand = rb_operand(t, src, c)
+            let path = py_path(rb_bytes(t, src, c))
+            let (head, last) = py_split(path)
+            if py_class_like(last) {
+                rb_ref(mut w.out, .TypeUse, last, head, o, n.line, 0)
+                py_mark(mut w, c, PY_SKIP)
+            }
+        }
+    }
+    rb_act(mut w.out, "raise", "", o, n.line, args, .Raises, operand)
+}
+
+priv fn py_import(mut w: PyWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode) {
+    w.mode[at.to_u64()] = PY_SKIP
+    let module_at = field_child(t, at, w.fields.module)
+    let module = if module_at == NONE { "" } else { py_path(rb_bytes(t, src, module_at)) }
+    if module == "?" { return }
+    let c = n.child
+    while c != NONE {
+        let e = t.nodes[c.to_u64()]
+        if e.named && c != module_at {
+            let tag = py_tag(w, t, c)
+            let name_at = if tag == .Aliased { field_child(t, c, w.fields.name) } else { c }
+            let alias_at = if tag == .Aliased { field_child(t, c, w.fields.alias) } else { NONE }
+            if tag == .Wildcard {
+                w.out.imports.push(ImportFact { path: module.clone(), name: "*", alias: "", line: e.line })
+            } else if name_at != NONE && (tag == .Aliased || tag == .Dotted) {
+                let name = py_path(rb_bytes(t, src, name_at))
+                let alias = if alias_at == NONE { "" } else { rb_str(t, src, alias_at) }
+                if module_at == NONE {
+                    let local = if alias.len() > 0 { alias.clone() } else { py_base(name) }
+                    w.imported.insert(local, if alias.len() > 0 { name.clone() } else { py_base(name) })
+                    w.out.imports.push(ImportFact { path: name, name: "", alias: alias, line: e.line })
+                } else {
+                    let local = if alias.len() > 0 { alias.clone() } else { name.clone() }
+                    w.imported.insert(local, "${module}.${name}")
+                    w.out.imports.push(ImportFact { path: module.clone(), name: name, alias: alias, line: e.line })
+                }
+            }
+        }
+        c = e.next
+    }
+}
+
+priv fn py_count_arguments(w: PyWalk, t: SyntaxTree, arguments: u32) -> u16 {
+    if arguments == NONE { return 0 }
+    if py_tag(w, t, arguments) == .Generator { return 1 }
+    let count: u32 = 0
+    let c = rb_named(t, t.nodes[arguments.to_u64()].child)
+    while c != NONE {
+        match py_tag(w, t, c) {
+            .ListSplat | .MapSplat => return ANY_ARGS
+            .Comment => ()
+            _ => count += 1
+        }
+        c = rb_named(t, t.nodes[c.to_u64()].next)
+    }
+    rb_small(count)
+}
+
+priv fn py_argument(w: PyWalk, t: SyntaxTree, src: [u8], arguments: u32, index: u32, key: str) -> u32 {
+    if arguments == NONE || py_tag(w, t, arguments) == .Generator { return NONE }
+    let seen: u32 = 0
+    let c = rb_named(t, t.nodes[arguments.to_u64()].child)
+    while c != NONE {
+        match py_tag(w, t, c) {
+            .Keyword => {
+                let name = field_child(t, c, w.fields.name)
+                if key.len() > 0 && name != NONE && rb_str(t, src, name) == key { return field_child(t, c, w.fields.value) }
+            }
+            .Comment => ()
+            _ => {
+                if seen == index { return c }
+                seen += 1
+            }
+        }
+        c = rb_named(t, t.nodes[c.to_u64()].next)
+    }
+    NONE
+}
+
+priv fn py_literal(w: PyWalk, t: SyntaxTree, src: [u8], at: u32) -> str {
+    if py_tag(w, t, at) != .Text { return "" }
+    std.text.from_utf8_lossy(py_text(rb_bytes(t, src, at)))
+}
+
+priv fn py_text(text: [u8]) -> [u8] {
+    let from: u64 = 0
+    while from < text.len() && text[from] != '"' && text[from] != '\'' { from += 1 }
+    if from >= text.len() { return text }
+    let q = text[from]
+    let width: u64 = if from + 6 <= text.len() && text[from + 1] == q && text[from + 2] == q { 3 } else { 1 }
+    if from + 2 * width > text.len() { return text[from..from] }
+    text[from + width..text.len() - width]
+}
+
+priv fn py_target(w: PyWalk, t: SyntaxTree, src: [u8], arguments: u32, index: u32) -> str {
+    let at = py_argument(w, t, src, arguments, index, "")
+    if at == NONE { return "" }
+    if py_tag(w, t, at) == .Text { return collapse_space(py_text(rb_bytes(t, src, at)), 80) }
+    rb_operand(t, src, at)
+}
+
+priv fn py_unwrap(w: PyWalk, t: SyntaxTree, start: u32) -> u32 {
+    let inner = start
+    while py_tag(w, t, inner) == .Parenthesized {
+        inner = rb_named(t, t.nodes[inner.to_u64()].child)
+        while py_tag(w, t, inner) == .Comment { inner = rb_named(t, t.nodes[inner.to_u64()].next) }
+    }
+    inner
+}
+
+priv fn star_literal(w: PyWalk, t: SyntaxTree, src: [u8], at: u32) -> str {
+    if py_tag(w, t, at) != .Text { return "" }
+    let raw = rb_bytes(t, src, at)
+    if raw.len() < 3 || (raw[0] != '"' && raw[0] != '\'') || raw[raw.len() - 1] != raw[0] { return "" }
+    let value = py_literal(w, t, src, at)
+    if value.contains("\\") || value.contains("\n") || value.contains("\"") || value.contains("'") { return "" }
+    move value
+}
+
+priv fn star_load(mut w: PyWalk, t: SyntaxTree, src: [u8], arguments: u32) {
+    let label = py_argument(w, t, src, arguments, 0, "")
+    let path = star_literal(w, t, src, label)
+    if path.len() == 0 { return }
+    let at = rb_named(t, t.nodes[label.to_u64()].next)
+    while at != NONE {
+        let n = t.nodes[at.to_u64()]
+        let pair = py_tag(w, t, at) == .Keyword
+        let value = if pair { field_child(t, at, w.fields.value) } else { at }
+        let name = star_literal(w, t, src, value)
+        if name.len() > 0 && !name.starts_with("_") {
+            let key = if pair { field_child(t, at, w.fields.name) } else { NONE }
+            if pair && key == NONE { return }
+            let alias = if pair { rb_str(t, src, key) } else { "" }
+            w.out.imports.push(ImportFact { path: path.clone(), name, alias, line: n.line })
+        }
+        at = rb_named(t, n.next)
+    }
+}
+
+priv fn star_rule(mut w: PyWalk, t: SyntaxTree, src: [u8], n: SyntaxNode, function: u32, arguments: u32) {
+    let at = py_argument(w, t, src, arguments, NONE, "name")
+    let name = star_literal(w, t, src, at)
+    if name.len() == 0 { return }
+    let rule = collapse_space(rb_bytes(t, src, function), 80)
+    let header = "${rule}(name = \"${name}\")"
+    let _ = rb_symbol(mut w.out, .Key, move name, 0, n, move header)
+}
+
+priv fn py_call(mut w: PyWalk, t: SyntaxTree, src: [u8], at: u32, n: SyntaxNode, o: u32, s: u32, m: u8) {
+    w.mode[at.to_u64()] = PY_NORMAL
+    let function = py_unwrap(w, t, field_child(t, at, w.fields.function))
+    let arguments = field_child(t, at, w.fields.arguments)
+    if arguments != NONE { py_mark(mut w, arguments, PY_NORMAL) }
+    if m == PY_SKIP {
+        w.mode[at.to_u64()] = PY_SKIP
+        return
+    }
+    if m == PY_CALLEE || function == NONE { return }
+    if w.out.language == .Starlark && o == 0 && py_tag(w, t, n.parent) == .Statement {
+        if rb_bytes(t, src, function) == b"load" {
+            star_load(mut w, t, src, arguments)
+            w.mode[at.to_u64()] = PY_SKIP
+            py_mark(mut w, arguments, PY_SKIP)
+            return
+        }
+        star_rule(mut w, t, src, n, function, arguments)
+    }
+    let args = py_count_arguments(w, t, arguments)
+    let object = py_unwrap(w, t, field_child(t, function, w.fields.object))
+    let name: str = ""
+    let receiver: str = ""
+    let line = n.line
+    match py_tag(w, t, function) {
+        .Identifier => name = rb_str(t, src, function)
+        .Attribute => {
+            let last = field_child(t, function, w.fields.attribute)
+            if last == NONE || object == NONE { return }
+            name = rb_str(t, src, last)
+            line = t.nodes[last.to_u64()].line
+            receiver = py_path(rb_bytes(t, src, object))
+            py_mark(mut w, last, PY_SKIP)
+        }
+        _ => return
+    }
+    py_mark(mut w, function, PY_SKIP)
+    if object != NONE {
+        let base = py_base(receiver)
+        let module = w.imported.contains(base) && !py_is_local(w, s, std.bytes.of_str(base))
+        let typed = receiver == base && py_class_like(base)
+        py_mark(mut w, object, if module || typed { PY_SKIP } else { PY_NORMAL })
+        if receiver == "?" && py_tag(w, t, object) == .Call {
+            let inner = field_child(t, object, w.fields.function)
+            if inner != NONE && std.text.from_utf8_lossy(rb_bytes(t, src, inner)) == "super" {
+                receiver = w.parents.lookup(py_type_owner(w, o)) ?? "super"
+                py_mark(mut w, object, PY_SKIP)
+            }
+        }
+    }
+    let bare = object == NONE
+    let enclosing = py_type_owner(w, o)
+    if bare && name == "cls" && enclosing != 0 {
+        rb_ref(mut w.out, .Construct, w.out.symbols[enclosing.to_u64()].name.clone(), "", o, line, args)
+        return
+    }
+    let construct = (py_class_like(name) || w.classes.contains(name)) && !(bare && py_is_local(w, s, std.bytes.of_str(name)))
+    let action = py_action(w, t, src, name, receiver, arguments, s)
+    let operand: str = ""
+    if action != .Nothing {
+        if py_on_receiver(name) && !bare { operand = py_subject(w, t, src, object) }
+        if operand.len() == 0 { operand = py_target(w, t, src, arguments, if name == "request" || name == "stream" { 1 } else { 0 }) }
+    } else {
+        let first = py_argument(w, t, src, arguments, 0, "")
+        if py_tag(w, t, first) == .Text {
+            let sql = rb_sql(name, py_text(rb_bytes(t, src, first)))
+            action = sql.0
+            operand = sql.1.clone()
+        }
+    }
+    let k = w.out.refs.len()
+    rb_ref(mut w.out, if construct { .Construct } else { .Call }, name, receiver, o, line, args)
+    if action != .Nothing && w.out.refs.len() > k {
+        w.out.refs[k].action = action
+        w.out.refs[k].operand = operand
+    }
+}
+
+priv fn py_on_receiver(name: str) -> bool {
+    match name {
+        "read_text" | "read_bytes" | "write_text" | "write_bytes" | "unlink" | "rmdir" | "touch" | "mkdir" => true
+        "iterdir" | "rglob" | "symlink_to" | "hardlink_to" => true
+        _ => false
+    }
+}
+
+priv fn py_subject(w: PyWalk, t: SyntaxTree, src: [u8], object: u32) -> str {
+    let inner = py_unwrap(w, t, object)
+    if inner == NONE { return "" }
+    let text = rb_bytes(t, src, inner)
+    if text == b"os" || text == b"Path" || text == b"pathlib" { "" } else { collapse_space(text, 80) }
+}
+
+priv fn py_writes(w: PyWalk, t: SyntaxTree, src: [u8], arguments: u32, index: u32) -> Action {
+    let at = py_argument(w, t, src, arguments, index, "mode")
+    if at == NONE { return .Reads }
+    let mode = py_literal(w, t, src, at)
+    if mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+") { .Writes } else { .Reads }
+}
+
+priv fn py_action(w: PyWalk, t: SyntaxTree, src: [u8], name: str, receiver: str, arguments: u32, s: u32) -> Action {
+    let base = if receiver.len() == 0 { name.clone() } else { py_base(receiver) }
+    let local = py_is_local(w, s, std.bytes.of_str(base))
+    let path = if receiver.len() == 0 { name.clone() } else { "${receiver}.${name}" }
+    if !local && w.imported.lookup(base) is .Some(full) { path = "${full}${path[base.len()..]}" }
+    let (module, last) = py_split(path)
+    if !local {
+        match module {
+            "" | "io" | "codecs" | "gzip" | "bz2" | "lzma" => if last == "open" { return py_writes(w, t, src, arguments, 1) }
+            "os" => match last {
+                "remove" | "unlink" | "rmdir" | "removedirs" => return .Deletes
+                "mkdir" | "makedirs" | "rename" | "renames" | "replace" | "link" | "symlink" | "chmod" | "chown" | "truncate" | "utime" | "mkfifo" => return .Writes
+                "listdir" | "scandir" | "walk" | "readlink" => return .Reads
+                "system" | "popen" | "posix_spawn" | "fork" => return .Spawns
+                "open" => {
+                    let flags = rb_operand(t, src, py_argument(w, t, src, arguments, 1, "flags"))
+                    return if flags.contains("WR") || flags.contains("CREAT") { .Writes } else { .Reads }
+                }
+                _ => if last.starts_with("exec") || last.starts_with("spawn") { return .Spawns }
+            }
+            "shutil" => match last {
+                "rmtree" => return .Deletes
+                "copy" | "copy2" | "copyfile" | "copytree" | "copyfileobj" | "copymode" | "copystat" | "move" | "make_archive" | "unpack_archive" => return .Writes
+                _ => ()
+            }
+            "tempfile" => match last {
+                "NamedTemporaryFile" | "TemporaryDirectory" | "TemporaryFile" | "SpooledTemporaryFile" | "mkstemp" | "mkdtemp" => return .Writes
+                _ => ()
+            }
+            "subprocess" => match last {
+                "run" | "call" | "check_call" | "check_output" | "Popen" | "getoutput" | "getstatusoutput" => return .Spawns
+                _ => ()
+            }
+            "asyncio" => match last {
+                "create_subprocess_exec" | "create_subprocess_shell" => return .Spawns
+                "open_connection" | "open_unix_connection" => return .Sends
+                _ => ()
+            }
+            "requests" | "httpx" | "requests.Session" | "httpx.Client" | "aiohttp" => match last {
+                "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "request" | "stream" => return .Sends
+                "Client" | "AsyncClient" | "Session" | "ClientSession" => return .Sends
+                _ => ()
+            }
+            "urllib.request" => if last == "urlopen" || last == "urlretrieve" { return .Sends }
+            "http.client" => if last.starts_with("HTTP") { return .Sends }
+            "socket" => if last == "socket" || last == "create_connection" { return .Sends }
+            "smtplib" => if last.starts_with("SMTP") { return .Sends }
+            _ => ()
+        }
+    }
+    if receiver.len() == 0 { return .Nothing }
+    let held = py_type_of(w, s, std.bytes.of_str(receiver))
+    match held {
+        "requests.Session" | "httpx.Client" | "httpx.AsyncClient" | "http.client.HTTPConnection" | "http.client.HTTPSConnection" => match name {
+            "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "request" | "stream" | "send" => return .Sends
+            _ => ()
+        }
+        "Path" | "pathlib.Path" => match name {
+            "open" => return py_writes(w, t, src, arguments, 0)
+            "glob" => return .Reads
+            "rename" | "replace" | "chmod" => return .Writes
+            _ => ()
+        }
+        _ => ()
+    }
+    match name {
+        "read_text" | "read_bytes" | "iterdir" | "rglob" => .Reads
+        "write_text" | "write_bytes" | "symlink_to" | "hardlink_to" | "touch" | "mkdir" => .Writes
+        "unlink" | "rmdir" => .Deletes
+        _ => .Nothing
+    }
+}

@@ -1,0 +1,66 @@
+namespace veins
+
+struct CmSide {
+    about: str
+    rows: Vec<ChRecord>
+}
+
+fn cm_checkpoint(dir: str, root: str, id: str) -> Option<CmSide> needs { std.sys.Fs } {
+    if !ch_valid_id(id) || !re_real_folder(dir) { return .None }
+    for i in 0..8 {
+        let path = "$dir/slot-$i"
+        let rows = try ch_read(path, id, root)
+        if move rows is .Ok(found) { return .Some(CmSide { about: "checkpoint $id", rows: move found }) }
+    }
+    .None
+}
+
+fn cm_checkout(c: Checkout, text: str, start: str) -> Vec<Checkout> needs { std.sys.Fs } {
+    let here = std.path.resolve(start) catch { std.sys.IoError { .. } => c.root.clone() }
+    let whole = std.path.normalize(if text.starts_with("/") { text.clone() } else { std.path.join(here, text) })
+    let out: Vec<Checkout> = []
+    for w in worktrees(c) {
+        if w.root == whole { return [w.clone()] }
+        if w.branch == text || (std.path.file_name(w.root) ?? "") == text { out.push(w.clone()) }
+    }
+    if out.len() > 0 { return out }
+    let found = try find_checkout(whole)
+    if found is .Ok(other) && other.root == whole { out.push(other.clone()) }
+    out
+}
+
+fn cm_side(root: str, c: Checkout, text: str, start: str) -> Option<CmSide> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    if cm_checkpoint("${graph_path(root, c)}.changes", c.root, text) is .Some(saved) { return .Some(saved) }
+    let found = cm_checkout(c, text, start)
+    if found.len() != 1 { return .None }
+    let s = open_session_at(root, found[0])?
+    if s.unread.len() > 0 {
+        close_session(move s)
+        fail Refusal.NotReadable
+    }
+    let rows = try ch_graph_rows(s.graph)
+    close_session(move s)
+    let branch = if found[0].branch.len() == 0 { "" } else { " on ${found[0].branch}" }
+    .Some(CmSide { about: "${found[0].root}$branch", rows: rows? })
+}
+
+fn cm_between(c: Checkout, words: [str], limit: u64, start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let root = store_root()?
+    let .Some(old) = cm_side(root, c, words[0], start)? else { return cm_unknown(c, words[0]) }
+    let .Some(now) = cm_side(root, c, words[1], start)? else { return cm_unknown(c, words[1]) }
+    let a = answer_new()
+    a.lines.push("from ${old.about} to ${now.about}")
+    for l in ch_compare(old.rows, now.rows, limit).lines { a.lines.push(l.clone()) }
+    a.next = "veins changes ${shell_word(words[1])} ${shell_word(words[0])}"
+    a
+}
+
+fn cm_unknown(c: Checkout, text: str) -> Answer needs { std.sys.Fs } {
+    let a = nothing("$text is no single checkout, branch, or saved checkpoint of ${c.name}")
+    let rows: Vec<str> = []
+    for w in worktrees(c) { rows.push("  ${w.root}${if w.branch.len() == 0 { "" } else { " on ${w.branch}" }}") }
+    a.lines.push("checkouts")
+    put_cut(mut a, rows, 30)
+    a.next = "veins changes"
+    a
+}

@@ -1,0 +1,674 @@
+namespace veins
+
+@derive(Copy)
+pub struct SveltePart {
+    pub start: u32
+    pub end: u32
+    pub line: u32
+    pub typed: bool
+}
+
+@derive(Copy, Eq)
+priv enum SvelteTok {
+    Word
+    Number
+    Text
+    Open
+    Close
+    Dot
+    Comma
+    Colon
+    Arrow
+    Spread
+    Other
+}
+
+@derive(Copy)
+priv struct SveltePiece {
+    kind: SvelteTok
+    start: u32
+    end: u32
+    line: u32
+    mate: u32
+}
+
+@derive(Copy)
+priv struct SvelteFrame {
+    end: u32
+    sym: u32
+}
+
+@derive(Copy)
+priv struct SvelteKinds {
+    raw: u16
+    script: u16
+    style: u16
+    start_tag: u16
+    closed_tag: u16
+    tag_name: u16
+    attribute: u16
+    attribute_name: u16
+    expression: u16
+    quoted: u16
+    value: u16
+    raw_text: u16
+    snippet: u16
+    snippet_start: u16
+    snippet_name: u16
+    each_start: u16
+    await_start: u16
+    then_start: u16
+    catch_start: u16
+    const_tag: u16
+    parameter: u16
+}
+
+priv struct SvelteWalk {
+    k: SvelteKinds
+    out: Facts
+    names: Map<str, bool>
+    locals: Map<str, bool>
+    frames: Vec<SvelteFrame>
+}
+
+priv fn svelte_x_kinds(g: Grammar) -> SvelteKinds {
+    SvelteKinds {
+        raw: kind_of(g, "svelte_raw_text")
+        script: kind_of(g, "script_element")
+        style: kind_of(g, "style_element")
+        start_tag: kind_of(g, "start_tag")
+        closed_tag: kind_of(g, "self_closing_tag")
+        tag_name: kind_of(g, "tag_name")
+        attribute: kind_of(g, "attribute")
+        attribute_name: kind_of(g, "attribute_name")
+        expression: kind_of(g, "expression")
+        quoted: kind_of(g, "quoted_attribute_value")
+        value: kind_of(g, "attribute_value")
+        raw_text: kind_of(g, "raw_text")
+        snippet: kind_of(g, "snippet_statement")
+        snippet_start: kind_of(g, "snippet_start")
+        snippet_name: kind_of(g, "snippet_name")
+        each_start: kind_of(g, "each_start")
+        await_start: kind_of(g, "await_start")
+        then_start: kind_of(g, "then_start")
+        catch_start: kind_of(g, "catch_start")
+        const_tag: kind_of(g, "const_tag")
+        parameter: field_of(g, "parameter")
+    }
+}
+
+priv fn svelte_x_attribute(k: SvelteKinds, t: SyntaxTree, src: [u8], tag: u32, name: [u8]) -> (bool, str) {
+    let c = t.nodes[tag.to_u64()].child
+    while c != NONE {
+        if t.nodes[c.to_u64()].kind == k.attribute {
+            let key = kind_child(t, c, k.attribute_name)
+            if key != NONE && std.bytes.eq(node_text(src, t.nodes[key.to_u64()]), name) {
+                let quoted = kind_child(t, c, k.quoted)
+                let value = kind_child(t, if quoted == NONE { c } else { quoted }, k.value)
+                return (true, if value == NONE { "" } else { node_str(src, t.nodes[value.to_u64()]) })
+            }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    (false, "")
+}
+
+pub fn svelte_scripts(g: Grammar, t: SyntaxTree, src: [u8]) -> Vec<SveltePart> {
+    let k = svelte_x_kinds(g)
+    let out: Vec<SveltePart> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.named || n.kind != k.script { continue }
+        let tag = kind_child(t, i.to_u32(), k.start_tag)
+        let body = kind_child(t, i.to_u32(), k.raw_text)
+        if tag == NONE || body == NONE { continue }
+        let lang = svelte_x_attribute(k, t, src, tag, b"lang")
+        let b = t.nodes[body.to_u64()]
+        out.push(SveltePart { start: b.start, end: b.end, line: b.line, typed: lang.1 == "ts" || lang.1 == "typescript" })
+    }
+    out
+}
+
+priv fn svelte_x_merge(mut out: Facts, script: Facts, part: SveltePart, home: u32) {
+    let base = out.symbols.len().to_u32()
+    let shift = part.line - std.num.min(part.line, 1)
+    for i in 1..script.symbols.len() {
+        let s = script.symbols[i].clone()
+        s.owner = if s.owner == 0 { home } else { s.owner + base - 1 }
+        s.start_byte += part.start
+        s.end_byte += part.start
+        s.start_line += shift
+        s.end_line += shift
+        out.symbols.push(s)
+    }
+    for id in script.property_arrows { out.property_arrows.push(id + base - 1) }
+    for id in script.callbacks { out.callbacks.push(id + base - 1) }
+    for r in script.refs {
+        let ref = r.clone()
+        ref.owner = if ref.owner == 0 { home } else { ref.owner + base - 1 }
+        ref.line += shift
+        out.refs.push(ref)
+    }
+    for m in script.imports {
+        let import = m.clone()
+        import.line += shift
+        out.imports.push(import)
+    }
+    for b in script.bindings {
+        let binding = b.clone()
+        binding.owner = if binding.owner == 0 { home } else { binding.owner + base - 1 }
+        binding.line += shift
+        out.bindings.push(binding)
+    }
+    out.parse_errors += script.parse_errors
+}
+
+priv fn svelte_x_push(mut pieces: Vec<SveltePiece>, kind: SvelteTok, start: u64, end: u64, line: u32) {
+    pieces.push(SveltePiece { kind: kind, start: start.to_u32(), end: end.to_u32(), line: line, mate: NONE })
+}
+
+priv fn svelte_x_pieces(src: [u8], from: u32, to: u32, first_line: u32) -> Vec<SveltePiece> {
+    let out: Vec<SveltePiece> = []
+    let at = from.to_u64()
+    let stop = to.to_u64()
+    let line = first_line
+    let braces: Vec<bool> = []
+    let inside = false
+    while at < stop {
+        let b = src[at]
+        let start = at
+        if inside {
+            let began = line
+            while at < stop && src[at] != '`' && !(src[at] == '$' && at + 1 < stop && src[at + 1] == '{') {
+                if src[at] == '\n' { line += 1 }
+                at += if src[at] == '\\' { 2 } else { 1 }
+            }
+            at = std.num.min(at, stop)
+            inside = false
+            svelte_x_push(mut out, .Text, start, at, began)
+            if at < stop && src[at] == '$' {
+                braces.push(true)
+                svelte_x_push(mut out, .Open, at, at + 2, line)
+                at += 2
+            } else if at < stop { at += 1 }
+            continue
+        }
+        if b == '\n' { line += 1 }
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            at += 1
+        } else if ts_x_name_byte(b) && !(b >= '0' && b <= '9') {
+            while at < stop && ts_x_name_byte(src[at]) { at += 1 }
+            svelte_x_push(mut out, .Word, start, at, line)
+        } else if b >= '0' && b <= '9' {
+            while at < stop && (is_word_byte(src[at]) || src[at] == '.') { at += 1 }
+            svelte_x_push(mut out, .Number, start, at, line)
+        } else if b == '"' || b == '\'' {
+            at += 1
+            while at < stop && src[at] != b { at += if src[at] == '\\' { 2 } else { 1 } }
+            at = std.num.min(at + 1, stop)
+            svelte_x_push(mut out, .Text, start, at, line)
+        } else if b == '`' {
+            at += 1
+            inside = true
+        } else if b == '/' && at + 1 < stop && src[at + 1] == '/' {
+            while at < stop && src[at] != '\n' { at += 1 }
+        } else if b == '/' && at + 1 < stop && src[at + 1] == '*' {
+            at = std.bytes.find(src, at + 2, stop, b"*/")
+            for c in src[start..at] { if c == '\n' { line += 1 } }
+            at = std.num.min(at + 2, stop)
+        } else if b == '/' && svelte_x_regex_here(src, out) {
+            at += 1
+            let set = false
+            while at < stop && src[at] != '\n' && (set || src[at] != '/') {
+                if src[at] == '[' { set = true }
+                if src[at] == ']' { set = false }
+                at += if src[at] == '\\' { 2 } else { 1 }
+            }
+            at = std.num.min(at + 1, stop)
+            while at < stop && is_word_byte(src[at]) { at += 1 }
+            svelte_x_push(mut out, .Text, start, at, line)
+        } else if b == '(' || b == '[' || b == '{' {
+            at += 1
+            if b == '{' { braces.push(false) }
+            svelte_x_push(mut out, .Open, start, at, line)
+        } else if b == ')' || b == ']' || b == '}' {
+            at += 1
+            svelte_x_push(mut out, .Close, start, at, line)
+            if b == '}' && braces.len() > 0 {
+                inside = braces[braces.len() - 1]
+                braces.truncate(braces.len() - 1)
+            }
+        } else if std.bytes.starts_with(src[at..stop], b"...") {
+            at += 3
+            svelte_x_push(mut out, .Spread, start, at, line)
+        } else if std.bytes.starts_with(src[at..stop], b"=>") {
+            at += 2
+            svelte_x_push(mut out, .Arrow, start, at, line)
+        } else if b == '?' && at + 1 < stop && src[at + 1] == '.' && !(at + 2 < stop && src[at + 2] >= '0' && src[at + 2] <= '9') {
+            at += 2
+            svelte_x_push(mut out, .Dot, start, at, line)
+        } else {
+            at += 1
+            svelte_x_push(mut out, if b == '.' { .Dot } else if b == ',' { .Comma } else if b == ':' { .Colon } else { .Other }, start, at, line)
+        }
+    }
+    let open: Vec<u32> = []
+    for i in 0..out.len() {
+        if out[i].kind == .Open { open.push(i.to_u32()) }
+        if out[i].kind == .Close && open.len() > 0 {
+            let mate = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            out[i].mate = mate
+            out[mate.to_u64()].mate = i.to_u32()
+        }
+    }
+    out
+}
+
+priv fn svelte_x_regex_here(src: [u8], pieces: Vec<SveltePiece>) -> bool {
+    if pieces.len() == 0 { return true }
+    let last = pieces[pieces.len() - 1]
+    match last.kind {
+        .Word => ts_x_one_of(src[last.start.to_u64()..last.end.to_u64()], ["return", "typeof", "in", "of"])
+        .Number | .Text | .Close | .Dot => false
+        _ => true
+    }
+}
+
+priv fn svelte_x_keyword(text: [u8]) -> bool {
+    ts_x_one_of(text, ["true", "false", "null", "undefined", "this", "typeof", "instanceof", "in", "of", "new", "await", "async", "function", "return", "const", "let", "var", "if", "else", "void", "delete", "as", "then", "catch", "yield", "class", "switch", "case", "for", "while", "do", "throw", "try", "satisfies", "break", "continue"])
+}
+
+priv fn svelte_x_word(src: [u8], p: SveltePiece) -> [u8] { src[p.start.to_u64()..p.end.to_u64()] }
+
+priv fn svelte_x_is(src: [u8], pieces: Vec<SveltePiece>, at: u64, text: [u8]) -> bool {
+    at < pieces.len() && std.bytes.eq(svelte_x_word(src, pieces[at]), text)
+}
+
+priv fn svelte_x_name_locals(mut w: SvelteWalk, src: [u8], pieces: Vec<SveltePiece>, from: u64, to: u64) {
+    let i = from
+    while i < to && i < pieces.len() {
+        let p = pieces[i]
+        let key = i + 1 < to && pieces[i + 1].kind == .Colon
+        let value = i > from && svelte_x_is(src, pieces, i - 1, b"=")
+        if value && p.mate != NONE && p.mate.to_u64() > i { i = p.mate.to_u64() }
+        if p.kind == .Word && !key && !value && !svelte_x_keyword(svelte_x_word(src, p)) {
+            w.locals.insert(std.text.from_utf8_lossy(svelte_x_word(src, p)), true)
+        }
+        i += 1
+    }
+}
+
+priv fn svelte_x_declare(mut w: SvelteWalk, src: [u8], pieces: Vec<SveltePiece>) {
+    for i in 0..pieces.len() {
+        if pieces[i].kind != .Arrow || i == 0 { continue }
+        let before = pieces[i - 1]
+        if before.kind == .Word {
+            svelte_x_name_locals(mut w, src, pieces, i - 1, i)
+        } else if before.kind == .Close && before.mate != NONE {
+            svelte_x_name_locals(mut w, src, pieces, before.mate.to_u64() + 1, i - 1)
+        }
+    }
+    for i in 0..pieces.len() {
+        if pieces[i].kind != .Word || i + 1 >= pieces.len() { continue }
+        if !ts_x_one_of(svelte_x_word(src, pieces[i]), ["const", "let", "var"]) { continue }
+        let next = pieces[i + 1]
+        let end = if next.kind == .Open && next.mate != NONE { next.mate.to_u64() } else { i + 2 }
+        svelte_x_name_locals(mut w, src, pieces, i + 1, end)
+    }
+}
+
+priv fn svelte_x_args(pieces: Vec<SveltePiece>, open: u64) -> u16 {
+    let close = pieces[open].mate
+    if close == NONE { return ANY_ARGS }
+    let i = open + 1
+    let count: u64 = 0
+    let fresh = true
+    while i < close.to_u64() {
+        let p = pieces[i]
+        if fresh && p.kind != .Comma {
+            if p.kind == .Spread { return ANY_ARGS }
+            count += 1
+            fresh = false
+        }
+        if p.kind == .Comma { fresh = true }
+        if p.kind == .Open {
+            if p.mate == NONE { return ANY_ARGS }
+            i = p.mate.to_u64()
+        }
+        i += 1
+    }
+    std.num.min(count, ANY_ARGS.to_u64() - 1).to_u16()
+}
+
+priv fn svelte_x_ref(mut w: SvelteWalk, kind: RefKind, name: [u8], receiver: str, line: u32, args: u16) {
+    let owner = w.frames[w.frames.len() - 1].sym
+    w.out.refs.push(RefFact {
+        kind: kind
+        name: std.text.from_utf8_lossy(name)
+        receiver: receiver.clone()
+        owner: owner
+        line: line
+        args: args
+        action: .Nothing
+        operand: ""
+    })
+}
+
+priv fn svelte_x_use(mut w: SvelteWalk, name: [u8], line: u32) {
+    let text = std.text.from_utf8_lossy(name)
+    if w.names.contains(text) {
+        svelte_x_ref(mut w, .ValueUse, name, "", line, ANY_ARGS)
+        return
+    }
+    if name.len() > 1 && name[0] == '$' {
+        let store = std.text.from_utf8_lossy(name[1..])
+        if w.names.contains(store) { svelte_x_ref(mut w, .ValueUse, name[1..], "", line, ANY_ARGS) }
+    }
+}
+
+priv fn svelte_x_chain(src: [u8], pieces: Vec<SveltePiece>, at: u64) -> str {
+    let i = at
+    let steps: u32 = 0
+    while i >= 2 && pieces[i - 1].kind == .Dot && steps < 24 {
+        if pieces[i - 2].kind != .Word { return "?" }
+        i -= 2
+        steps += 1
+    }
+    if i == at { return "" }
+    if i > 0 && pieces[i - 1].kind == .Dot { return "?" }
+    ts_x_path(src[pieces[i].start.to_u64()..pieces[at - 2].end.to_u64()])
+}
+
+priv fn svelte_x_first_text(src: [u8], pieces: Vec<SveltePiece>, open: u64) -> str {
+    if open + 1 >= pieces.len() || pieces[open + 1].kind == .Close { return "" }
+    let p = pieces[open + 1]
+    let text = svelte_x_word(src, p)
+    if p.kind == .Text { collapse_space(cfg_bare(text), 240) } else { collapse_space(text, 80) }
+}
+
+priv fn svelte_x_action(name: [u8], receiver: str) -> Action {
+    if std.bytes.eq(name, b"fetch") && receiver.len() == 0 { return .Sends }
+    if receiver == "localStorage" || receiver == "sessionStorage" {
+        if std.bytes.eq(name, b"getItem") { return .Reads }
+        if std.bytes.eq(name, b"setItem") { return .Writes }
+        if std.bytes.eq(name, b"removeItem") || std.bytes.eq(name, b"clear") { return .Deletes }
+    }
+    .Nothing
+}
+
+priv fn svelte_x_blank(mut w: SvelteWalk, name: [u8], line: u32) {
+    if !w.names.contains(std.text.from_utf8_lossy(name)) { return }
+    w.out.bindings.push(BindingFact { owner: 1, name: std.text.from_utf8_lossy(name), type_name: "", from_call: "", from_receiver: "", line: line })
+}
+
+priv fn svelte_x_declared(src: [u8], pieces: Vec<SveltePiece>, at: u64) -> bool {
+    at > 0 && ts_x_one_of(svelte_x_word(src, pieces[at - 1]), ["const", "let", "var"])
+}
+
+priv fn svelte_x_sets(src: [u8], pieces: Vec<SveltePiece>, at: u64) -> bool {
+    if at > 0 && pieces[at - 1].kind == .Dot { return false }
+    let next = at + 1
+    let first = next
+    while next < pieces.len() && next < first + 2 && pieces[next].kind == .Other && ts_x_one_of(svelte_x_word(src, pieces[next]), ["?", "|", "&", "+"]) { next += 1 }
+    if !svelte_x_is(src, pieces, next, b"=") || svelte_x_is(src, pieces, next + 1, b"=") { return false }
+    !(next + 1 < pieces.len() && ts_x_one_of(svelte_x_word(src, pieces[next + 1]), ["null", "undefined"]))
+}
+
+priv fn svelte_x_scan(mut w: SvelteWalk, src: [u8], pieces: Vec<SveltePiece>) {
+    for i in 0..pieces.len() {
+        if pieces[i].kind == .Word && svelte_x_sets(src, pieces, i) && !svelte_x_declared(src, pieces, i) { svelte_x_blank(mut w, svelte_x_word(src, pieces[i]), pieces[i].line) }
+        let p = pieces[i]
+        if p.kind != .Word { continue }
+        let name = svelte_x_word(src, p)
+        let member = i > 0 && pieces[i - 1].kind == .Dot
+        if !member && svelte_x_keyword(name) { continue }
+        let open = i + 1
+        if open < pieces.len() && pieces[open].kind == .Dot && svelte_x_is(src, pieces, open, b"?.") && open + 1 < pieces.len() && pieces[open + 1].kind == .Open { open += 1 }
+        let called = svelte_x_is(src, pieces, open, b"(")
+        let line = p.line
+        if !member && i + 1 < pieces.len() && pieces[i + 1].kind == .Colon && (i == 0 || pieces[i - 1].kind == .Comma || svelte_x_is(src, pieces, i - 1, b"{")) { continue }
+        let start = i
+        let steps: u32 = 0
+        while start >= 2 && pieces[start - 1].kind == .Dot && pieces[start - 2].kind == .Word && steps < 24 {
+            start -= 2
+            steps += 1
+        }
+        let made = start > 0 && svelte_x_is(src, pieces, start - 1, b"new")
+        let args = if called { svelte_x_args(pieces, open) } else { 0 }
+        let receiver = if member { svelte_x_chain(src, pieces, i) } else { "" }
+        let local = !member && w.locals.contains(std.text.from_utf8_lossy(name)) && !w.names.contains(std.text.from_utf8_lossy(name))
+        let ends = i + 1 >= pieces.len() || pieces[i + 1].kind != .Dot || called
+        if made && ends {
+            if !local { svelte_x_ref(mut w, .Construct, name, receiver, line, args) }
+        } else if called {
+            if !local {
+                svelte_x_ref(mut w, .Call, name, receiver, line, args)
+                let action = svelte_x_action(name, receiver)
+                if action != .Nothing {
+                    let last = w.out.refs.len() - 1
+                    w.out.refs[last].action = action
+                    w.out.refs[last].operand = svelte_x_first_text(src, pieces, open)
+                }
+            }
+        } else if !member { svelte_x_use(mut w, name, line) }
+    }
+}
+
+priv fn svelte_x_known(script: Facts, mut names: Map<str, bool>) {
+    for s in script.symbols { if s.owner == 0 && s.name.len() > 0 { names.insert(s.name.clone(), true) } }
+    for m in script.imports {
+        if m.alias.len() > 0 {
+            names.insert(m.alias.clone(), true)
+        } else if m.name.len() > 0 && m.name != "*" && m.name != "default" { names.insert(m.name.clone(), true) }
+    }
+}
+
+priv fn svelte_x_text_parts(src: [u8], pieces: Vec<SveltePiece>) -> u64 {
+    let depth: u32 = 0
+    for i in 0..pieces.len() {
+        if pieces[i].kind == .Open { depth += 1 }
+        if pieces[i].kind == .Close { depth -= std.num.min(depth, 1) }
+        if depth == 0 && pieces[i].kind == .Word && ts_x_one_of(svelte_x_word(src, pieces[i]), ["then", "catch"]) { return i }
+    }
+    pieces.len()
+}
+
+priv fn svelte_x_role(k: SvelteKinds, t: SyntaxTree, n: SyntaxNode) -> SvelteRole {
+    if n.parent == NONE { return .Read }
+    let up = t.nodes[n.parent.to_u64()].kind
+    if up == k.each_start { return if n.field == k.parameter { .Each } else { .Read } }
+    if up == k.snippet_start || up == k.then_start || up == k.catch_start { return .Names }
+    if up == k.await_start { return .Await }
+    if up == k.const_tag { return .Const }
+    .Read
+}
+
+@derive(Copy, Eq)
+priv enum SvelteRole {
+    Read
+    Each
+    Names
+    Await
+    Const
+}
+
+priv fn svelte_x_each_end(src: [u8], pieces: Vec<SveltePiece>) -> u64 {
+    let i: u64 = 0
+    while i < pieces.len() {
+        if svelte_x_is(src, pieces, i, b"(") { return i }
+        if pieces[i].kind == .Open && pieces[i].mate != NONE { i = pieces[i].mate.to_u64() }
+        i += 1
+    }
+    i
+}
+
+priv fn svelte_x_const_end(src: [u8], pieces: Vec<SveltePiece>) -> u64 {
+    let i: u64 = 0
+    while i < pieces.len() && !svelte_x_is(src, pieces, i, b"=") {
+        if pieces[i].kind == .Open && pieces[i].mate != NONE { i = pieces[i].mate.to_u64() }
+        i += 1
+    }
+    i
+}
+
+priv fn svelte_x_node(mut w: SvelteWalk, t: SyntaxTree, src: [u8], n: SyntaxNode, naming: bool) {
+    let role = svelte_x_role(w.k, t, n)
+    let pieces = svelte_x_pieces(src, n.start, n.end, n.line)
+    let cut = match role {
+        .Read => 0
+        .Each => svelte_x_each_end(src, pieces)
+        .Names => pieces.len()
+        .Await => svelte_x_text_parts(src, pieces)
+        .Const => svelte_x_const_end(src, pieces)
+    }
+    if naming {
+        svelte_x_declare(mut w, src, pieces)
+        if role == .Await {
+            svelte_x_name_locals(mut w, src, pieces, cut, pieces.len())
+        } else { svelte_x_name_locals(mut w, src, pieces, 0, cut) }
+        return
+    }
+    if role == .Read {
+        svelte_x_scan(mut w, src, pieces)
+        return
+    }
+    if role == .Names { return }
+    let from = if role == .Await { 0 } else { cut }
+    let to = if role == .Await { cut } else { pieces.len() }
+    if from >= to { return }
+    let rest = svelte_x_pieces(src, pieces[from].start, pieces[to - 1].end, pieces[from].line)
+    svelte_x_scan(mut w, src, rest)
+}
+
+priv fn svelte_x_tag(mut w: SvelteWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let name = kind_child(t, at, w.k.tag_name)
+    if name == NONE { return }
+    let n = t.nodes[name.to_u64()]
+    let text = node_text(src, n)
+    if text.len() == 0 { return }
+    let dot = std.bytes.find_byte(text, 0, text.len(), '.')
+    if dot < text.len() && dot > 0 {
+        let last = dot
+        for i in 0..text.len() { if text[i] == '.' { last = i } }
+        if last + 1 < text.len() { svelte_x_ref(mut w, .Construct, text[last + 1..], ts_x_path(text[..last]), n.line, ANY_ARGS) }
+    } else if text[0] >= 'A' && text[0] <= 'Z' {
+        let known = std.text.from_utf8_lossy(text)
+        if !w.locals.contains(known) || w.names.contains(known) { svelte_x_ref(mut w, .Construct, text, "", n.line, ANY_ARGS) }
+    }
+}
+
+priv fn svelte_x_directive(mut w: SvelteWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let name = kind_child(t, at, w.k.attribute_name)
+    if name == NONE { return }
+    let n = t.nodes[name.to_u64()]
+    let text = node_text(src, n)
+    let colon = std.bytes.find_byte(text, 0, text.len(), ':')
+    if colon == 0 || colon + 1 >= text.len() { return }
+    let lead = text[..colon]
+    let rest = text[colon + 1..]
+    rest = rest[..std.bytes.find_byte(rest, 0, rest.len(), '|')]
+    if ts_x_one_of(lead, ["use", "transition", "in", "out", "animate"]) {
+        svelte_x_use(mut w, rest[..std.bytes.find_byte(rest, 0, rest.len(), '.')], n.line)
+    } else if ts_x_one_of(lead, ["bind", "class", "style"]) && n.next == NONE {
+        svelte_x_use(mut w, rest, n.line)
+    }
+}
+
+priv fn svelte_x_snippet(mut w: SvelteWalk, t: SyntaxTree, src: [u8], at: u32, home: u32) {
+    let head = kind_child(t, at, w.k.snippet_start)
+    let name = if head == NONE { NONE } else { kind_child(t, head, w.k.snippet_name) }
+    if name == NONE { return }
+    let n = t.nodes[at.to_u64()]
+    let text = node_text(src, t.nodes[name.to_u64()])
+    text = text[..std.bytes.find_byte(text, 0, text.len(), '<')]
+    let id = cfg_symbol(mut w.out, src, n, t.nodes[head.to_u64()].end, text, home)
+    let params = kind_child(t, head, w.k.raw)
+    let arity: (u16, u16) = (0, 0)
+    if params != NONE {
+        let p = t.nodes[params.to_u64()]
+        arity = svelte_x_arity(src, svelte_x_pieces(src, p.start, p.end, p.line))
+    }
+    w.out.symbols[id.to_u64()].kind = .Function
+    w.out.symbols[id.to_u64()].exported = false
+    w.out.symbols[id.to_u64()].min_args = arity.0
+    w.out.symbols[id.to_u64()].max_args = arity.1
+    w.frames.push(SvelteFrame { end: n.end, sym: id })
+}
+
+priv fn svelte_x_arity(src: [u8], pieces: Vec<SveltePiece>) -> (u16, u16) {
+    let least: u64 = 0
+    let most: u64 = 0
+    let fresh = true
+    let i: u64 = 0
+    while i < pieces.len() {
+        let p = pieces[i]
+        if fresh && p.kind != .Comma {
+            if p.kind == .Spread { return (std.num.min(least, 65534).to_u16(), ANY_ARGS) }
+            most += 1
+            least = most
+            fresh = false
+        }
+        if p.kind == .Comma { fresh = true }
+        if (svelte_x_is(src, pieces, i, b"=") || (svelte_x_is(src, pieces, i, b"?") && i + 1 < pieces.len() && pieces[i + 1].kind == .Colon)) && least == most { least = most - 1 }
+        if p.kind == .Open && p.mate != NONE { i = p.mate.to_u64() }
+        i += 1
+    }
+    (std.num.min(least, 65534).to_u16(), std.num.min(most, 65534).to_u16())
+}
+
+pub fn extract_svelte(g: Grammar, t: SyntaxTree, src: [u8], scripts: [Facts], parts: [SveltePart]) -> Facts {
+    let k = svelte_x_kinds(g)
+    let out = web_x_start(.Svelte, t, src)
+    let home: u32 = 1
+    out.symbols.push(SymbolFact {
+        kind: .Class
+        name: ""
+        owner: 0
+        start_byte: 0
+        end_byte: out.symbols[0].end_byte
+        start_line: 1
+        end_line: out.symbols[0].end_line
+        signature: ""
+        returns: ""
+        min_args: 0
+        max_args: ANY_ARGS
+        exported: true
+        body_hash: 0
+        body_tokens: 0
+    })
+    let shared: Map<u32, bool> = Map.new()
+    for i in 0..t.nodes.len() {
+        if !t.nodes[i].named || t.nodes[i].kind != k.script { continue }
+        let tag = kind_child(t, i.to_u32(), k.start_tag)
+        let body = kind_child(t, i.to_u32(), k.raw_text)
+        if tag == NONE || body == NONE { continue }
+        if svelte_x_attribute(k, t, src, tag, b"module").0 || svelte_x_attribute(k, t, src, tag, b"context").1 == "module" {
+            shared.insert(t.nodes[body.to_u64()].start, true)
+        }
+    }
+    let names: Map<str, bool> = Map.new()
+    for i in 0..std.num.min(scripts.len(), parts.len()) {
+        svelte_x_merge(mut out, scripts[i], parts[i], if shared.contains(parts[i].start) { 0 } else { home })
+        svelte_x_known(scripts[i], mut names)
+    }
+    let w = SvelteWalk { k: k, out: out, names: names, locals: Map.new(), frames: [SvelteFrame { end: 4294967295, sym: home }] }
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.kind == w.k.snippet_name { w.names.insert(node_str(src, n), true) }
+        if n.named && n.kind == w.k.raw { svelte_x_node(mut w, t, src, n, true) }
+    }
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        while w.frames.len() > 1 && n.start >= w.frames[w.frames.len() - 1].end { w.frames.truncate(w.frames.len() - 1) }
+        if !n.named { continue }
+        if n.kind == w.k.raw {
+            svelte_x_node(mut w, t, src, n, false)
+        } else if n.kind == w.k.start_tag || n.kind == w.k.closed_tag {
+            svelte_x_tag(mut w, t, src, i.to_u32())
+        } else if n.kind == w.k.attribute {
+            svelte_x_directive(mut w, t, src, i.to_u32())
+        } else if n.kind == w.k.snippet { svelte_x_snippet(mut w, t, src, i.to_u32(), home) }
+    }
+    w.out
+}

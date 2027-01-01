@@ -1,0 +1,1958 @@
+namespace veins
+
+const RL_ROOT_RUBY: u32 = NONE - 1
+const RL_ROOT_BLOOD: u32 = NONE - 2
+const RL_HAS_READS: u32 = 1
+const RL_WOUND: u32 = 2
+const RL_ENDLESS: u32 = 4
+const RL_READERS: u64 = 16777215
+const RL_ENTRY_STEMS: str = " index mod __init__ "
+
+struct RlWords {
+    ids: Map<u32, u32>
+    words: Vec<str>
+}
+
+fn rl_word(mut words: RlWords, w: LnWorld, id: u32) -> u32 {
+    if id == NONE { return NONE }
+    if words.ids.get_view(id) is .Some(known) { return known }
+    let at = words.words.len().to_u32()
+    words.words.push(ln_text(w, id).to_owned())
+    words.ids.insert(id, at)
+    at
+}
+
+fn rl_note_closures(w: LnWorld, mut m: LnMemo) {
+    let n = w.family.len()
+    m.trace.file = NONE
+    for f in 0..n {
+        if m.trace.closures[f] == 0 { continue }
+        m.trace.reader = n.to_u32() + m.trace.closures[f] - 1
+        let queue: Vec<u32> = [f.to_u32()]
+        let seen: Set<u32> = Set.new()
+        let _ = seen.insert(f.to_u32())
+        let next: u64 = 0
+        while next < queue.len() {
+            let here = queue[next].to_u64()
+            next += 1
+            ln_note(mut m, ln_mix(LN_KEY_STARS, w.mark[w.first[here].to_u64()]))
+            for i in w.star_at[here].to_u64()..w.star_end[here].to_u64() {
+                let star = w.imports[w.stars[i].to_u64()]
+                if star.state != LN_FOUND || star.target == NONE || !ln_is_file(w, star.target) { continue }
+                let to = w.file_of[star.target.to_u64()]
+                if seen.insert(to) { queue.push(to) }
+            }
+        }
+    }
+}
+
+fn rl_usual_holder(w: LnWorld, s: u32) -> u32 {
+    let at = s.to_u64()
+    let owner = w.owner[at]
+    if owner == NONE { return NONE }
+    let f = w.file_of[at].to_u64()
+    if owner != w.first[f] { return w.canon[owner.to_u64()] }
+    let family = w.family[f]
+    if family == LN_RUBY { return w.total }
+    if family == LN_BLOOD {
+        if w.flags[at] & (LN_TYPE | LN_SPACE) != 0 { return w.total + 1 }
+        if w.home[f] != NONE && w.home[f] < s { return w.canon[w.home[f].to_u64()] }
+    }
+    owner
+}
+
+fn rl_root_code(w: LnWorld, holder: u32) -> u32 {
+    if holder == w.total { RL_ROOT_RUBY } else if holder == w.total + 1 { RL_ROOT_BLOOD } else { holder }
+}
+
+fn rl_push2(mut t: Vec<u32>, a: u32, b: u32) {
+    t.push(a)
+    t.push(b)
+}
+
+fn rl_push_long(mut t: Vec<u32>, x: u64) { rl_push2(mut t, x.to_u32(), (x >> 32).to_u32()) }
+
+fn rl_stem_hash(stem: str) -> u32 { (ln_hash(stem) >> 32).to_u32() }
+
+fn rl_is_entry(stem: str) -> bool { RL_ENTRY_STEMS.contains(" ${stem} ") }
+
+fn rl_stem_table(files: [SourceFile]) -> Vec<u32> {
+    let rows: Vec<u64> = Vec.with_capacity(files.len() * 2)
+    let last: str = ""
+    for i in 0..files.len() {
+        let path: view str = files[i].path
+        let stem = ln_plain_stem(ln_base(path))
+        let dir: view str = ln_dir(path)
+        rows.push((rl_stem_hash(stem).to_u64() << 32) | i)
+        if rl_is_entry(stem) { rows.push((rl_stem_hash(ln_head_stem(dir)).to_u64() << 32) | i) }
+        if i == 0 || dir != last {
+            let up: view str = dir
+            while up.len() > 0 && !(last == up || (last.len() > up.len() && last.starts_with(up) && last.byte(up.len()) == '/')) {
+                rows.push((rl_stem_hash(ln_plain_stem(ln_base(up))).to_u64() << 32) | i)
+                up = ln_dir(up)
+            }
+            last = dir.to_owned()
+        }
+    }
+    rows.sort_u64()
+    let out: Vec<u32> = Vec.with_capacity(rows.len() * 2)
+    for r in rows { rl_push2(mut out, (r >> 32).to_u32(), r.to_u32()) }
+    out
+}
+
+fn rl_read_tables(mut whole: LnFull, mut keys: Vec<u32>, mut starts: Vec<u32>, mut readers: Vec<u8>) {
+    let reads = std.mem.take(mut whole.m.trace.reads)
+    reads.sort_u64()
+    let last: u64 = NONE.to_u64() + 1
+    let reader: u64 = 0
+    readers.reserve(reads.len() * 2)
+    for r in reads {
+        let key = r >> 32
+        let own = r & RL_READERS
+        if key != last {
+            keys.push(key.to_u32())
+            starts.push(readers.len().to_u32())
+            last = key
+            reader = 0
+        } else if own == reader {
+            continue
+        }
+        if own < reader { reader = 0 }
+        let gap = own - reader
+        while gap >= 128 {
+            readers.push((gap & 127).to_u8() | 128)
+            gap = gap >> 7
+        }
+        readers.push(gap.to_u8())
+        reader = own
+    }
+    starts.push(readers.len().to_u32())
+}
+
+fn rl_ascending(files: [SourceFile]) -> bool {
+    for i in 1..std.num.max(files.len(), 1) {
+        if !(std.bytes.cmp(files[i - 1].path, files[i].path) is .Less) { return false }
+    }
+    true
+}
+
+fn rl_extras(mut whole: LnFull, files: [SourceFile], facts: [Facts]) -> StoreExtras {
+    let words = RlWords { ids: Map.new(), words: [] }
+    let canon: Vec<u32> = []
+    let holder: Vec<u32> = []
+    let odd: Vec<u32> = []
+    let n = whole.w.family.len()
+    let opened: Vec<bool> = Vec.filled(whole.w.total.to_u64(), false)
+    let open: Vec<u32> = []
+    whole.w.opened.sort_u64()
+    let last: u64 = 0
+    for row in whole.w.opened {
+        let (t, file) = ((row >> 32).to_u32(), row.to_u32())
+        if whole.w.file_of[t.to_u64()] == file { opened[t.to_u64()] = true } else if row != last { rl_push2(mut open, t, file) }
+        last = row
+    }
+    for f in 0..n {
+        let first = whole.w.first[f]
+        for i in 1..std.num.max(facts[f].symbols.len(), 1) {
+            let s = first + i.to_u32()
+            let at = s.to_u64()
+            if whole.w.canon[at] != s { rl_push2(mut canon, s, whole.w.canon[at]) }
+            if whole.w.holder[at] != rl_usual_holder(whole.w, s) { rl_push2(mut holder, s, rl_root_code(whole.w, whole.w.holder[at])) }
+            if ln_text(whole.w, whole.w.name[at]) != facts[f].symbols[i].name { rl_push2(mut odd, rl_word(mut words, whole.w, whole.w.name[at]), s) }
+        }
+    }
+    let imports: Vec<u32> = []
+    let away: Vec<u32> = []
+    let next_star: u64 = 0
+    for k in 0..whole.w.own_imports {
+        let i = whole.w.imports[k]
+        let star = next_star < whole.w.stars.len() && whole.w.stars[next_star].to_u64() == k
+        if star { next_star += 1 }
+        if whole.w.family[i.file.to_u64()] == LN_RUBY && i.state != LN_FOUND {
+            away.push(i.file)
+            rl_push_long(mut away, ln_hash(ln_squash(ln_text(whole.w, i.path))))
+        }
+        let loads = whole.w.family[i.file.to_u64()] == LN_RUBY && i.state == LN_FOUND && i.target != NONE && whole.w.script[whole.w.file_of[i.target.to_u64()].to_u64()]
+        if i.local == NONE && !star && !loads { continue }
+        rl_push2(mut imports, i.file, rl_word(mut words, whole.w, i.local))
+        rl_push2(mut imports, i.target, i.state.to_u32() | (store_flag(i.guess) << 3) | (whole.w.rounds[k].to_u32() << 4) | (store_flag(star) << 8))
+    }
+    let kin: Vec<u32> = []
+    for r in whole.kin {
+        rl_push2(mut kin, r.type, r.up)
+        rl_push2(mut kin, r.file, store_flag(r.guess) | (store_flag(r.plain) << 1))
+    }
+    let reach: Vec<u32> = []
+    let units: Map<u32, u32> = Map.new()
+    for row in whole.w.reaching {
+        let word = units.get_cloned(row.1) ?? NONE
+        if word == NONE {
+            word = words.words.len().to_u32()
+            words.words.push(whole.w.crates.units.keys_view()[row.1.to_u64()].clone())
+            units.insert(row.1, word)
+        }
+        rl_push2(mut reach, row.0, word)
+    }
+    let bound: Vec<u64> = []
+    for i in 0..whole.w.bind_owner.len() {
+        let c = whole.w.canon[whole.w.bind_owner[i].to_u64()]
+        if ln_is_file(whole.w, c) || !ln_open_kind(whole.w, c) { continue }
+        let row = ln_key(c, whole.w.file_of[whole.w.bind_owner[i].to_u64()])
+        if bound.len() == 0 || bound[bound.len() - 1] != row { bound.push(row) }
+    }
+    bound.sort_u64()
+    let bounds: Vec<u32> = []
+    for i in 0..bound.len() { if i == 0 || bound[i] != bound[i - 1] { rl_push2(mut bounds, (bound[i] >> 32).to_u32(), bound[i].to_u32()) } }
+    let tags: Vec<u32> = []
+    let vocab: Vec<u64> = []
+    for i in 0..whole.w.names.len() {
+        let id = i.to_u32()
+        if whole.w.tags[i] != 0 { rl_push2(mut tags, rl_word(mut words, whole.w, id), whole.w.tags[i]) }
+        if id > LN_THROW && whole.words.files[i] > 0 && ln_simple(ln_text(whole.w, id)) {
+            vocab.push((whole.w.hash[i] & 18446744073709486080) | std.num.min(whole.words.files[i], 65535).to_u64())
+        }
+    }
+    vocab.sort_u64()
+    let vocabulary: Vec<u32> = Vec.with_capacity(vocab.len() * 2)
+    for x in vocab { rl_push_long(mut vocabulary, x) }
+    let unit_keys: Vec<u32> = []
+    for u in whole.m.trace.units { rl_push_long(mut unit_keys, u) }
+    let reads = rl_ascending(files) && n + whole.m.trace.units.len() < RL_READERS
+    let info: Vec<u32> = [(if reads { RL_HAS_READS } else { 0 }) | (if whole.w.wound { RL_WOUND } else { 0 }) | (if whole.w.endless { RL_ENDLESS } else { 0 })]
+    let keys: Vec<u32> = []
+    let starts: Vec<u32> = []
+    let readers: Vec<u8> = []
+    rl_note_closures(whole.w, mut whole.m)
+    rl_read_tables(mut whole, mut keys, mut starts, mut readers)
+    let bits: Vec<u8> = Vec.with_capacity(n)
+    for f in 0..n { bits.push((if whole.w.script[f] { 1 } else { 0 }) | (if whole.w.vendored[f] { 2 } else { 0 })) }
+    StoreExtras {
+        words: move words.words
+        tables: [canon, holder, imports, kin, open, reach, away, bounds, odd, tags, vocabulary, rl_stem_table(files), keys, starts, [], unit_keys, whole.w.refined.clone(), info]
+        readers: move readers
+        flags: std.mem.take(mut whole.w.flags)
+        opened: move opened
+        files: move bits
+    }
+}
+
+pub fn encode_linked(files: [SourceFile], facts: [Facts], root: str, swept_at_ns: i64) -> Vec<u8> {
+    let whole = ln_link_all(files, facts, true)
+    let extras = rl_extras(mut whole, files, facts)
+    let linked = Linked { qualified: std.mem.take(mut whole.qualified), edges: std.mem.take(mut whole.out.edges), loose: std.mem.take(mut whole.out.loose), actions: std.mem.take(mut whole.out.actions) }
+    encode_with(files, facts, linked, extras, root, swept_at_ns)
+}
+
+struct RlSide {
+    w: LnWorld
+    m: LnMemo
+    refs: LnRefs
+    files: Vec<SourceFile>
+    facts: Vec<Facts>
+    raws: Vec<u32>
+    at: Vec<u32>
+    spans: Vec<StoreSpan>
+    low: Vec<StoreSpan>
+    idents: Vec<u64>
+    ident_from: Vec<u64>
+    moved: Map<u32, u32>
+    fixed: Vec<u8>
+    fixed_ids: Vec<u32>
+    texts: u32
+    fresh: u32
+    own: Map<u32, Vec<u32>>
+    qualified: Vec<Vec<str>>
+    marks: Map<u32, u64>
+    kin: Vec<LnKinRow>
+    out: LnOut
+    rust: bool
+    ruby: bool
+    blood: bool
+    golang: bool
+    root: str
+    lost: bool
+}
+
+fn rl_first_symbol(g: Graph, raw: u32) -> u32 {
+    if raw.to_u64() < store_rows(g, 0, STORE_FILES) { store_field(g, 0, STORE_FILES, raw.to_u64(), 11) } else { store_rows(g, 0, STORE_SYMBOLS).to_u32() }
+}
+
+fn rl_file_bound(g: Graph, path: str) -> u32 {
+    let low: u64 = 0
+    let high = store_rows(g, 0, STORE_FILES)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if std.bytes.cmp(store_bytes(g, 0, store_field(g, 0, STORE_FILES, middle, 0)), path) is .Less { low = middle + 1 } else { high = middle }
+    }
+    low.to_u32()
+}
+
+fn rl_push_span(mut out: Vec<StoreSpan>, layer: u32, raw: u32, count: u32, raw_symbol: u32, symbols: u32) {
+    if count == 0 { return }
+    let before = if out.len() == 0 { store_blank_span() } else { out[out.len() - 1] }
+    out.push(StoreSpan { layer, count, file: before.file + before.count, raw_file: raw, symbol: before.symbol + before.symbols, raw_symbol, symbols, ..store_blank_span() })
+}
+
+fn rl_spans(g: Graph, files: [SourceFile], raws: [u32], counts: [u32], gone: [u32]) -> Vec<StoreSpan> {
+    let events: Vec<(u64, u32)> = []
+    for k in 0..files.len() {
+        if raws[k] == NONE { events.push((rl_file_bound(g, files[k].path).to_u64() << 1, k.to_u32())) } else { events.push(((raws[k].to_u64() << 1) | 1, k.to_u32())) }
+    }
+    for r in gone { events.push(((r.to_u64() << 1) | 1, NONE)) }
+    events.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<StoreSpan> = []
+    let base: u32 = 0
+    let raw_symbol: u32 = 0
+    for (key, slot) in events {
+        let at = (key >> 1).to_u32()
+        if at > base { rl_push_span(mut out, 0, base, at - base, rl_first_symbol(g, base), rl_first_symbol(g, at) - rl_first_symbol(g, base)) }
+        base = at + (key & 1).to_u32()
+        if slot != NONE {
+            rl_push_span(mut out, 1, slot, 1, raw_symbol, counts[slot.to_u64()])
+            raw_symbol += counts[slot.to_u64()]
+        }
+    }
+    let end = store_rows(g, 0, STORE_FILES).to_u32()
+    if end > base { rl_push_span(mut out, 0, base, end - base, rl_first_symbol(g, base), rl_first_symbol(g, end) - rl_first_symbol(g, base)) }
+    out
+}
+
+fn rl_identify(path: str, facts: Facts, mut out: Vec<u64>) {
+    let from = out.len()
+    let seen: Map<u64, u32> = Map.with_capacity(facts.symbols.len())
+    for i in 0..facts.symbols.len() {
+        if i == 0 {
+            out.push(ln_mix(LN_KEY_FILE, ln_hash(path)))
+            continue
+        }
+        let s = facts.symbols[i]
+        let up = if s.owner.to_u64() < i { s.owner.to_u64() } else { 0 }
+        let own = ln_mix(out[from + up] ^ ln_kind_rank(s.kind), ln_hash(s.name))
+        let turn = seen.get_cloned(own) ?? 0
+        seen.insert(own, turn + 1)
+        out.push(ln_mix(own, turn.to_u64()))
+    }
+}
+
+fn rl_name_id(side: RlSide, base: u32) -> u32 {
+    if base >= side.texts { return NONE }
+    let known = side.fixed[base.to_u64()]
+    if known != 0 { known.to_u32() - 1 } else { base + 16 }
+}
+
+fn rl_base_id(side: RlSide, id: u32) -> u32 {
+    if id < 16 { side.fixed_ids[id.to_u64()] } else if id - 16 < side.texts { id - 16 } else { NONE }
+}
+
+fn rl_base_str(g: Graph, base: u32) -> str { std.text.from_utf8_lossy(store_bytes(g, 0, base)) }
+
+fn rl_learn(mut side: RlSide, g: Graph, text: str) -> u32 {
+    if side.w.near.ids.get_view_str(text) is .Some(id) { return id }
+    let base = store_text_id(g, 0, text)
+    let id = if base == NONE { side.texts + side.fresh } else { base } + 16
+    if base == NONE { side.fresh += 1 }
+    side.w.near.ids.insert("${text}", id)
+    side.w.near.texts.insert(id, "${text}")
+    if side.w.names.index_of_str_opt(text) is .Some(i) { side.w.near.tags.insert(id, side.w.tags[i]) }
+    id
+}
+
+fn rl_lift(side: RlSide, raw: u32) -> u32 {
+    if raw == NONE { return NONE }
+    let p = store_span_at(side.low, raw, 4)
+    if p.symbols > 0 { return raw - p.raw_symbol + p.symbol }
+    side.moved.get_cloned(raw) ?? NONE
+}
+
+fn rl_lift_file(side: RlSide, raw: u32) -> u32 {
+    let p = store_span_at(side.low, raw, 3)
+    if p.count > 0 { raw - p.raw_file + p.file } else { NONE }
+}
+
+fn rl_lift_root(side: RlSide, code: u32) -> u32 {
+    if code == RL_ROOT_RUBY { side.w.total } else if code == RL_ROOT_BLOOD { side.w.total + 1 } else { rl_lift(side, code) }
+}
+
+fn rl_sound(g: Graph) -> bool {
+    let next: u32 = 0
+    let symbols = store_rows(g, 0, STORE_SYMBOLS).to_u32()
+    for i in 0..store_rows(g, 0, STORE_FILES) {
+        let count = store_field(g, 0, STORE_FILES, i, 12)
+        if store_field(g, 0, STORE_FILES, i, 11) != next || count == 0 || count > symbols - next || store_language(store_field(g, 0, STORE_FILES, i, 9) & 255) is .None { return false }
+        next += count
+    }
+    next == symbols
+}
+
+fn rl_new_side(g: Graph, root: str, move files: Vec<SourceFile>, move facts: Vec<Facts>, move raws: Vec<u32>, gone: [u32], words: [u64]) -> RlSide {
+    let counts = [f.symbols.len().to_u32() for f in facts]
+    let spans = rl_spans(g, files, raws, counts, gone)
+    let n: u64 = 0
+    let total: u64 = 0
+    for p in spans {
+        n += p.count.to_u64()
+        total += p.symbols.to_u64()
+    }
+    let first: Vec<u32> = Vec.with_capacity(n + 1)
+    let family: Vec<u8> = Vec.with_capacity(n)
+    let script: Vec<bool> = Vec.with_capacity(n)
+    let vendored: Vec<bool> = Vec.with_capacity(n)
+    let loose: Vec<bool> = Vec.with_capacity(n)
+    let at: Vec<u32> = Vec.filled(files.len(), 0)
+    let seen: [bool; 256] = [false; 256]
+    for p in spans {
+        if p.layer == 1 {
+            let k = p.raw_file.to_u64()
+            at[k] = p.file
+            first.push(p.symbol)
+            let own = ln_family(facts[k].language)
+            family.push(if own == LN_OTHER { ln_family(files[k].language) } else { own })
+            script.push(false)
+            vendored.push(false)
+            loose.push(false)
+            seen[family[family.len() - 1].to_u64()] = true
+            continue
+        }
+        for raw in p.raw_file..p.raw_file + p.count {
+            let code = store_field(g, 0, STORE_FILES, raw.to_u64(), 9)
+            let language = store_language(code & 255) ?? .Unknown
+            first.push(store_field(g, 0, STORE_FILES, raw.to_u64(), 11) - p.raw_symbol + p.symbol)
+            family.push(ln_family(language))
+            script.push((code >> 8) & 1 == 1)
+            vendored.push((code >> 9) & 1 == 1)
+            loose.push(loose_arity(language))
+            seen[family[family.len() - 1].to_u64()] = true
+        }
+    }
+    first.push(total.to_u32())
+    let w = ln_blank_world(ln_paths([]), ln_crates([], [], []), move family, move first, total)
+    w.sparse = true
+    w.script = move script
+    w.vendored = move vendored
+    w.loose_args = move loose
+    w.unit = Vec.filled(n, 0)
+    w.near.words = words.to_vec()
+    w.near.scoped = Vec.filled(n, false)
+    w.near.deep = Vec.filled(n, false)
+    let texts = (store_rows(g, 0, STORE_TEXT_STARTS) - 1).to_u32()
+    let side = RlSide {
+        w: move w
+        m: ln_memo()
+        refs: LnRefs { name: [], receiver: [], from: [] }
+        files: move files
+        facts: move facts
+        raws: move raws
+        at: move at
+        low: [p for p in spans if p.layer == 0]
+        spans: move spans
+        idents: []
+        ident_from: []
+        moved: Map.new()
+        fixed: Vec.filled(texts.to_u64(), 0)
+        fixed_ids: []
+        texts
+        fresh: 0
+        own: Map.new()
+        qualified: []
+        marks: Map.new()
+        kin: []
+        out: ln_out_new(64)
+        rust: seen[LN_RUST.to_u64()]
+        ruby: seen[LN_RUBY.to_u64()]
+        blood: seen[LN_BLOOD.to_u64()]
+        golang: seen[LN_GO.to_u64()]
+        root: root.clone()
+        lost: false
+    }
+    for i in 0..LN_FIXED.len() {
+        let base = store_text_id(g, 0, LN_FIXED[i])
+        side.fixed_ids.push(base)
+        if base != NONE { side.fixed[base.to_u64()] = i.to_u8() + 1 }
+        side.w.near.ids.insert(LN_FIXED[i].clone(), i.to_u32())
+        side.w.near.texts.insert(i.to_u32(), LN_FIXED[i].clone())
+    }
+    ln_tag_all(mut side.w)
+    for i in 0..LN_FIXED.len() {
+        if side.w.names.index_of_str_opt(LN_FIXED[i]) is .Some(k) { side.w.near.tags.insert(i.to_u32(), side.w.tags[k]) }
+    }
+    for i in 0..store_rows(g, 0, STORE_TAGS) {
+        side.w.near.tags.insert(rl_name_id(side, store_field(g, 0, STORE_TAGS, i, 0)), store_field(g, 0, STORE_TAGS, i, 1))
+    }
+    for k in 0..side.files.len() {
+        side.ident_from.push(side.idents.len())
+        rl_identify(side.files[k].path, side.facts[k], mut side.idents)
+    }
+    side.ident_from.push(side.idents.len())
+    side
+}
+
+fn rl_fill(mut side: RlSide, g: Graph) {
+    for p in side.spans {
+        if p.layer == 1 {
+            for i in 0..p.symbols { side.w.file_of[(p.symbol + i).to_u64()] = p.file }
+            continue
+        }
+        let bytes = g.map.view_of()
+        let base = g.starts[STORE_SYMBOLS]
+        let previous = NONE
+        let start: u32 = 0
+        let count: u32 = 0
+        for raw in p.raw_symbol..p.raw_symbol + p.symbols {
+            let row = base + raw.to_u64() * 60
+            let at = (raw - p.raw_symbol + p.symbol).to_u64()
+            let head = std.bytes.load_u32_le(bytes, row + 16)
+            let owner = std.bytes.load_u32_le(bytes, row + 24)
+            let returns = std.bytes.load_u32_le(bytes, row + 12)
+            let name = std.bytes.load_u32_le(bytes, row)
+            let raw_file = std.bytes.load_u32_le(bytes, row + 28)
+            if raw_file != previous {
+                if raw_file < p.raw_file || raw_file >= p.raw_file + p.count {
+                    side.lost = true
+                    return
+                }
+                start = store_field(g, 0, STORE_FILES, raw_file.to_u64(), 11)
+                count = store_field(g, 0, STORE_FILES, raw_file.to_u64(), 12)
+                previous = raw_file
+            }
+            if raw < start || raw - start >= count || name >= side.texts || returns >= side.texts || (raw == start) != (owner == NONE) || owner != NONE && (owner < start || owner >= raw) {
+                side.lost = true
+                return
+            }
+            let file = raw_file - p.raw_file + p.file
+            let kind = store_symbol_kind(head & 255) ?? .Section
+            side.w.file_of[at] = file
+            side.w.name[at] = rl_name_id(side, name)
+            let up = if owner == NONE { NONE } else { owner - p.raw_symbol + p.symbol }
+            side.w.owner[at] = up
+            side.w.canon[at] = at.to_u32()
+            side.w.returns[at] = rl_name_id(side, returns)
+            side.w.args[at] = std.bytes.load_u32_le(bytes, row + 20)
+            side.w.start_line[at] = std.bytes.load_u32_le(bytes, row + 40)
+            side.w.kind[at] = kind
+            side.w.flags[at] = (head >> 16).to_u8()
+            if head & STORE_PROPERTY_ARROW != 0 { let _ = side.w.property_arrows.insert(at.to_u32()) }
+            if head & STORE_CALLBACK != 0 { let _ = side.w.callbacks.insert(at.to_u32()) }
+            side.w.open[at] = (head >> 24) & 1 == 1
+            if name == 0 && kind == .Class && side.w.component[file.to_u64()] == NONE && store_field(g, 0, STORE_FILES, raw_file.to_u64(), 9) & 255 == store_language_code(.Svelte) { side.w.component[file.to_u64()] = at.to_u32() }
+            if side.blood && kind == .Module && up == side.w.first[file.to_u64()] && side.w.family[file.to_u64()] == LN_BLOOD && side.w.home[file.to_u64()] == NONE { side.w.home[file.to_u64()] = at.to_u32() }
+        }
+    }
+    for i in 0..store_rows(g, 0, STORE_ODD) {
+        let s = rl_lift(side, store_field(g, 0, STORE_ODD, i, 1))
+        if s != NONE && !rl_is_slot(side, s) { side.w.name[s.to_u64()] = rl_name_id(side, store_field(g, 0, STORE_ODD, i, 0)) }
+    }
+}
+
+fn rl_is_slot(side: RlSide, s: u32) -> bool { rl_slot_of(side, s) != NONE }
+
+fn rl_slot_of(side: RlSide, s: u32) -> u32 {
+    let file = side.w.file_of[s.to_u64()]
+    rl_slot_file(side, file)
+}
+
+fn rl_slot_file(side: RlSide, file: u32) -> u32 { if side.w.near.slots.get_view(file) is .Some(k) { k } else { NONE } }
+
+fn rl_place(mut side: RlSide, g: Graph, early: bool) {
+    for i in 0..store_rows(g, 0, STORE_CANON) {
+        let raw = store_field(g, 0, STORE_CANON, i, 0)
+        let p = store_span_at(side.low, raw, 4)
+        if p.symbols == 0 { continue }
+        let s = raw - p.raw_symbol + p.symbol
+        if side.w.kind[s.to_u64()] == .Module && ln_has(side.w, s, LN_TYPE) && side.w.family[side.w.file_of[s.to_u64()].to_u64()] == LN_RUST {
+            if early { continue }
+        } else if !early {
+            continue
+        }
+        let to = rl_lift(side, store_field(g, 0, STORE_CANON, i, 1))
+        if to != NONE { side.w.canon[s.to_u64()] = to }
+    }
+    for p in side.spans {
+        if p.layer == 1 { continue }
+        for s in p.symbol..p.symbol + p.symbols {
+            if !early && side.w.family[side.w.file_of[s.to_u64()].to_u64()] != LN_RUST { continue }
+            side.w.holder[s.to_u64()] = if side.w.kind[s.to_u64()] == .File { NONE } else { rl_usual_holder(side.w, s) }
+        }
+    }
+    if !early { return }
+    for i in 0..store_rows(g, 0, STORE_HOLDER) {
+        let raw = store_field(g, 0, STORE_HOLDER, i, 0)
+        let p = store_span_at(side.low, raw, 4)
+        if p.symbols > 0 { side.w.holder[(raw - p.raw_symbol + p.symbol).to_u64()] = rl_lift_root(side, store_field(g, 0, STORE_HOLDER, i, 1)) }
+    }
+}
+
+fn rl_learn_all(mut side: RlSide, g: Graph) {
+    for k in 0..side.files.len() {
+        let family = side.w.family[side.at[k].to_u64()]
+        let facts = side.facts[k].clone()
+        for s in facts.symbols {
+            let _ = rl_learn(mut side, g, ln_last_part(family, s.name))
+            if s.returns.len() > 0 { let _ = rl_learn(mut side, g, s.returns) }
+            if s.name.len() == 0 { let _ = rl_learn(mut side, g, ln_base(ln_stem(side.files[k].path)).to_owned()) }
+        }
+        for r in facts.refs {
+            let _ = rl_learn(mut side, g, r.name)
+            if r.receiver.len() > 0 { let _ = rl_learn(mut side, g, r.receiver) }
+        }
+        for i in facts.imports {
+            for text in [i.path.clone(), i.name.clone(), i.alias.clone(), ln_leaf(i.path).to_owned()] { let _ = rl_learn(mut side, g, text) }
+        }
+        rl_learn_bindings(mut side, g, facts)
+    }
+}
+
+fn rl_learn_bindings(mut side: RlSide, g: Graph, facts: Facts) {
+    for b in facts.bindings {
+        let _ = rl_learn(mut side, g, b.name)
+        let _ = rl_learn(mut side, g, b.type_name)
+        let _ = rl_learn(mut side, g, b.from_call)
+        let _ = rl_learn(mut side, g, b.from_receiver)
+    }
+}
+
+fn rl_take(mut side: RlSide) {
+    for k in 0..side.files.len() {
+        let f = side.at[k]
+        side.w.near.slots.insert(f, k.to_u32())
+        side.w.near.scoped[f.to_u64()] = true
+        side.w.near.deep[f.to_u64()] = true
+        side.w.work.push(f)
+        ln_take_file(mut side.w, side.files[k], side.facts[k], f.to_u64())
+        ln_take_refs(mut side.w, mut side.refs, side.facts[k])
+        ln_take_bindings(mut side.w, side.facts[k], f.to_u64())
+        ln_take_imports(mut side.w, side.facts[k], f.to_u64())
+        for s in side.w.first[f.to_u64()] + 1..std.num.max(side.w.first[f.to_u64() + 1], side.w.first[f.to_u64()] + 1) {
+            let name = side.w.name[s.to_u64()]
+            let list = side.own.remove(name) ?? []
+            list.push(s)
+            side.own.insert(name, list)
+        }
+    }
+    side.refs.from.push(side.refs.name.len())
+    side.w.own_imports = side.w.imports.len()
+}
+
+fn rl_spell_all(mut side: RlSide, g: Graph, late: bool) {
+    let before = std.mem.take(mut side.qualified)
+    for k in 0..side.files.len() {
+        let f = side.at[k].to_u64()
+        let first = side.w.first[f]
+        let own: Vec<str> = Vec.with_capacity(side.facts[k].symbols.len())
+        if late && side.w.family[f] != LN_RUST { own = before[k].clone() }
+        for i in own.len()..side.facts[k].symbols.len() {
+            let s = first + i.to_u32()
+            if i == 0 {
+                own.push(side.files[k].path.clone())
+                continue
+            }
+            let c = side.w.canon[s.to_u64()]
+            if late && c != s && ln_has(side.w, s, LN_TYPE) {
+                if c > first && c < s {
+                    own.push(own[(c - first).to_u64()].clone())
+                    continue
+                }
+                own.push(rl_whole(side, g, c))
+                continue
+            }
+            let up = ln_lead(side.w, s)
+            let lead = if up == NONE { if side.w.family[f] == LN_RUST { side.w.crates.path[f].clone() } else { "" } } else { own[(up - first).to_u64()].clone() }
+            own.push(ln_spell(side.w, side.facts[k].symbols[i].name, s, lead))
+        }
+        for i in 0..own.len() { side.w.near.wholes.insert(first + i.to_u32(), own[i].clone()) }
+        side.qualified.push(move own)
+    }
+}
+
+fn rl_whole(side: RlSide, g: Graph, s: u32) -> str {
+    if side.w.near.wholes.get_view(s) is .Some(text) { return text.to_owned() }
+    let p = store_span_at(side.spans, s, 1)
+    if p.layer == 1 || p.symbols == 0 { return "" }
+    rl_base_str(g, store_field(g, 0, STORE_SYMBOLS, (s - p.symbol + p.raw_symbol).to_u64(), 1))
+}
+
+fn rl_named(side: RlSide, g: Graph, name: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let base = rl_base_id(side, name)
+    if base != NONE {
+        for raw in store_matches(g, 0, STORE_SYMBOL_ORDER, base) {
+            let p = store_span_at(side.low, raw, 4)
+            if p.symbols == 0 { continue }
+            let s = raw - p.raw_symbol + p.symbol
+            if side.w.name[s.to_u64()] == name && side.w.kind[s.to_u64()] != .File { out.push(s) }
+        }
+        let low: u64 = 0
+        let high = store_rows(g, 0, STORE_ODD)
+        while low < high {
+            let middle = low + (high - low) / 2
+            if store_field(g, 0, STORE_ODD, middle, 0) < base { low = middle + 1 } else { high = middle }
+        }
+        while store_field(g, 0, STORE_ODD, low, 0) == base {
+            let p = store_span_at(side.low, store_field(g, 0, STORE_ODD, low, 1), 4)
+            if p.symbols > 0 { out.push(store_field(g, 0, STORE_ODD, low, 1) - p.raw_symbol + p.symbol) }
+            low += 1
+        }
+    }
+    if side.own.get_view(name) is .Some(list) { for s in list { out.push(s) } }
+    store_distinct(move out)
+}
+
+fn rl_space_leaf(mut side: RlSide, g: Graph, whole: str) {
+    let b: [u8] = whole
+    let from: u64 = 0
+    if side.ruby && std.bytes.rfind(b, b"::") is .Some(at) { from = at + 2 }
+    if side.w.near.ids.get_view_str(whole[from..]) is .Some(id) {
+        rl_space(mut side, g, id)
+    } else if store_text_id(g, 0, b[from..]) != NONE {
+        let id = rl_learn(mut side, g, whole[from..])
+        rl_space(mut side, g, id)
+    }
+    if (side.blood || side.golang) && std.bytes.rfind_byte(b, '.') is .Some(at) {
+        let id = rl_learn(mut side, g, whole[at + 1..])
+        rl_space(mut side, g, id)
+    }
+}
+
+fn rl_space(mut side: RlSide, g: Graph, name: u32) {
+    if !side.ruby && !side.blood && !side.golang { return }
+    if !side.w.near.headed.insert(name) { return }
+    let list = rl_named(side, g, name)
+    for pass in 0..2 {
+        for s in list {
+            let family = side.w.family[side.w.file_of[s.to_u64()].to_u64()]
+            if (family != LN_RUBY && family != LN_BLOOD && family != LN_GO) || side.w.flags[s.to_u64()] & (LN_TYPE | LN_SPACE) == 0 { continue }
+            let whole = rl_whole(side, g, s)
+            if pass == 0 { ln_unify_one(mut side.w, whole, s) } else { ln_unify_rep(mut side.w, whole, s) }
+        }
+    }
+}
+
+fn rl_hold_own(mut side: RlSide, g: Graph, late: bool) {
+    for k in 0..side.files.len() {
+        let f = side.at[k].to_u64()
+        let family = side.w.family[f]
+        if late && family != LN_RUST { continue }
+        let first = side.w.first[f]
+        let count = side.facts[k].symbols.len().to_u32()
+        if family == LN_SWIFT { ln_swift_extensions(mut side.w, first, first + count) }
+        if family == LN_RUBY || family == LN_BLOOD || family == LN_GO {
+            for i in 1..std.num.max(count, 1) {
+                let s = first + i
+                let whole = side.qualified[k][i.to_u64()].clone()
+                if ln_has(side.w, s, LN_TYPE | LN_SPACE) { rl_space(mut side, g, side.w.name[s.to_u64()]) }
+                let up = ln_outer(side.w, whole, s).to_owned()
+                if up.len() > 0 { rl_space_leaf(mut side, g, up) }
+            }
+        }
+        for i in 1..std.num.max(count, 1) {
+            let holder = ln_container(side.w, side.qualified[k][i.to_u64()], first + i)
+            side.w.holder[(first + i).to_u64()] = holder
+        }
+    }
+}
+
+fn rl_link_name(mut side: RlSide, g: Graph, name: u32) {
+    if !side.w.near.linked.insert(name) { return }
+    rl_space(mut side, g, name)
+    let list = rl_named(side, g, name)
+    for back in 0..list.len() {
+        let s = list[list.len() - 1 - back]
+        ln_enlist(mut side.w, s)
+        ln_enlist_all(mut side.w, s)
+        let owner = side.w.owner[s.to_u64()]
+        if name == LN_CONSTRUCTOR && owner != NONE && side.w.family[side.w.file_of[s.to_u64()].to_u64()] == LN_WEB && !side.w.makers.contains(owner) {
+            let p = store_span_at(side.spans, s, 1)
+            if p.layer == 0 { side.w.makers.insert(owner, rl_base_str(g, store_field(g, 0, STORE_SYMBOLS, (s - p.symbol + p.raw_symbol).to_u64(), 2))) }
+        }
+    }
+}
+
+fn rl_scope(mut side: RlSide, g: Graph, file: u32) {
+    let f = file.to_u64()
+    if side.w.near.scoped[f] { return }
+    side.w.near.scoped[f] = true
+    let p = store_span_at(side.spans, file, 0)
+    let raw = file - p.file + p.raw_file
+    let low: u64 = 0
+    let high = store_rows(g, 0, STORE_IMPORTS)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if store_field(g, 0, STORE_IMPORTS, middle, 0) < raw { low = middle + 1 } else { high = middle }
+    }
+    side.w.star_at[f] = side.w.stars.len().to_u32()
+    while store_field(g, 0, STORE_IMPORTS, low, 0) == raw && low < store_rows(g, 0, STORE_IMPORTS) {
+        let bits = store_field(g, 0, STORE_IMPORTS, low, 3)
+        let id = side.w.imports.len().to_u32()
+        let local = rl_name_id(side, store_field(g, 0, STORE_IMPORTS, low, 1))
+        let target = rl_lift(side, store_field(g, 0, STORE_IMPORTS, low, 2))
+        side.w.imports.push(LnImport { file, line: 0, fact: 0, path: 0, local, name: 0, base: NONE, below: NONE, target, state: (bits & 7).to_u8(), guess: (bits >> 3) & 1 == 1 })
+        side.w.rounds.push(((bits >> 4) & 15).to_u8())
+        if (bits >> 8) & 1 == 1 { side.w.stars.push(id) }
+        if local != NONE && !side.w.scope.contains(ln_key(file, local)) { side.w.scope.insert(ln_key(file, local), id) }
+        if side.w.family[f] == LN_RUBY && target != NONE && side.w.script[side.w.file_of[target.to_u64()].to_u64()] { let _ = side.w.loads.insert(ln_key(file, side.w.file_of[target.to_u64()])) }
+        low += 1
+    }
+    side.w.star_end[f] = side.w.stars.len().to_u32()
+}
+
+fn rl_load_bindings(mut side: RlSide, g: Graph, file: u32) needs { std.sys.Fs } {
+    let f = file.to_u64()
+    if side.w.near.deep[f] { return }
+    side.w.near.deep[f] = true
+    let p = store_span_at(side.spans, file, 0)
+    let raw = (file - p.file + p.raw_file).to_u64()
+    if store_field(g, 0, STORE_FILES, raw, 12) < 2 { return }
+    let language = store_language(store_field(g, 0, STORE_FILES, raw, 9) & 255) ?? .Unknown
+    if cached_facts(side.root, store_str(g, 0, STORE_FILES, raw, 1), language) is .Some(facts) {
+        rl_learn_bindings(mut side, g, facts)
+        ln_take_bindings(mut side.w, facts, f)
+    } else {
+        side.lost = true
+    }
+}
+
+fn rl_bind(mut side: RlSide, g: Graph, c: u32) needs { std.sys.Fs } {
+    if !ln_open_kind(side.w, c) {
+        rl_load_bindings(mut side, g, side.w.file_of[c.to_u64()])
+        return
+    }
+    if !side.w.near.bound.insert(c) { return }
+    let p = store_span_at(side.spans, c, 1)
+    let raws: Vec<u32> = []
+    if p.layer == 0 { raws.push(c - p.symbol + p.raw_symbol) } else { for (raw, to) in side.moved.entries() { if to == c { raws.push(raw) } } }
+    for raw in raws {
+        let low: u64 = 0
+        let high = store_rows(g, 0, STORE_BOUND)
+        while low < high {
+            let middle = low + (high - low) / 2
+            if store_field(g, 0, STORE_BOUND, middle, 0) < raw { low = middle + 1 } else { high = middle }
+        }
+        while low < store_rows(g, 0, STORE_BOUND) && store_field(g, 0, STORE_BOUND, low, 0) == raw {
+            let file = rl_lift_file(side, store_field(g, 0, STORE_BOUND, low, 1))
+            if file != NONE { rl_load_bindings(mut side, g, file) }
+            low += 1
+        }
+    }
+}
+
+fn rl_index_bindings(mut side: RlSide) {
+    let n = side.w.bind_owner.len()
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { keys.push(ln_key(side.w.file_of[side.w.bind_owner[i].to_u64()], i.to_u32())) }
+    keys.sort_u64()
+    side.w.bound.clear()
+    side.w.next_bound = Vec.filled(n, NONE)
+    for back in 0..n {
+        let i = keys[n - 1 - back].to_u32()
+        let owner = side.w.canon[side.w.bind_owner[i.to_u64()].to_u64()]
+        side.w.next_bound[i.to_u64()] = side.w.bound.replace(ln_key(owner, side.w.bind_name[i.to_u64()]), i) ?? NONE
+    }
+}
+
+fn rl_serve(mut side: RlSide, g: Graph) -> bool needs { std.sys.Fs } {
+    let asked = side.m.wants.asked
+    if side.m.wants.stuck { side.lost = true }
+    let wants = std.mem.replace(mut side.m.wants, ln_no_wants())
+    side.m = ln_memo()
+    if asked == 0 || side.lost { return false }
+    for word in wants.words.items_view() { let _ = rl_learn(mut side, g, word) }
+    for id in wants.texts.items_view() {
+        let base = rl_base_id(side, id)
+        side.w.near.texts.insert(id, if base == NONE { "" } else { rl_base_str(g, base) })
+    }
+    for name in wants.names.items_view() { rl_link_name(mut side, g, name) }
+    for name in wants.heads.items_view() { rl_link_name(mut side, g, name) }
+    for file in wants.scopes.items_view() { rl_scope(mut side, g, file) }
+    for file in wants.paths.items_view() {
+        let p = store_span_at(side.spans, file, 0)
+        side.w.near.paths.insert(file, if p.layer == 1 { side.files[p.raw_file.to_u64()].path.clone() } else { store_str(g, 0, STORE_FILES, (file - p.file + p.raw_file).to_u64(), 0) })
+    }
+    for s in wants.wholes.items_view() { side.w.near.wholes.insert(s, rl_whole(side, g, s)) }
+    if wants.bound.len() > 0 {
+        for c in wants.bound.items_view() { rl_bind(mut side, g, c) }
+        rl_index_bindings(mut side)
+    }
+    !side.lost
+}
+
+fn rl_plain_file(path: str, language: Language) -> SourceFile {
+    SourceFile { path: path.clone(), oid: "", size: 0, mtime_ns: 0, inode: 0, language, lines: 0, first_symbol: 0, symbol_count: 0, unreadable: "" }
+}
+
+fn rl_file_of(side: RlSide, g: Graph, file: u32) -> SourceFile {
+    let p = store_span_at(side.spans, file, 0)
+    if p.layer == 1 { return rl_plain_file(side.files[p.raw_file.to_u64()].path, side.files[p.raw_file.to_u64()].language) }
+    let raw = (file - p.file + p.raw_file).to_u64()
+    rl_plain_file(store_str(g, 0, STORE_FILES, raw, 0), store_language(store_field(g, 0, STORE_FILES, raw, 9) & 255) ?? .Unknown)
+}
+
+fn rl_stem_rows(g: Graph, hash: u32) -> (u64, u64) {
+    let count = store_rows(g, 0, STORE_STEMS)
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = low + (high - low) / 2
+        if store_field(g, 0, STORE_STEMS, middle, 0) < hash { low = middle + 1 } else { high = middle }
+    }
+    let to = low
+    while to < count && store_field(g, 0, STORE_STEMS, to, 0) == hash { to += 1 }
+    (low, to)
+}
+
+fn rl_shelve(mut side: RlSide, g: Graph) {
+    let stems: Set<u32> = Set.new()
+    for k in 0..side.files.len() {
+        let family = side.w.family[side.at[k].to_u64()]
+        if family != LN_RUST {
+            for fact in side.facts[k].imports { for stem in ln_import_stems(family, side.files[k], fact) { let _ = stems.insert(rl_stem_hash(stem)) } }
+        } else {
+            for s in side.facts[k].symbols { if s.kind == .Module && s.owner == 0 { let _ = stems.insert(rl_stem_hash(ln_plain_stem(s.name))) } }
+        }
+        for r in side.facts[k].refs {
+            if r.kind != .Mention || !(r.name.contains("/") || r.name.contains(".")) { continue }
+            let b: [u8] = r.name
+            let path: view str = r.name[0..std.bytes.find_byte(b, 0, b.len(), '#')]
+            for dir in [ln_dir(side.files[k].path).to_owned(), ""] {
+                if ln_join(dir, path) is .Some(to) { let _ = stems.insert(rl_stem_hash(ln_head_stem(to))) }
+            }
+        }
+    }
+    let files: Vec<u32> = side.at.clone()
+    let count = store_rows(g, 0, STORE_FILES).to_u32()
+    for hash in stems.items_view() {
+        let (from, to) = rl_stem_rows(g, hash)
+        for i in from..to {
+            let raw = store_field(g, 0, STORE_STEMS, i, 1)
+            let file = rl_lift_file(side, raw)
+            while file == NONE && raw + 1 < count && !side.raws.contains(raw) {
+                raw += 1
+                file = rl_lift_file(side, raw)
+            }
+            if file != NONE { files.push(file) }
+        }
+    }
+    std.slice.sort_u32(mut files.view_of_mut())
+    let last = NONE
+    for f in files {
+        if f == last { continue }
+        last = f
+        side.w.near.shelf_ids.push(f)
+        side.w.near.shelf.push(rl_file_of(side, g, f))
+    }
+    side.w.paths = ln_paths(side.w.near.shelf)
+}
+
+fn rl_build_crates(mut side: RlSide, g: Graph) {
+    if !side.rust && !side.blood && !side.golang { return }
+    let n = side.w.family.len()
+    let files: Vec<SourceFile> = Vec.with_capacity(n)
+    for p in side.spans {
+        for f in p.file..p.file + p.count { files.push(rl_file_of(side, g, f)) }
+    }
+    side.w.crates = ln_crates(files, side.w.family, side.w.first)
+    side.w.unit = side.w.crates.unit.clone()
+    for f in 0..n {
+        if side.w.family[f] == LN_RUST && side.w.crates.path[f].len() > 0 {
+            let leaf = ln_leaf(side.w.crates.path[f]).to_owned()
+            let _ = rl_learn(mut side, g, leaf)
+        }
+    }
+    ln_name_modules(mut side.w)
+    ln_blood_units(mut side.w, files)
+}
+
+fn rl_declare(mut side: RlSide, g: Graph) {
+    if !side.rust { return }
+    let rows: Map<u32, Vec<(u32, u32)>> = Map.new()
+    for i in 0..store_rows(g, 0, STORE_CANON) {
+        let to = rl_lift(side, store_field(g, 0, STORE_CANON, i, 1))
+        let raw = store_field(g, 0, STORE_CANON, i, 0)
+        let p = store_span_at(side.low, raw, 4)
+        if p.symbols == 0 || to == NONE || side.w.kind[to.to_u64()] != .File { continue }
+        let s = raw - p.raw_symbol + p.symbol
+        let file = side.w.file_of[s.to_u64()]
+        let list = rows.remove(file) ?? []
+        list.push((s, side.w.file_of[to.to_u64()]))
+        rows.insert(file, list)
+    }
+    for f in 0..side.w.family.len() {
+        if side.w.family[f] != LN_RUST { continue }
+        let k = rl_slot_file(side, f.to_u32())
+        if k != NONE {
+            ln_join_declared(mut side.w, side.files[k.to_u64()].path, side.facts[k.to_u64()].symbols.len().to_u32(), f.to_u32())
+        } else if rows.get_cloned(f.to_u32()) is .Some(list) {
+            for (s, to) in list { ln_declare(mut side.w, s, to) }
+        }
+    }
+}
+
+fn rl_cargo(mut side: RlSide, g: Graph) needs { std.sys.Fs } {
+    if !side.rust { return }
+    let files: Vec<SourceFile> = []
+    let facts: Vec<Facts> = []
+    let (from, to) = rl_stem_rows(g, rl_stem_hash("Cargo"))
+    for i in from..to {
+        let raw = store_field(g, 0, STORE_STEMS, i, 1).to_u64()
+        let path = store_str(g, 0, STORE_FILES, raw, 0)
+        if ln_base(path) != "Cargo.toml" || store_field(g, 0, STORE_FILES, raw, 9) & 255 != store_language_code(.Toml) { continue }
+        let own = cached_facts(side.root, store_str(g, 0, STORE_FILES, raw, 1), .Toml)
+        if move own is .Some(found) {
+            files.push(rl_plain_file(path, .Toml))
+            facts.push(move found)
+        } else {
+            side.lost = true
+        }
+    }
+    ln_name_crates(mut side.w, files, facts)
+    ln_reach_wants(mut side.w, files, facts)
+}
+
+fn rl_find_imports(mut side: RlSide) {
+    let shelf: Map<u32, u32> = Map.new()
+    for i in 0..side.w.near.shelf_ids.len() { shelf.insert(side.w.near.shelf_ids[i], i.to_u32()) }
+    for k in 0..side.w.own_imports {
+        let i = side.w.imports[k]
+        let family = side.w.family[i.file.to_u64()]
+        if family == LN_RUST { continue }
+        let slot = rl_slot_file(side, i.file).to_u64()
+        let fact = side.facts[slot].imports[i.fact.to_u64()].clone()
+        let at = shelf.get_cloned(i.file) ?? 0
+        let r = ln_import_file(side.w.paths, side.w.near.shelf, family, at.to_u64(), fact.path, fact.name)
+        let lifted = LnReach {
+            file: if r.file == NONE { NONE } else { side.w.near.shelf_ids[r.file.to_u64()] }
+            below: if r.below == NONE { NONE } else { side.w.near.shelf_ids[r.below.to_u64()] }
+            state: r.state
+            guess: r.guess
+        }
+        ln_place_import(mut side.w, k, lifted)
+    }
+}
+
+fn rl_run(mut side: RlSide, g: Graph) -> bool needs { std.sys.Fs } {
+    rl_fill(mut side, g)
+    if side.lost { return false }
+    rl_learn_all(mut side, g)
+    rl_take(mut side)
+    rl_shelve(mut side, g)
+    rl_build_crates(mut side, g)
+    rl_place(mut side, g, true)
+    rl_declare(mut side, g)
+    rl_spell_all(mut side, g, false)
+    rl_hold_own(mut side, g, false)
+    rl_cargo(mut side, g)
+    rl_find_imports(mut side)
+    let placed = side.w.imports.clone()
+    loop {
+        for k in 0..side.w.own_imports { side.w.imports[k] = placed[k] }
+        for f in side.w.work { side.w.foreign[f.to_u64()] = false }
+        ln_resolve_imports(mut side.w, mut side.m, side.files, side.facts)
+        if !rl_serve(mut side, g) { break }
+    }
+    if side.rust && !side.lost {
+        rl_join(mut side, g)
+    }
+    if side.lost { return false }
+    ln_place_within(mut side.w)
+    rl_index_bindings(mut side)
+    rl_reach(mut side, g)
+    rl_lines(mut side, g)
+    rl_openness(mut side, g)
+    let pending = side.w.work.clone()
+    let pieces: Vec<RlPiece> = []
+    side.out = ln_out_new(256)
+    while !side.lost {
+        rl_link(mut side, mut pending, mut pieces)
+        if !rl_serve(mut side, g) { break }
+    }
+    if side.lost { return false }
+    rl_gather(mut side, mut pieces)
+    !side.lost
+}
+
+fn rl_join(mut side: RlSide, g: Graph) needs { std.sys.Fs } {
+    loop {
+        for k in 0..side.files.len() {
+            let f = side.at[k].to_u64()
+            if side.w.family[f] != LN_RUST { continue }
+            for s in side.w.first[f]..side.w.first[f + 1] { if side.w.kind[s.to_u64()] == .Module && ln_has(side.w, s, LN_TYPE) { side.w.canon[s.to_u64()] = s } }
+        }
+        let _ = ln_join_impls(mut side.w, mut side.m)
+        if !rl_serve(mut side, g) { break }
+    }
+    rl_place(mut side, g, false)
+    rl_spell_all(mut side, g, true)
+    rl_hold_own(mut side, g, true)
+    side.w.members.clear()
+    side.w.all.clear()
+    side.w.tops.clear()
+    side.w.near.linked.clear()
+}
+
+fn rl_reach(mut side: RlSide, g: Graph) needs { std.sys.Fs } {
+    if !side.rust && !side.blood { return }
+    for i in 0..store_rows(g, 0, STORE_REACH) {
+        let file = rl_lift_file(side, store_field(g, 0, STORE_REACH, i, 0))
+        if file == NONE { continue }
+        let unit = rl_base_str(g, store_field(g, 0, STORE_REACH, i, 1))
+        side.w.reaching.push((file, side.w.crates.units.ensure_str(unit, 0).to_u32()))
+    }
+    let kept = side.w.reaching.len()
+    loop {
+        side.w.reaching.truncate(kept)
+        ln_index_reach(mut side.w, mut side.m, side.refs)
+        if !rl_serve(mut side, g) { break }
+    }
+    for row in side.w.reaching { let _ = side.w.reach.insert(ln_key(side.w.unit[row.0.to_u64()], row.1)) }
+}
+
+fn rl_lines(mut side: RlSide, g: Graph) needs { std.sys.Fs } {
+    for i in 0..store_rows(g, 0, STORE_OPEN) {
+        let file = rl_lift_file(side, store_field(g, 0, STORE_OPEN, i, 1))
+        let t = rl_lift(side, store_field(g, 0, STORE_OPEN, i, 0))
+        if file != NONE && t != NONE { side.w.open[t.to_u64()] = true }
+    }
+    let open = side.w.open.clone()
+    let own: Vec<LnKinRow> = []
+    loop {
+        side.w.open = open.clone()
+        side.w.opened.clear()
+        own = ln_inherits(mut side.w, mut side.m, side.facts, side.refs)
+        if !rl_serve(mut side, g) { break }
+    }
+    for i in 0..store_rows(g, 0, STORE_KIN) {
+        let file = rl_lift_file(side, store_field(g, 0, STORE_KIN, i, 2))
+        if file == NONE { continue }
+        let t = rl_lift(side, store_field(g, 0, STORE_KIN, i, 0))
+        let up = rl_lift(side, store_field(g, 0, STORE_KIN, i, 1))
+        let bits = store_field(g, 0, STORE_KIN, i, 3)
+        if t != NONE && up != NONE { side.kin.push(LnKinRow { type: t, up, file, guess: bits & 1 == 1, plain: bits & 2 == 2 }) }
+    }
+    if own.len() > 0 {
+        for r in own { side.kin.push(r) }
+        side.kin.sort_by { a, b => a.file.cmp(b.file) }
+    }
+    ln_build_lines(mut side.w, side.kin)
+    ln_index_hosts(mut side.w)
+    ln_index_loads(mut side.w)
+}
+
+fn rl_openness(mut side: RlSide, g: Graph) needs { std.sys.Fs } {
+    if side.ruby {
+        for i in 0..store_rows(g, 0, STORE_AWAY) {
+            if rl_lift_file(side, store_field(g, 0, STORE_AWAY, i, 0)) != NONE { let _ = side.w.away.insert(store_wide(g, 0, STORE_AWAY, i, 1)) }
+        }
+        for k in 0..side.w.own_imports {
+            let i = side.w.imports[k]
+            if i.state != LN_FOUND && side.w.family[i.file.to_u64()] == LN_RUBY { let _ = side.w.away.insert(ln_hash(ln_squash(ln_text(side.w, i.path)))) }
+        }
+        if side.w.away.len() > 0 {
+            for p in side.spans {
+                for f in p.file..p.file + p.count {
+                    if side.w.family[f.to_u64()] != LN_RUBY { continue }
+                    let path = rl_file_of(side, g, f).path
+                    if path.contains("lib/") { let _ = side.w.away.remove(ln_hash(ln_lib_leaf(path))) }
+                }
+            }
+        }
+        for i in 0..store_rows(g, 0, STORE_REFINED) {
+            let file = rl_lift_file(side, store_field(g, 0, STORE_REFINED, i, 0))
+            if file != NONE { side.w.refined.push(file) }
+        }
+    }
+    let open = side.w.open.clone()
+    let before = side.w.opened.clone()
+    let refined = side.w.refined.clone()
+    loop {
+        side.w.open = open.clone()
+        side.w.opened = before.clone()
+        side.w.refined = refined.clone()
+        ln_find_open(mut side.w, mut side.m, side.facts, side.refs, [])
+        if !rl_serve(mut side, g) { break }
+    }
+    if side.w.refined.len() > 0 { ln_unseal_ruby(mut side.w) }
+}
+
+@derive(Copy)
+struct RlPiece {
+    file: u32
+    edge: u64
+    edges: u64
+    loose: u64
+    looses: u64
+    action: u64
+    actions: u64
+}
+
+fn rl_gather(mut side: RlSide, mut pieces: Vec<RlPiece>) {
+    let calm = true
+    for i in 1..std.num.max(pieces.len(), 1) { if pieces[i].file < pieces[i - 1].file { calm = false } }
+    if calm { return }
+    pieces.sort_by { a, b => a.file.cmp(b.file) }
+    let out = ln_out_new(side.out.edges.len())
+    for p in pieces {
+        for i in p.edge..p.edges { out.edges.push(side.out.edges[i]) }
+        for i in p.loose..p.looses { out.loose.push(side.out.loose[i].clone()) }
+        for i in p.action..p.actions { out.actions.push(side.out.actions[i].clone()) }
+    }
+    side.out = move out
+}
+
+fn rl_link(mut side: RlSide, mut pending: Vec<u32>, mut pieces: Vec<RlPiece>) {
+    let next: u64 = 0
+    let later: Vec<u32> = []
+    for f in pending {
+        let before = side.m.wants.asked
+        let p = RlPiece { file: f, edge: side.out.edges.len(), edges: 0, loose: side.out.loose.len(), looses: 0, action: side.out.actions.len(), actions: 0 }
+        ln_out_turn(mut side.out)
+        while next < side.w.own_imports && side.w.imports[next].file < f { next += 1 }
+        while next < side.w.own_imports && side.w.imports[next].file <= f {
+            ln_do_import(side.w, mut side.m, mut side.out, side.w.imports[next])
+            next += 1
+        }
+        ln_link_file(side.w, mut side.m, mut side.out, side.files, side.facts, [], side.refs, f)
+        if side.m.wants.asked != before {
+            side.out.edges.truncate(p.edge)
+            side.out.loose.truncate(p.loose)
+            side.out.actions.truncate(p.action)
+            later.push(f)
+            continue
+        }
+        p.edges = side.out.edges.len()
+        p.looses = side.out.loose.len()
+        p.actions = side.out.actions.len()
+        pieces.push(p)
+    }
+    pending = move later
+}
+
+fn rl_who(side: RlSide, s: u32) -> u64 {
+    if s == NONE { return 1 }
+    if s >= side.w.total { return 2 + (s - side.w.total).to_u64() }
+    let p = store_span_at(side.spans, s, 1)
+    if p.layer == 1 { side.idents[side.ident_from[p.raw_file.to_u64()] + (s - p.symbol).to_u64()] } else { ln_mix(LN_KEY_ROOT, (s - p.symbol + p.raw_symbol).to_u64()) }
+}
+
+fn rl_name_hash(side: RlSide, g: Graph, id: u32) -> u64 {
+    if side.w.near.texts.get_view(id) is .Some(text) { return ln_hash(text) }
+    let base = rl_base_id(side, id)
+    if base == NONE { ln_hash("") } else { ln_hash(store_bytes(g, 0, base)) }
+}
+
+fn rl_mark(mut side: RlSide, g: Graph, s: u32) -> u64 {
+    if s == side.w.total { return ln_mix(LN_KEY_ROOT, 1) }
+    if s == side.w.total + 1 { return ln_mix(LN_KEY_ROOT, 2) }
+    let chain: Vec<u32> = []
+    let o = s
+    let mark: u64 = 0
+    loop {
+        if side.marks.get_view(o) is .Some(known) {
+            mark = known
+            break
+        }
+        let at = o.to_u64()
+        let f = side.w.file_of[at]
+        let family = side.w.family[f.to_u64()]
+        if side.w.kind[at] == .File {
+            mark = ln_mix(LN_KEY_FILE, ln_hash(rl_file_of(side, g, f).path))
+            side.marks.insert(o, mark)
+            break
+        }
+        if (family == LN_RUBY || family == LN_BLOOD || family == LN_GO) && side.w.flags[at] & (LN_TYPE | LN_SPACE) != 0 {
+            mark = ln_mix(LN_KEY_SPACE + family.to_u64(), ln_hash(rl_whole(side, g, o)))
+            side.marks.insert(o, mark)
+            break
+        }
+        chain.push(o)
+        o = if side.w.owner[at] == NONE { side.w.first[f.to_u64()] } else { side.w.owner[at] }
+    }
+    while (try chain.pop()).ok() is .Some(x) {
+        mark = ln_mix(mark ^ ln_kind_rank(side.w.kind[x.to_u64()]), rl_name_hash(side, g, side.w.name[x.to_u64()]))
+        side.marks.insert(x, mark)
+    }
+    mark
+}
+
+fn rl_type_key(mut side: RlSide, g: Graph, s: u32) -> u64 {
+    if side.w.holder[s.to_u64()] == NONE { return ln_mix(LN_KEY_LONE, rl_mark(mut side, g, s)) }
+    ln_mix(rl_mark(mut side, g, side.w.holder[s.to_u64()]), rl_name_hash(side, g, side.w.name[s.to_u64()]))
+}
+
+fn rl_fold(mut acc: Map<u64, u64>, key: u64, x: u64) {
+    let own = key & LN_KEY_MASK
+    acc.insert(own, ln_mix(acc.get_cloned(own) ?? 11, x))
+}
+
+fn rl_signature(side: RlSide, k: u64, s: u32, i: u64) -> u64 {
+    let at = s.to_u64()
+    let fact = side.facts[k].symbols[i]
+    let f = side.w.file_of[at].to_u64()
+    let traits = (if side.w.loose_args[f] { 1 } else { 0 }) | (if side.w.script[f] { 2 } else { 0 }) | (if side.w.vendored[f] { 4 } else { 0 }) | (if side.w.callbacks.contains(s) { 8 } else { 0 })
+    let x = ln_mix(rl_who(side, s), side.w.flags[at].to_u64() | (ln_kind_rank(side.w.kind[at]) << 8) | (traits << 16) | (side.w.args[at].to_u64() << 32))
+    x = ln_mix(x, ln_hash(fact.returns))
+    x = ln_mix(x, rl_who(side, side.w.canon[at]))
+    x = ln_mix(x, rl_who(side, side.w.within[at]))
+    x = ln_mix(x, rl_who(side, side.w.owner[at]))
+    x = ln_mix(x, rl_who(side, side.w.holder[at]))
+    x = ln_mix(x, ln_hash(side.qualified[k][i]))
+    if side.w.family[f] == LN_BLOOD { x = ln_mix(x, rl_who(side, ln_space_of(side.w, s))) }
+    if side.w.name[at] == LN_CONSTRUCTOR { x = ln_mix(x, ln_hash(fact.signature)) }
+    x
+}
+
+fn rl_joined(side: RlSide, s: u32) -> bool {
+    let at = s.to_u64()
+    let family = side.w.family[side.w.file_of[at].to_u64()]
+    (family == LN_RUBY || family == LN_BLOOD || family == LN_GO) && side.w.flags[at] & (LN_TYPE | LN_SPACE) != 0 && side.w.canon[at] != s
+}
+
+fn rl_crowds(side: RlSide, mut names: Map<str, u8>) {
+    for f in side.w.work {
+        for s in side.w.first[f.to_u64()] + 1..std.num.max(side.w.first[f.to_u64() + 1], side.w.first[f.to_u64()] + 1) {
+            if rl_joined(side, s) { names.insert(ln_text(side.w, side.w.name[s.to_u64()]).to_owned(), side.w.family[f.to_u64()]) }
+        }
+    }
+}
+
+fn rl_crowd_size(mut side: RlSide, g: Graph, name: str, family: u8) -> u64 {
+    let id = rl_learn(mut side, g, name)
+    let count: u64 = 0
+    for s in rl_named(side, g, id) { if side.w.family[side.w.file_of[s.to_u64()].to_u64()] == family { count += 1 } }
+    if count < 60 { 0 } else if count < 68 { count } else if count < 508 { 100 } else if count < 516 { count } else if count < 4092 { 1000 } else { count }
+}
+
+fn rl_crowd_dirt(mut old: RlSide, mut now: RlSide, g: Graph, mut dirty: Vec<u64>) {
+    let names: Map<str, u8> = Map.new()
+    rl_crowds(old, mut names)
+    rl_crowds(now, mut names)
+    for (name, family) in names.entries() {
+        if rl_crowd_size(mut old, g, name, family) == rl_crowd_size(mut now, g, name, family) { continue }
+        dirty.push(ln_mix(LN_KEY_ALL + family.to_u64(), ln_hash(name)))
+        dirty.push(ln_mix(LN_KEY_ANY, ln_hash(name)))
+        for turn in 0..2 {
+            let holders: Set<u64> = Set.new()
+            for s in if turn == 0 { rl_all_named(old, g, name) } else { rl_all_named(now, g, name) } {
+                let _ = holders.insert(if turn == 0 { rl_type_key(mut old, g, s) } else { rl_type_key(mut now, g, s) })
+            }
+            for key in holders.items_view() { dirty.push(key) }
+        }
+    }
+}
+
+fn rl_all_named(side: RlSide, g: Graph, name: str) -> Vec<u32> { if side.w.near.ids.get_view_str(name) is .Some(id) { rl_named(side, g, id) } else { [] } }
+
+fn rl_export_symbols(mut side: RlSide, g: Graph, k: u64, mut acc: Map<u64, u64>) {
+    let f = side.at[k].to_u64()
+    let first = side.w.first[f]
+    let family = side.w.family[f]
+    let count = side.facts[k].symbols.len()
+    let shown: u64 = rl_who(side, side.w.component[f])
+    for i in 1..std.num.max(count, 1) {
+        let s = first + i.to_u32()
+        let at = s.to_u64()
+        if rl_joined(side, s) { continue }
+        let x = rl_signature(side, k, s, i)
+        let name = rl_name_hash(side, g, side.w.name[at])
+        let holder = side.w.holder[at]
+        let own = rl_type_key(mut side, g, s)
+        rl_fold(mut acc, own, x)
+        let owner = side.w.owner[at]
+        if family == LN_RUST && owner != NONE && owner != holder {
+            rl_fold(mut acc, ln_mix(rl_mark(mut side, g, owner), name), x)
+        }
+        if family == LN_RUBY && owner == first { rl_fold(mut acc, ln_mix(rl_mark(mut side, g, first), name), x) }
+        rl_fold(mut acc, ln_mix(LN_KEY_ALL + family.to_u64(), name), x)
+        rl_fold(mut acc, ln_mix(LN_KEY_ANY, name), x)
+        let outer = holder < side.w.total && (ln_is_file(side.w, holder) || holder == side.w.component[f])
+        if outer { rl_fold(mut acc, ln_mix(LN_KEY_FILED, name), x) }
+        if (family == LN_RUBY || family == LN_BLOOD || family == LN_GO) && side.w.flags[at] & (LN_TYPE | LN_SPACE) != 0 {
+            rl_fold(mut acc, ln_mix(LN_KEY_SPACE, ln_hash(side.qualified[k][i])), ln_mix(x, rl_unit_hash(side, f)))
+        }
+        if owner == first && side.w.flags[at] & (LN_EXPORTED | LN_DEFAULTED) != 0 { shown = ln_mix(shown, ln_mix(rl_who(side, s), side.w.flags[at].to_u64())) }
+    }
+    if family == LN_WEB { rl_fold(mut acc, ln_mix(LN_KEY_DEFAULT, rl_mark(mut side, g, first)), shown) }
+}
+
+fn rl_export_imports(mut side: RlSide, g: Graph, mut acc: Map<u64, u64>) {
+    let star: u64 = 0
+    for k in 0..side.w.own_imports {
+        let i = side.w.imports[k]
+        let first = side.w.first[i.file.to_u64()]
+        let x = ln_mix(rl_who(side, i.target), i.state.to_u64() | (store_flag(i.guess).to_u64() << 3) | (side.w.rounds[k].to_u64() << 4))
+        if i.local != NONE {
+            let name = rl_name_hash(side, g, i.local)
+            rl_fold(mut acc, ln_mix(rl_mark(mut side, g, first), name), x)
+            rl_fold(mut acc, ln_mix(LN_KEY_FILED, name), x)
+        }
+        let starred = star < side.w.stars.len() && side.w.stars[star].to_u64() == k
+        if starred { star += 1 }
+        let loads = side.w.family[i.file.to_u64()] == LN_RUBY && i.state == LN_FOUND && i.target != NONE && side.w.script[side.w.file_of[i.target.to_u64()].to_u64()]
+        if starred || loads { rl_fold(mut acc, ln_mix(LN_KEY_STARS, rl_mark(mut side, g, first)), x) }
+    }
+}
+
+fn rl_lead_words(text: str, mut out: Vec<str>) {
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() && out.len() < 32 {
+        while at < b.len() && !is_word_byte(b[at]) { at += 1 }
+        let from = at
+        while at < b.len() && is_word_byte(b[at]) { at += 1 }
+        if at > from { out.push(text[from..at].clone()) }
+    }
+}
+
+fn rl_export_bindings(mut side: RlSide, g: Graph, k: u64, mut acc: Map<u64, u64>) {
+    let f = side.at[k].to_u64()
+    let first = side.w.first[f]
+    let family = side.w.family[f]
+    let count = side.facts[k].symbols.len()
+    let lines: Map<str, Vec<u32>> = Map.new()
+    for b in side.facts[k].bindings {
+        let list = lines.remove(b.name) ?? []
+        list.push(b.line)
+        lines.insert(b.name.clone(), list)
+    }
+    for b in side.facts[k].bindings.clone() {
+        let owner = if b.owner < count { first + b.owner } else { first }
+        let c = side.w.canon[owner.to_u64()]
+        let x = ln_mix(ln_hash(b.type_name), ln_mix(ln_hash(b.from_call), ln_hash(b.from_receiver)))
+        x = ln_mix(x, rl_who(side, owner))
+        x = ln_mix(x, if b.line == side.w.start_line[owner.to_u64()] { 1 } else { 0 })
+        let words: Vec<str> = [b.name.clone()]
+        rl_lead_words(b.from_receiver, mut words)
+        rl_lead_words(b.from_call, mut words)
+        for word in words {
+            let before: u64 = 0
+            if lines.get_view(word) is .Some(list) { for line in list { if line <= b.line { before += 1 } } }
+            x = ln_mix(x, before)
+        }
+        let name = ln_hash(b.name)
+        let key = ln_mix(rl_mark(mut side, g, c), name)
+        rl_fold(mut acc, key, x)
+        rl_fold(mut acc, ln_mix(LN_KEY_LINES, key), b.line.to_u64())
+        if ln_open_kind(side.w, c) || side.w.name[c.to_u64()] == LN_INITIALIZE || ln_has(side.w, c, LN_TYPE) { rl_fold(mut acc, ln_mix(LN_KEY_ALL + family.to_u64(), name), x) }
+    }
+}
+
+fn rl_exports(mut side: RlSide, g: Graph) -> Map<u64, u64> {
+    let acc: Map<u64, u64> = Map.with_capacity(1024)
+    for k in 0..side.files.len() {
+        rl_export_symbols(mut side, g, k, mut acc)
+        rl_export_bindings(mut side, g, k, mut acc)
+    }
+    rl_export_imports(mut side, g, mut acc)
+    acc
+}
+
+fn rl_differing(old: Map<u64, u64>, now: Map<u64, u64>, mut dirty: Vec<u64>) {
+    let keys = old.keys_view()
+    let values = old.values_view()
+    for i in 0..keys.len() { if now.get_cloned(keys[i]) != .Some(values[i]) { dirty.push(keys[i]) } }
+    for key in now.keys_view() { if !old.contains(key) { dirty.push(key) } }
+}
+
+fn rl_line_table(side: RlSide) -> Map<u64, (u64, u32)> {
+    let out: Map<u64, (u64, u32)> = Map.with_capacity(1024)
+    let e: u64 = 0
+    while e < side.w.host_of.len() {
+        let t = side.w.host_of[e]
+        let x: u64 = 5
+        while e < side.w.host_of.len() && side.w.host_of[e] == t {
+            x = ln_mix(x ^ store_flag(side.w.line_guess[e]).to_u64(), rl_who(side, side.w.line_of[e]))
+            e += 1
+        }
+        out.insert(rl_who(side, t), (x, t))
+    }
+    out
+}
+
+fn rl_host_table(side: RlSide) -> Map<u64, (u64, u32)> {
+    let out: Map<u64, (u64, u32)> = Map.with_capacity(1024)
+    let ups = side.w.hosts.keys_view()
+    let heads = side.w.hosts.values_view()
+    for i in 0..ups.len() {
+        let x: u64 = 5
+        let e = heads[i]
+        while e != NONE {
+            x = ln_mix(x, rl_who(side, side.w.host_of[e.to_u64()]))
+            e = side.w.next_host[e.to_u64()]
+        }
+        out.insert(rl_who(side, ups[i]), (x, ups[i]))
+    }
+    out
+}
+
+fn rl_heir_table(side: RlSide) -> Map<u64, (u64, u32)> {
+    let out: Map<u64, (u64, u32)> = Map.with_capacity(1024)
+    for r in side.kin { out.insert(rl_who(side, r.up), (1, r.up)) }
+    out
+}
+
+fn rl_open_table(side: RlSide, touched: Vec<(u32, u64)>) -> Map<u64, (u64, u32)> {
+    let out: Map<u64, (u64, u32)> = Map.new()
+    for row in touched { if row.0 != NONE { out.insert(row.1, (if side.w.open[row.0.to_u64()] { 1 } else { 0 }, row.0)) } }
+    out
+}
+
+fn rl_differing_types(mut old: RlSide, mut now: RlSide, g: Graph, a: Map<u64, (u64, u32)>, b: Map<u64, (u64, u32)>, tag: u64, mut dirty: Vec<u64>) {
+    for turn in 0..2 {
+        let own = if turn == 0 { a.entries() } else { b.entries() }
+        for (who, row) in own {
+            let other: (u64, u32) = (if turn == 0 { b.get_cloned(who) } else { a.get_cloned(who) }) ?? (0, NONE)
+            if other.1 != NONE && other.0 == row.0 { continue }
+            let key = if turn == 0 { rl_type_key(mut old, g, row.1) } else { rl_type_key(mut now, g, row.1) }
+            dirty.push(if tag == 0 { key } else { ln_mix(tag, key) })
+        }
+    }
+}
+
+fn rl_unit_pairs(side: RlSide) -> Set<u64> {
+    let marks = [ln_hash(u) for u in side.w.crates.units.keys_view()]
+    let out: Set<u64> = Set.new()
+    for row in side.w.reach.items_view() {
+        let (a, b) = (row >> 32, row.to_u32().to_u64())
+        if a < marks.len() && b < marks.len() && a != b { let _ = out.insert(ln_mix(LN_KEY_REACH, ln_mix(marks[a], marks[b]))) }
+    }
+    out
+}
+
+fn rl_differing_sets(a: Set<u64>, b: Set<u64>, tag: u64, mut dirty: Vec<u64>) {
+    for x in a.items_view() { if !b.contains(x) { dirty.push(if tag == 0 { x } else { ln_mix(tag, x) }) } }
+    for x in b.items_view() { if !a.contains(x) { dirty.push(if tag == 0 { x } else { ln_mix(tag, x) }) } }
+}
+
+fn rl_opened_types(old: RlSide, now: RlSide) -> (Vec<(u32, u64)>, Vec<(u32, u64)>) {
+    let seen: Set<u64> = Set.new()
+    let left: Vec<(u32, u64)> = []
+    let right: Vec<(u32, u64)> = []
+    let raw_of: Map<u32, u32> = Map.new()
+    for (raw, to) in now.moved.entries() { raw_of.insert(to, raw) }
+    for row in old.w.opened {
+        let t = (row >> 32).to_u32()
+        let who = rl_who(old, t)
+        if !seen.insert(who) { continue }
+        left.push((t, who))
+        right.push((rl_lift(now, t), who))
+    }
+    for row in now.w.opened {
+        let t = (row >> 32).to_u32()
+        let who = rl_who(now, t)
+        if !seen.insert(who) { continue }
+        let p = store_span_at(now.spans, t, 1)
+        right.push((t, who))
+        left.push((if p.layer == 0 { t - p.symbol + p.raw_symbol } else { raw_of.get_cloned(t) ?? NONE }, who))
+    }
+    (left, right)
+}
+
+fn rl_dirty(mut old: RlSide, mut now: RlSide, g: Graph) -> Vec<u64> {
+    let dirty: Vec<u64> = []
+    let a = rl_exports(mut old, g)
+    let b = rl_exports(mut now, g)
+    rl_differing(a, b, mut dirty)
+    rl_crowd_dirt(mut old, mut now, g, mut dirty)
+    let old_lines = rl_line_table(old)
+    let now_lines = rl_line_table(now)
+    rl_differing_types(mut old, mut now, g, old_lines, now_lines, 0, mut dirty)
+    let old_hosts = rl_host_table(old)
+    let now_hosts = rl_host_table(now)
+    rl_differing_types(mut old, mut now, g, old_hosts, now_hosts, LN_KEY_HOSTS, mut dirty)
+    let old_heirs = rl_heir_table(old)
+    let now_heirs = rl_heir_table(now)
+    rl_differing_types(mut old, mut now, g, old_heirs, now_heirs, LN_KEY_HEIR, mut dirty)
+    let (left, right) = rl_opened_types(old, now)
+    let old_open = rl_open_table(old, left)
+    let now_open = rl_open_table(now, right)
+    rl_differing_types(mut old, mut now, g, old_open, now_open, LN_KEY_OPEN, mut dirty)
+    rl_differing_sets(rl_unit_pairs(old), rl_unit_pairs(now), 0, mut dirty)
+    rl_differing_sets(old.w.away, now.w.away, LN_KEY_AWAY, mut dirty)
+    dirty
+}
+
+fn rl_unit_hash(side: RlSide, f: u64) -> u64 {
+    let units = side.w.crates.units.keys_view()
+    let at = side.w.unit[f].to_u64()
+    if at < units.len() { ln_hash(units[at]) } else { 0 }
+}
+
+struct RlPair {
+    raw: u32
+    gone: bool
+    changed: bool
+    was: SourceFile
+    now: SourceFile
+    before: Facts
+    after: Facts
+}
+
+pub struct RlReport {
+    reason: str
+    files: u64
+    rounds: u64
+    overlay: Vec<u8>
+}
+
+fn rl_refused(reason: str, files: u64, rounds: u64) -> RlReport { RlReport { reason: reason.clone(), files, rounds, overlay: [] } }
+
+fn rl_vocabulary(g: Graph) -> Vec<u64> {
+    let bytes = g.map.view_of()
+    let from = g.starts[STORE_VOCAB]
+    [std.bytes.load_u64_le(bytes, from + i * 8) for i in 0..store_rows(g, 0, STORE_VOCAB)]
+}
+
+fn rl_word_set(file: SourceFile, facts: Facts) -> Set<str> {
+    let family = ln_family(facts.language)
+    if family == LN_OTHER { family = ln_family(file.language) }
+    let out: Set<str> = Set.with_capacity(facts.symbols.len() * 2)
+    for i in 1..std.num.max(facts.symbols.len(), 1) {
+        let s = facts.symbols[i]
+        let _ = out.insert(ln_last_part(family, s.name).to_owned())
+        let _ = out.insert(s.returns.clone())
+        if s.name.len() == 0 && file.language == .Svelte { let _ = out.insert(ln_base(ln_stem(file.path)).to_owned()) }
+    }
+    for r in facts.refs {
+        let _ = out.insert(r.name.clone())
+        let _ = out.insert(r.receiver.clone())
+    }
+    for b in facts.bindings {
+        let _ = out.insert(b.name.clone())
+        let _ = out.insert(b.type_name.clone())
+        let _ = out.insert(b.from_call.clone())
+        let _ = out.insert(b.from_receiver.clone())
+    }
+    for i in facts.imports {
+        let _ = out.insert(i.path.clone())
+        let _ = out.insert(i.name.clone())
+        let _ = out.insert(i.alias.clone())
+        if i.name.len() == 0 && family == LN_RUST { let _ = out.insert(ln_leaf(i.path).to_owned()) }
+    }
+    out
+}
+
+fn rl_count_words(pairs: [RlPair], mut words: Vec<u64>, mut dirty: Vec<u64>) {
+    let shift: Map<u64, i64> = Map.new()
+    for p in pairs {
+        if !p.changed { continue }
+        let old: Set<str> = if p.raw == NONE { Set.new() } else { rl_word_set(p.was, p.before) }
+        let now: Set<str> = if p.gone { Set.new() } else { rl_word_set(p.now, p.after) }
+        for x in old.items_view() { if !now.contains(x) && x.len() > 0 && ln_simple(x) { rl_shift(mut shift, ln_hash(x), 0 - 1) } }
+        for x in now.items_view() { if !old.contains(x) && x.len() > 0 && ln_simple(x) { rl_shift(mut shift, ln_hash(x), 1) } }
+    }
+    for (hash, by) in shift.entries() {
+        let at = ln_word_at(words, hash)
+        let count: i64 = if at < words.len() { (words[at] & 65535).to_i64() } else { 0 }
+        let next = if count == 65535 { count } else { std.num.max(count + by, 0) }
+        if (count == 0) != (next == 0) { dirty.push(ln_mix(LN_KEY_WORD, hash)) }
+        if at < words.len() { words[at] = (words[at] & 18446744073709486080) | std.num.min(next, 65535).to_u64() }
+    }
+}
+
+fn rl_shift(mut m: Map<u64, i64>, hash: u64, by: i64) { m.insert(hash, (m.get_cloned(hash) ?? 0) + by) }
+
+fn rl_stem_dirt(g: Graph, pairs: [RlPair], mut dirty: Vec<u64>) {
+    for p in pairs {
+        if p.raw != NONE && !p.gone { continue }
+        let path: view str = if p.gone { p.was.path } else { p.now.path }
+        let stem = ln_plain_stem(ln_base(path))
+        dirty.push(ln_mix(LN_KEY_STEM, ln_hash(stem)))
+        let up: view str = ln_dir(path)
+        if rl_is_entry(stem) { dirty.push(ln_mix(LN_KEY_STEM, ln_hash(ln_head_stem(up)))) }
+        while up.len() > 0 {
+            let at = rl_file_bound(g, "${up}/")
+            let inside: u32 = 0
+            while inside < 2 {
+                let own = store_bytes(g, 0, store_field(g, 0, STORE_FILES, (at + inside).to_u64(), 0))
+                if own.len() <= up.len() || own[up.len()] != '/' || !std.bytes.starts_with(own, up) { break }
+                inside += 1
+            }
+            if inside < 2 { dirty.push(ln_mix(LN_KEY_STEM, ln_hash(ln_plain_stem(ln_base(up))))) }
+            up = ln_dir(up)
+        }
+    }
+}
+
+fn rl_readers(g: Graph, key: u64, mut out: Vec<u32>) {
+    let want = (key >> 32).to_u32()
+    let count = store_rows(g, 0, STORE_READ_KEYS)
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = low + (high - low) / 2
+        if store_field(g, 0, STORE_READ_KEYS, middle, 0) < want { low = middle + 1 } else { high = middle }
+    }
+    if low >= count || store_field(g, 0, STORE_READ_KEYS, low, 0) != want { return }
+    let bytes = g.map.view_of()
+    let base = g.starts[STORE_READERS]
+    let at = store_field(g, 0, STORE_READ_STARTS, low, 0).to_u64()
+    let end = std.num.min(store_field(g, 0, STORE_READ_STARTS, low + 1, 0).to_u64(), store_rows(g, 0, STORE_READERS))
+    let reader: u64 = 0
+    while at < end {
+        let gap: u64 = 0
+        let shift: u64 = 0
+        while at < end && shift < 35 {
+            let b = bytes[base + at]
+            at += 1
+            gap = gap | ((b & 127).to_u64() << shift)
+            shift += 7
+            if b < 128 { break }
+        }
+        reader += gap
+        out.push(reader.to_u32())
+    }
+}
+
+fn rl_reached(g: Graph, dirty: [u64]) -> Vec<u32> {
+    let n = store_rows(g, 0, STORE_FILES).to_u32()
+    let queue = dirty.to_vec()
+    let seen: Set<u32> = Set.new()
+    let files: Vec<u32> = []
+    let next: u64 = 0
+    let keys: Set<u64> = Set.new()
+    while next < queue.len() {
+        let key = queue[next]
+        next += 1
+        if !keys.insert(key >> 32) { continue }
+        let readers: Vec<u32> = []
+        rl_readers(g, key, mut readers)
+        for r in readers {
+            if !seen.insert(r) { continue }
+            if r < n { files.push(r) } else if (r - n).to_u64() < store_rows(g, 0, STORE_UNITS) { queue.push(store_wide(g, 0, STORE_UNITS, (r - n).to_u64(), 0)) }
+        }
+    }
+    files
+}
+
+fn rl_self_check(side: RlSide, g: Graph) -> bool {
+    let edge: u64 = 0
+    let lost: u64 = 0
+    let edges: Vec<(u64, u32)> = Vec.with_capacity(side.out.edges.len())
+    for i in 0..side.out.edges.len() { edges.push((side.out.edges[i].source.to_u64(), i.to_u32())) }
+    edges.sort()
+    let loose: Vec<(u64, u32)> = Vec.with_capacity(side.out.loose.len())
+    for i in 0..side.out.loose.len() { loose.push((side.out.loose[i].source.to_u64(), i.to_u32())) }
+    loose.sort()
+    for p in side.spans {
+        if p.layer == 0 { continue }
+        for s in p.symbol..p.symbol + p.symbols {
+            let (from, to) = store_range(g, 0, STORE_EDGE_STARTS, STORE_EDGES, s)
+            for i in from..to {
+                if edge >= edges.len() { return false }
+                let e = side.out.edges[edges[edge].1.to_u64()]
+                edge += 1
+                if store_edge(g, 0, i) is .Some(b) && b == e { continue }
+                return false
+            }
+            let (low, high) = store_range(g, 0, STORE_LOOSE_STARTS, STORE_LOOSE, s)
+            for i in low..high {
+                if lost >= loose.len() { return false }
+                let r = side.out.loose[loose[lost].1.to_u64()]
+                lost += 1
+                let head = store_field(g, 0, STORE_LOOSE, i, 4)
+                if r.source != s || r.line != store_field(g, 0, STORE_LOOSE, i, 3) || r.container != store_field(g, 0, STORE_LOOSE, i, 5) || r.certain != ((head >> 8) & 1 == 1) { return false }
+                if !std.bytes.eq(store_bytes(g, 0, store_field(g, 0, STORE_LOOSE, i, 0)), r.name) { return false }
+            }
+        }
+    }
+    edge == edges.len() && lost == loose.len()
+}
+
+fn rl_declared(side: RlSide) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in side.w.work {
+        if side.w.family[f.to_u64()] != LN_RUST { continue }
+        for s in side.w.first[f.to_u64()] + 1..std.num.max(side.w.first[f.to_u64() + 1], side.w.first[f.to_u64()] + 1) {
+            if ln_declares(side.w, s) { out.push(ln_mix(rl_who(side, side.w.owner[s.to_u64()]), ln_mix(ln_hash(ln_text(side.w, side.w.name[s.to_u64()])), rl_who(side, side.w.canon[s.to_u64()])))) }
+        }
+    }
+    out
+}
+
+fn rl_old_side(g: Graph, root: str, pairs: [RlPair], words: [u64]) -> RlSide {
+    let files: Vec<SourceFile> = []
+    let facts: Vec<Facts> = []
+    let raws: Vec<u32> = []
+    for p in pairs {
+        if p.raw == NONE { continue }
+        files.push(p.was.clone())
+        facts.push(p.before.clone())
+        raws.push(p.raw)
+    }
+    let side = rl_new_side(g, root, move files, move facts, move raws, [], words)
+    for p in side.spans { if p.layer == 1 { for s in p.symbol..p.symbol + p.symbols { side.moved.insert(s, s) } } }
+    side
+}
+
+fn rl_now_side(g: Graph, root: str, pairs: [RlPair], words: [u64]) -> RlSide {
+    let files: Vec<SourceFile> = []
+    let facts: Vec<Facts> = []
+    let raws: Vec<u32> = []
+    let gone: Vec<u32> = []
+    for p in pairs {
+        if p.gone {
+            gone.push(p.raw)
+            continue
+        }
+        files.push(p.now.clone())
+        facts.push(p.after.clone())
+        raws.push(p.raw)
+    }
+    let side = rl_new_side(g, root, move files, move facts, move raws, gone, words)
+    let k: u64 = 0
+    for p in pairs {
+        if p.gone { continue }
+        if p.raw != NONE {
+            let first = side.w.first[side.at[k].to_u64()]
+            let known: Map<u64, u32> = Map.new()
+            for i in side.ident_from[k]..side.ident_from[k + 1] { known.insert(side.idents[i], first + (i - side.ident_from[k]).to_u32()) }
+            let old: Vec<u64> = []
+            rl_identify(p.was.path, p.before, mut old)
+            let base = rl_first_symbol(g, p.raw)
+            for i in 0..old.len() { if known.get_cloned(old[i]) is .Some(to) { side.moved.insert(base + i.to_u32(), to) } }
+        }
+        k += 1
+    }
+    side
+}
+
+fn rl_blank_file() -> SourceFile { rl_plain_file("", .Unknown) }
+
+fn rl_known(root: str, g: Graph, raw: u32) -> Option<Facts> needs { std.sys.Fs } {
+    let language = store_language(store_field(g, 0, STORE_FILES, raw.to_u64(), 9) & 255) ?? .Unknown
+    if language == .Unknown || store_field(g, 0, STORE_FILES, raw.to_u64(), 2) != 0 && store_field(g, 0, STORE_FILES, raw.to_u64(), 12) < 2 { return .Some(facts_new(.Unknown)) }
+    let own = cached_facts(root, store_str(g, 0, STORE_FILES, raw.to_u64(), 1), language)
+    if move own is .Some(facts) {
+        if facts.symbols.len().to_u32() == store_field(g, 0, STORE_FILES, raw.to_u64(), 12) { return .Some(facts) }
+    }
+    .None
+}
+
+fn rl_is_package(path: str) -> bool {
+    match ln_base(path) {
+        "Cargo.toml" | "package.blood" | "BUILD" | "BUILD.bazel" => true
+        _ => false
+    }
+}
+
+fn rl_first_pairs(root: str, gs: Grammars, c: Checkout, g: Graph, changes: [TreeChange], now_ns: i64, mut pairs: Vec<RlPair>) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let input: Vec<SourceFile> = []
+    let gone: Vec<u8> = []
+    for x in changes { input.push(x.file.clone()); gone.push(if x.fate == .Gone { 1 } else { 0 }) }
+    let learned = known_many(root, gs, c, input, gone, now_ns)
+    let k: u64 = 0
+    for r in move learned {
+        let x = changes[k]
+        k += 1
+        if rl_is_package(x.path) { return "package" }
+        let raw = rl_file_bound(g, x.path)
+        if raw.to_u64() >= store_rows(g, 0, STORE_FILES) || !std.bytes.eq(store_bytes(g, 0, store_field(g, 0, STORE_FILES, raw.to_u64(), 0)), x.path) { raw = NONE }
+        if x.fate == .Gone && raw == NONE { continue }
+        let p = RlPair { raw, gone: x.fate == .Gone, changed: true, was: rl_blank_file(), now: x.file.clone(), before: facts_new(.Unknown), after: facts_new(.Unknown) }
+        p.now.path = x.path.clone()
+        if raw != NONE {
+            p.was = file_row(g, raw)
+            if rl_known(root, g, raw) is .Some(facts) { p.before = facts.clone() } else { return "old facts" }
+        }
+        if !p.gone {
+            match r {
+                .Ok(known) => {
+                    p.now.oid = known.oid
+                    p.now.lines = known.facts.lines
+                    if known.facts.unreadable.len() > 0 { p.now.unreadable = known.facts.unreadable.clone() }
+                    p.after = known.facts
+                }
+                .Err(e) => p.now.unreadable = refusal_word(e)
+            }
+        }
+        let moved = raw == NONE || p.gone || p.was.language != p.now.language
+        if moved && (p.was.language == .Rust || p.now.language == .Rust) { return "rust file" }
+        pairs.push(move p)
+    }
+    ""
+}
+
+fn rl_same_link_inputs(pairs: [RlPair]) -> bool {
+    if pairs.len() == 0 { return false }
+    for p in pairs {
+        if !p.changed || p.gone || p.raw == NONE || p.was.path != p.now.path || p.was.language != p.now.language { return false }
+        if p.was.unreadable.len() > 0 || p.now.unreadable.len() > 0 { return false }
+        let a = p.before.clone()
+        let b = p.after.clone()
+        if a.unreadable.len() > 0 || b.unreadable.len() > 0 { return false }
+        for s in mut a.symbols { s.start_byte = 0; s.end_byte = 0; s.body_hash = 0; s.body_tokens = 0 }
+        for s in mut b.symbols { s.start_byte = 0; s.end_byte = 0; s.body_hash = 0; s.body_tokens = 0 }
+        if a != b { return false }
+    }
+    true
+}
+
+pub fn rl_report(root: str, gs: Grammars, c: Checkout, base: Graph, changes: [TreeChange], now_ns: i64, prior_scope: [str]) -> RlReport needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    if graph_is_layered(base) || store_field(base, 0, STORE_INFO, 0, 0) == NONE || store_field(base, 0, STORE_INFO, 0, 0) & RL_HAS_READS == 0 { return rl_refused("no reads", 0, 0) }
+    if !rl_sound(base) { return rl_refused("damaged base", 0, 0) }
+    let limit = std.num.max(64, store_rows(base, 0, STORE_FILES) / 20)
+    if changes.len() > limit { return rl_refused("limit", changes.len(), 0) }
+    let pairs: Vec<RlPair> = []
+    let refused = rl_first_pairs(root, gs, c, base, changes, now_ns, mut pairs)
+    if refused.len() > 0 { return rl_refused(refused, changes.len(), 0) }
+    if rl_same_link_inputs(pairs) {
+        return RlReport { reason: "same link inputs", files: pairs.len(), rounds: 0, overlay: lay_reuse(base, pairs, changes, now_ns) }
+    } else {
+        let held: Set<u32> = Set.new()
+        for p in pairs { if p.raw != NONE { let _ = held.insert(p.raw) } }
+        for path in prior_scope {
+            if pairs.len() >= limit { break }
+            let raw = rl_file_bound(base, path)
+            if raw.to_u64() >= store_rows(base, 0, STORE_FILES) || held.contains(raw) { continue }
+            let row = file_row(base, raw)
+            if row.path != path { continue }
+            if rl_known(root, base, raw) is .Some(facts) {
+                let _ = held.insert(raw)
+                pairs.push(RlPair { raw, gone: false, changed: false, was: row.clone(), now: row.clone(), before: facts.clone(), after: facts.clone() })
+            }
+        }
+    }
+    let first_dirt: Vec<u64> = []
+    let old_words = rl_vocabulary(base)
+    let words = old_words.clone()
+    rl_count_words(pairs, mut words, mut first_dirt)
+    rl_stem_dirt(base, pairs, mut first_dirt)
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        pairs.sort_by { a, b => std.bytes.cmp(if a.raw == NONE { a.now.path } else { a.was.path }, if b.raw == NONE { b.now.path } else { b.was.path }) }
+        let chunk: u64 = if symbol_count(base) >= 32768 { 1 } else { 2 }
+        let sides = std.tasks.par_map_dynamic([false, true], chunk, { changed =>
+            let side = if changed { rl_now_side(base, root, pairs, words) } else { rl_old_side(base, root, pairs, old_words) }
+            let reason = if !rl_run(mut side, base) {
+                if changed { "new side" } else { "old side" }
+            } else if !changed && !rl_self_check(side, base) { "self check" } else { "" }
+            (reason, move side)
+        })
+        let .Ok((new_error, now)) = move try sides.pop() else { return rl_refused("new side", pairs.len(), rounds) }
+        let .Ok((old_error, old)) = move try sides.pop() else { return rl_refused("old side", pairs.len(), rounds) }
+        if old_error.len() > 0 { return rl_refused(old_error, pairs.len(), rounds) }
+        if new_error.len() > 0 { return rl_refused(new_error, pairs.len(), rounds) }
+        if (old.w.refined.len() == 0) != (now.w.refined.len() == 0) { return rl_refused("refine", pairs.len(), rounds) }
+        if rl_declared(old) != rl_declared(now) { return rl_refused("declared modules", pairs.len(), rounds) }
+        let dirty = rl_dirty(mut old, mut now, base)
+        for key in first_dirt { dirty.push(key) }
+        let held: Set<u32> = Set.new()
+        for p in pairs { if p.raw != NONE { let _ = held.insert(p.raw) } }
+        let grown = false
+        for raw in rl_reached(base, dirty) {
+            if !held.insert(raw) { continue }
+            grown = true
+            if held.len() > limit { return rl_refused("limit", held.len(), rounds) }
+            if rl_known(root, base, raw) is .Some(facts) {
+                let row = file_row(base, raw)
+                pairs.push(RlPair { raw, gone: false, changed: false, was: row.clone(), now: row.clone(), before: facts.clone(), after: facts.clone() })
+            } else {
+                return rl_refused("old facts", held.len(), rounds)
+            }
+        }
+        if !grown { return RlReport { reason: "", files: pairs.len(), rounds, overlay: lay_encode(base, now, changes, now_ns) } }
+    }
+}
+
+pub fn scoped_overlay(root: str, gs: Grammars, c: Checkout, base: Graph, changes: [TreeChange], now_ns: i64, prior_scope: [str]) -> Option<Vec<u8>> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let made = rl_report(root, gs, c, base, changes, now_ns, prior_scope)
+    if made.overlay.len() == 0 { .None } else { .Some(made.overlay) }
+}

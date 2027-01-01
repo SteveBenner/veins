@@ -1,0 +1,451 @@
+namespace veins
+
+const DOC_MAX_ROWS: u64 = 20_000
+const DOC_MAX_PASSAGES: u64 = 1_000_000
+const DOC_NO_LEVEL: u8 = 255
+
+struct DocRel {
+    id: str
+    kind: str
+    target: str
+}
+
+struct DocSlot {
+    text: std.bytes.Bytes
+    style: str
+    level: u8
+    title: bool
+    filled: bool
+}
+
+@derive(Copy)
+struct DocFrame {
+    row: bool
+    cell: bool
+    slot: u64
+    cells: u64
+    gap: bool
+}
+
+struct DocStyle {
+    level: u8
+    base: str
+    state: u8
+}
+
+pub fn extract_docx(src: [u8]) -> Facts {
+    doc_docx(src) catch { DocFault { why } => doc_refused(.Docx, src, why) }
+}
+
+pub fn extract_pptx(src: [u8]) -> Facts {
+    doc_pptx(src) catch { DocFault { why } => doc_refused(.Pptx, src, why) }
+}
+
+pub fn extract_xlsx(src: [u8]) -> Facts {
+    doc_xlsx(src) catch { DocFault { why } => doc_refused(.Xlsx, src, why) }
+}
+
+fn doc_refused(language: Language, src: [u8], why: str) -> Facts {
+    let f = facts_new(language)
+    f.unreadable = why.clone()
+    doc_finish(mut f, src.len(), 0)
+    f
+}
+
+fn doc_part(src: [u8], mut z: DocZip, name: str) -> Vec<u8> fails { DocFault } {
+    doc_xml_bytes(doc_zip_read(src, mut z, name)?)
+}
+
+fn doc_rels(src: [u8], mut z: DocZip, part: str) -> Vec<DocRel> fails { DocFault } {
+    let out: Vec<DocRel> = []
+    let cut: u64 = (part.rfind("/") catch { NotFound { .. } => std.u64.MAX }).wrapping_add(1)
+    let folder = part[..cut].clone()
+    let leaf = part[cut..].clone()
+    let name = "${folder}_rels/${leaf}.rels"
+    if doc_zip_find(z, name) is .None { return out }
+    let xml = doc_part(src, mut z, name)?
+    let x = doc_xml_new()
+    loop {
+        let event = doc_xml_next(xml, mut x)?
+        if event == .End { break }
+        if event != .Open || !doc_xml_is(xml, x, b"Relationship") { continue }
+        if (doc_xml_attr(xml, x, b"TargetMode", false) ?? "") == "External" { continue }
+        let target = doc_xml_attr(xml, x, b"Target", false) ?? ""
+        let kind = doc_xml_attr(xml, x, b"Type", false) ?? ""
+        let last: u64 = (kind.rfind("/") catch { NotFound { .. } => std.u64.MAX }).wrapping_add(1)
+        out.push(DocRel {
+            id: doc_xml_attr(xml, x, b"Id", false) ?? ""
+            kind: kind[last..].clone()
+            target: if target.starts_with("/") { target } else { std.path.normalize("$folder$target") }
+        })
+    }
+    out
+}
+
+fn doc_rel_target(rels: [DocRel], kind: str, fallback: str) -> str {
+    for r in rels { if r.kind == kind { return r.target.clone() } }
+    fallback.clone()
+}
+
+fn doc_walk(xml: [u8], mut slots: Vec<DocSlot>) fails { DocFault } {
+    let frames: Vec<DocFrame> = []
+    let x = doc_xml_new()
+    let inside = false
+    let title = false
+    let muted = false
+    loop {
+        let event = doc_xml_next(xml, mut x)?
+        if event == .End { return }
+        if event == .Text {
+            if inside && !muted && frames.len() > 0 {
+                let slot = frames[frames.len() - 1].slot
+                let before = slots[slot].text.len()
+                doc_xml_text(xml, x, mut slots[slot].text)
+                if slots[slot].text.view_of()[before..].trim_ascii().len() > 0 { slots[slot].filled = true }
+            }
+            continue
+        }
+        let name = xml[x.span.from..x.span.to]
+        if event == .Close {
+            if name.eq(b"t") {
+                inside = false
+            } else if name.eq(b"sp") {
+                title = false
+                muted = false
+            } else if (name.eq(b"p") || name.eq(b"tr")) && frames.len() > 0 {
+                doc_leave(mut frames, mut slots)
+            }
+            continue
+        }
+        if name.eq(b"del") || name.eq(b"moveFrom") || name.eq(b"Fallback") || name.eq(b"tabs") || name.eq(b"tabLst")
+            || name.ends_with(b"PrChange") {
+            doc_xml_skip(xml, mut x)?
+        } else if name.eq(b"t") {
+            inside = true
+        } else if name.eq(b"p") {
+            doc_enter_paragraph(mut frames, mut slots, title)
+        } else if name.eq(b"tr") {
+            frames.push(DocFrame { row: true, cell: false, slot: slots.len(), cells: 0, gap: false })
+            slots.push(doc_slot(false))
+        } else if name.eq(b"ph") {
+            let kind = doc_xml_attr(xml, x, b"type", false) ?? ""
+            title = kind == "title" || kind == "ctrTitle"
+            muted = kind == "sldNum"
+        } else if frames.len() > 0 {
+            doc_inside(xml, x, mut frames, mut slots)
+        }
+    }
+}
+
+fn doc_slot(title: bool) -> DocSlot {
+    DocSlot { text: std.bytes.Bytes.new(), style: "", level: DOC_NO_LEVEL, title: title, filled: false }
+}
+
+fn doc_enter_paragraph(mut frames: Vec<DocFrame>, mut slots: Vec<DocSlot>, title: bool) {
+    if frames.len() > 0 && frames[frames.len() - 1].row {
+        let top = frames.len() - 1
+        let slot = frames[top].slot
+        if frames[top].gap { slots[slot].text.push_byte(' ') }
+        frames[top].gap = false
+        frames.push(DocFrame { row: false, cell: true, slot: slot, cells: 0, gap: false })
+        return
+    }
+    frames.push(DocFrame { row: false, cell: false, slot: slots.len(), cells: 0, gap: false })
+    slots.push(doc_slot(title))
+}
+
+fn doc_leave(mut frames: Vec<DocFrame>, mut slots: Vec<DocSlot>) {
+    let top = frames[frames.len() - 1]
+    frames.truncate(frames.len() - 1)
+    if top.cell {
+        let text = slots[top.slot].text.view_of()
+        frames[frames.len() - 1].gap = text.len() > 0 && text[text.len() - 1] != ' '
+    } else if !slots[top.slot].filled && top.slot + 1 == slots.len() {
+        slots.truncate(top.slot)
+    }
+}
+
+fn doc_inside(xml: [u8], x: DocXml, mut frames: Vec<DocFrame>, mut slots: Vec<DocSlot>) {
+    let top = frames.len() - 1
+    let slot = frames[top].slot
+    let name = xml[x.span.from..x.span.to]
+    if frames[top].row {
+        if name.eq(b"tc") {
+            if frames[top].cells > 0 { slots[slot].text.push_bytes(b" | ") }
+            frames[top].cells += 1
+            frames[top].gap = false
+        }
+    } else if name.eq(b"tab") || name.eq(b"br") || name.eq(b"cr") || name.eq(b"ptab") {
+        slots[slot].text.push_byte(' ')
+    } else if name.eq(b"noBreakHyphen") {
+        slots[slot].text.push_byte('-')
+    } else if frames[top].cell {
+        return
+    } else if name.eq(b"pStyle") {
+        slots[slot].style = doc_xml_attr(xml, x, b"val", false) ?? ""
+    } else if name.eq(b"outlineLvl") {
+        slots[slot].level = doc_outline(doc_xml_attr(xml, x, b"val", false) ?? "")
+    }
+}
+
+fn doc_outline(value: str) -> u8 { std.num.min(9u8, std.num.parse_u8(value) ?? 9) }
+
+fn doc_clean(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in text.trim_ascii() { out.push_byte(if b < ' ' { ' ' } else { b }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn doc_passage(mut f: Facts, symbol: u32, move text: str) fails { DocFault } {
+    if f.passages.len() >= DOC_MAX_PASSAGES { fail DocFault { why: "oversized" } }
+    f.passages.push(PassageFact { symbol: symbol, line: f.passages.len().to_u32() + 1, text: text })
+}
+
+fn doc_next_line(f: Facts) -> u32 { f.passages.len().to_u32() + 1 }
+
+fn doc_styles(xml: [u8]) -> Map<str, u8> fails { DocFault } {
+    let styles: Vec<DocStyle> = []
+    let ids: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let x = doc_xml_new()
+    let inside = false
+    loop {
+        let event = doc_xml_next(xml, mut x)?
+        if event == .End { break }
+        if event == .Text { continue }
+        let name = xml[x.span.from..x.span.to]
+        if event == .Close {
+            if name.eq(b"style") { inside = false }
+            continue
+        }
+        if name.eq(b"style") {
+            let id = doc_xml_attr(xml, x, b"styleId", false) ?? ""
+            inside = true
+            index.insert(id.clone(), styles.len())
+            styles.push(DocStyle { level: doc_heading_style(id), base: "", state: 0 })
+            ids.push(id)
+        } else if inside && name.ends_with(b"PrChange") {
+            doc_xml_skip(xml, mut x)?
+        } else if inside {
+            let last = styles.len() - 1
+            if name.eq(b"name") && styles[last].level == DOC_NO_LEVEL {
+                styles[last].level = doc_heading_style(doc_xml_attr(xml, x, b"val", false) ?? "")
+            } else if name.eq(b"basedOn") {
+                styles[last].base = doc_xml_attr(xml, x, b"val", false) ?? ""
+            } else if name.eq(b"outlineLvl") {
+                styles[last].level = doc_outline(doc_xml_attr(xml, x, b"val", false) ?? "")
+            }
+        }
+    }
+    let levels: Map<str, u8> = Map.new()
+    let path: Vec<u64> = []
+    for i in 0..styles.len() {
+        let at = i
+        path.clear()
+        while styles[at].state == 0 && styles[at].level == DOC_NO_LEVEL {
+            styles[at].state = 1
+            path.push(at)
+            let .Some(next) = index.get_view(styles[at].base) else { break }
+            at = next
+        }
+        let level = styles[at].level
+        for k in path {
+            styles[k].level = level
+            styles[k].state = 2
+        }
+    }
+    for i in 0..styles.len() { levels.insert(ids[i].clone(), styles[i].level) }
+    levels
+}
+
+fn doc_heading_style(name: str) -> u8 {
+    let raw: [u8] = name
+    if raw.len() < 8 || raw.len() > 9 || !std.bytes.eq_ignore_ascii_case(raw, 0, 7, "heading") { return DOC_NO_LEVEL }
+    let digit = raw[raw.len() - 1]
+    if raw.len() == 9 && raw[7] != ' ' { return DOC_NO_LEVEL }
+    if digit < '1' || digit > '9' { DOC_NO_LEVEL } else { digit - '1' }
+}
+
+fn doc_slot_level(slot: DocSlot, styles: Map<str, u8>) -> u8 {
+    if slot.level != DOC_NO_LEVEL { return slot.level }
+    if slot.style.len() == 0 { return DOC_NO_LEVEL }
+    if styles.get_view(slot.style) is .Some(level) { return level }
+    doc_heading_style(slot.style)
+}
+
+fn doc_docx(src: [u8]) -> Facts fails { DocFault } {
+    let f = facts_new(.Docx)
+    let z = doc_zip_open(src)?
+    let main = doc_rel_target(doc_rels(src, mut z, "")?, "officeDocument", "word/document.xml")
+    let rels = doc_rels(src, mut z, main)?
+    let named = doc_rel_target(rels, "styles", "word/styles.xml")
+    let styles: Map<str, u8> = Map.new()
+    if doc_zip_find(z, named) is .Some(_) { styles = doc_styles(doc_part(src, mut z, named)?)? }
+    let slots: Vec<DocSlot> = []
+    doc_walk(doc_part(src, mut z, main)?, mut slots)?
+    let open: Vec<DocOpen> = []
+    let owner: u32 = 0
+    for s in slots {
+        if !s.filled { continue }
+        let text = doc_clean(s.text.view_of())
+        let level = doc_slot_level(s, styles)
+        if level < 9 {
+            let name = collapse_space(text, DOC_TITLE_LIMIT)
+            owner = doc_open_section(mut f, mut open, level + 1, name, name, 0, doc_next_line(f))
+        }
+        doc_passage(mut f, owner, text)?
+    }
+    doc_close_sections(mut f, mut open, 0, 0, f.passages.len().to_u32())
+    let notes: Vec<DocSlot> = []
+    for (kind, fallback) in [("footnotes", "word/footnotes.xml"), ("endnotes", "word/endnotes.xml")] {
+        let part = doc_rel_target(rels, kind, fallback)
+        if doc_zip_find(z, part) is .Some(_) { doc_walk(doc_part(src, mut z, part)?, mut notes)? }
+    }
+    for s in notes { if s.filled { doc_passage(mut f, 0, doc_clean(s.text.view_of()))? } }
+    doc_finish(mut f, src.len(), f.passages.len().to_u32())
+    f
+}
+
+fn doc_listed_parts(xml: [u8], rels: [DocRel], element: [u8]) -> Vec<(str, str)> fails { DocFault } {
+    let out: Vec<(str, str)> = []
+    let targets: Map<str, str> = Map.new()
+    for r in rels { targets.insert(r.id.clone(), r.target.clone()) }
+    let x = doc_xml_new()
+    loop {
+        let event = doc_xml_next(xml, mut x)?
+        if event == .End { break }
+        if event != .Open || !doc_xml_is(xml, x, element) { continue }
+        let id = doc_xml_attr(xml, x, b"id", true) ?? ""
+        let .Some(target) = targets.get_view(id) else { fail DocFault { why: "missing relation $id" } }
+        out.push((doc_xml_attr(xml, x, b"name", false) ?? "", target.to_owned()))
+    }
+    out
+}
+
+fn doc_pptx(src: [u8]) -> Facts fails { DocFault } {
+    let f = facts_new(.Pptx)
+    let z = doc_zip_open(src)?
+    let main = doc_rel_target(doc_rels(src, mut z, "")?, "officeDocument", "ppt/presentation.xml")
+    let rels = doc_rels(src, mut z, main)?
+    let slides = doc_listed_parts(doc_part(src, mut z, main)?, rels, b"sldId")?
+    let open: Vec<DocOpen> = []
+    let number: u64 = 0
+    for (_, part) in slides {
+        number += 1
+        let slots: Vec<DocSlot> = []
+        doc_walk(doc_part(src, mut z, part)?, mut slots)?
+        let title: str = ""
+        for s in slots {
+            if !s.title || !s.filled { continue }
+            if title.len() > 0 { title.push(" ") }
+            title.push(doc_clean(s.text.view_of()))
+        }
+        let notes = doc_rel_target(doc_rels(src, mut z, part)?, "notesSlide", "")
+        if notes.len() > 0 { doc_walk(doc_part(src, mut z, notes)?, mut slots)? }
+        let name = if title.len() > 0 { collapse_space(title, DOC_TITLE_LIMIT) } else { "Slide $number" }
+        let owner = doc_open_section(mut f, mut open, 1, name, name, 0, doc_next_line(f))
+        for s in slots { if s.filled { doc_passage(mut f, owner, doc_clean(s.text.view_of()))? } }
+    }
+    doc_close_sections(mut f, mut open, 0, 0, f.passages.len().to_u32())
+    doc_finish(mut f, src.len(), f.passages.len().to_u32())
+    f
+}
+
+fn doc_shared_strings(xml: [u8]) -> Vec<str> fails { DocFault } {
+    let out: Vec<str> = []
+    let x = doc_xml_new()
+    let text = std.bytes.Bytes.new()
+    let inside = false
+    loop {
+        let event = doc_xml_next(xml, mut x)?
+        if event == .End { break }
+        if event == .Text {
+            if inside { doc_xml_text(xml, x, mut text) }
+            continue
+        }
+        if doc_xml_is(xml, x, b"t") {
+            inside = event == .Open
+        } else if event == .Open && doc_xml_is(xml, x, b"rPh") {
+            doc_xml_skip(xml, mut x)?
+        } else if event == .Close && doc_xml_is(xml, x, b"si") {
+            out.push(doc_clean(text.view_of()))
+            text.clear()
+        }
+    }
+    out
+}
+
+fn doc_xlsx(src: [u8]) -> Facts fails { DocFault } {
+    let f = facts_new(.Xlsx)
+    let z = doc_zip_open(src)?
+    let main = doc_rel_target(doc_rels(src, mut z, "")?, "officeDocument", "xl/workbook.xml")
+    let rels = doc_rels(src, mut z, main)?
+    let sheets = doc_listed_parts(doc_part(src, mut z, main)?, rels, b"sheet")?
+    let named = doc_rel_target(rels, "sharedStrings", "xl/sharedStrings.xml")
+    let shared: Vec<str> = []
+    if doc_zip_find(z, named) is .Some(_) { shared = doc_shared_strings(doc_part(src, mut z, named)?)? }
+    let open: Vec<DocOpen> = []
+    let budget = DOC_MAX_UNPACKED
+    for (name, part) in sheets {
+        let owner = doc_open_section(mut f, mut open, 1, name, name, 0, doc_next_line(f))
+        let whole = doc_sheet(doc_part(src, mut z, part)?, shared, owner, mut budget, mut f)?
+        if !whole { f.unreadable = "sheet $name is cut after $DOC_MAX_ROWS rows" }
+    }
+    doc_close_sections(mut f, mut open, 0, 0, f.passages.len().to_u32())
+    doc_finish(mut f, src.len(), f.passages.len().to_u32())
+    f
+}
+
+fn doc_sheet(xml: [u8], shared: [str], owner: u32, mut budget: u64, mut f: Facts) -> bool fails { DocFault } {
+    let x = doc_xml_new()
+    let rows: u64 = 0
+    let row = std.bytes.Bytes.new()
+    let value = std.bytes.Bytes.new()
+    let kind: str = ""
+    let inside = false
+    loop {
+        let event = doc_xml_next(xml, mut x)?
+        if event == .End { return true }
+        if event == .Text {
+            if inside { doc_xml_text(xml, x, mut value) }
+            continue
+        }
+        let name = xml[x.span.from..x.span.to]
+        if name.eq(b"v") || name.eq(b"t") {
+            inside = event == .Open
+        } else if event == .Open {
+            if name.eq(b"c") {
+                kind = doc_xml_attr(xml, x, b"t", false) ?? ""
+                value.clear()
+            } else if name.eq(b"row") {
+                if rows == DOC_MAX_ROWS { return false }
+                rows += 1
+                row.clear()
+            } else if name.eq(b"rPh") {
+                doc_xml_skip(xml, mut x)?
+            }
+        } else if name.eq(b"c") {
+            let text = doc_cell_value(value.view_of(), kind, shared)?
+            if text.len() == 0 { continue }
+            if text.len() + 3 > budget { fail DocFault { why: "oversized" } }
+            budget -= text.len() + 3
+            if row.len() > 0 { row.push_bytes(b" | ") }
+            row.push_str(text)
+        } else if name.eq(b"row") && row.len() > 0 {
+            doc_passage(mut f, owner, std.text.from_utf8_lossy(row.view_of()))?
+        }
+    }
+}
+
+fn doc_cell_value(raw: [u8], kind: str, shared: [str]) -> str fails { DocFault } {
+    let text = doc_clean(raw)
+    if text.len() == 0 { return text }
+    if kind == "b" { return if text == "1" { "TRUE" } else { "FALSE" } }
+    if kind != "s" { return text }
+    let index = std.num.parse_u64(text) catch {
+        Malformed { .. } => fail DocFault { why: "damaged shared string index" }
+        std.Overflow { .. } => fail DocFault { why: "damaged shared string index" }
+    }
+    if index >= shared.len() { fail DocFault { why: "missing shared string" } }
+    shared[index].clone()
+}

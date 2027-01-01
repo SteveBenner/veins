@@ -1,0 +1,275 @@
+namespace veins
+
+const LI_USAGE: str = "links [FOLDER or FILE] [--files | --groups] [--limit N]"
+
+@derive(Copy)
+struct LiLink {
+    from: u32
+    to: u32
+    calls: u64 = 0
+    imports: u64 = 0
+    proven: bool = false
+}
+
+struct LiFound {
+    files: Vec<u32>
+    paths: Vec<str>
+    links: Vec<LiLink>
+    calls: u64
+    imports: u64
+}
+
+fn li_paths(g: Graph, lead: str) -> LiFound {
+    let out = LiFound { files: [], paths: Vec.with_capacity(file_count(g).to_u64()), links: [], calls: 0, imports: 0 }
+    for i in 0..file_count(g) {
+        let (layer, raw) = store_place_file(g, i)
+        let path = store_str(g, layer, STORE_FILES, raw.to_u64(), 0)
+        if path.starts_with(lead) {
+            out.files.push(i)
+            out.paths.push(move path)
+        } else {
+            out.paths.push("")
+        }
+    }
+    out
+}
+
+fn li_find(g: Graph, lead: str) -> LiFound {
+    let out = li_paths(g, lead)
+    li_walk(g, mut out, [])
+    out
+}
+
+fn li_walk(g: Graph, mut out: LiFound, reuse: [u8]) {
+    for from in out.files.slice(0, out.files.len()) {
+        if reuse.len() > 0 && reuse[from] == 1 { continue }
+        let f = file_row(g, from)
+        let slots: Map<u32, u64> = Map.new()
+        for id in f.first_symbol..f.first_symbol + f.symbol_count {
+            for e in edges_from(g, id) {
+                if e.certainty == .Ambiguous || e.target == NONE || !(e.kind is .Call | .Construct | .Import) { continue }
+                let to = symbol_file(g, e.target)
+                if to == from || to.to_u64() >= out.paths.len() || out.paths[to].len() == 0 { continue }
+                let at = slots.get_cloned(to) ?? out.links.len()
+                if at == out.links.len() {
+                    slots.insert(to, at)
+                    out.links.push(LiLink { from, to })
+                }
+                if e.certainty == .Proven { out.links[at].proven = true }
+                if e.kind == .Import {
+                    out.links[at].imports += 1
+                    out.imports += 1
+                } else {
+                    out.links[at].calls += 1
+                    out.calls += 1
+                }
+            }
+        }
+    }
+    let paths = out.paths.clone()
+    out.links.sort_by { x, y =>
+        if x.calls + x.imports != y.calls + y.imports {
+            (y.calls + y.imports).cmp(x.calls + x.imports)
+        } else if x.from != y.from {
+            paths[x.from].cmp(paths[y.from])
+        } else {
+            paths[x.to].cmp(paths[y.to])
+        }
+    }
+}
+
+fn li_cached(s: Session, path: str, overlay: u64, files: u32) -> Option<Vec<LiLink>> needs { std.sys.Stdio, std.sys.Fs } {
+    let g = s.graph
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    let bytes = map.view_of()
+    let result: Option<Vec<LiLink>> = .None
+    if bytes.len() >= 48 && bytes.len() <= 67108864 {
+        let count = std.bytes.load_u64_le(bytes, 24)
+        if std.bytes.load_u64_le(bytes, 0) == 0x314b4e494c564c && std.bytes.load_u64_le(bytes, 8) == graph_id(g) && std.bytes.load_u64_le(bytes, 16) == overlay && count <= (67108864 - 48) / 32 && bytes.len() == 48 + count * 32 && std.bytes.load_u64_le(bytes, 32) == std.hash.xxh64(bytes[48..], 0) && std.bytes.load_u64_le(bytes, 40) == files.to_u64() {
+            let rows: Vec<LiLink> = []
+            let valid = for i in 0..count {
+                let at = 48 + i * 32
+                let from = std.bytes.load_u32_le(bytes, at)
+                let to = std.bytes.load_u32_le(bytes, at + 4)
+                let calls = std.bytes.load_u64_le(bytes, at + 8)
+                let imports = std.bytes.load_u64_le(bytes, at + 16)
+                let proven = std.bytes.load_u64_le(bytes, at + 24)
+                if from >= files || to >= files || from == to || proven > 1 || calls > 0xffff_ffff || imports > 0xffff_ffff || calls + imports == 0 { break false }
+                rows.push(LiLink { from, to, calls, imports, proven: proven == 1 })
+            } else { true }
+            if valid { result = .Some(move rows) }
+        }
+    }
+    store_unmap(move map)
+    result
+}
+
+fn li_publish(s: Session, path: str, rows: [LiLink]) needs { std.sys.Fs } {
+    let g = s.graph
+    if rows.len() > (67108864 - 48) / 32 { return }
+    let body = std.bytes.Bytes.with_capacity(rows.len() * 32)
+    for l in rows {
+        body.push_u32_le(l.from)
+        body.push_u32_le(l.to)
+        body.push_u64_le(l.calls)
+        body.push_u64_le(l.imports)
+        body.push_u64_le(if l.proven { 1 } else { 0 })
+    }
+    let out = std.bytes.Bytes.with_capacity(48 + body.len())
+    out.push_u64_le(0x314b4e494c564c)
+    out.push_u64_le(graph_id(g))
+    out.push_u64_le(overlay_id(g))
+    out.push_u64_le(rows.len())
+    out.push_u64_le(std.hash.xxh64(body.view_of(), 0))
+    out.push_u64_le(file_count(g).to_u64())
+    out.push_bytes(body.view_of())
+    let _ = stored(path, out.view_of())
+}
+
+fn li_find_cached(s: Session, lead: str, root: str) -> LiFound needs { std.sys.Stdio, std.sys.Fs } {
+    let g = s.graph
+    if root.len() == 0 { return li_find(g, lead) }
+    let base = "${graph_path(root, s.checkout)}.links"
+    let path = if graph_is_layered(g) { "$base.over" } else { base.clone() }
+    let .Some(rows) = li_cached(s, path, overlay_id(g), file_count(g)) else {
+        let full = if graph_is_layered(g) && li_cached(s, base, 0, store_rows(g, 0, STORE_FILES).to_u32()) is .Some(older) {
+            li_revise(g, older)
+        } else { li_find(g, "") }
+        li_publish(s, path, full.links)
+        if lead.len() == 0 { return full }
+        return li_scope(g, lead, full.links)
+    }
+    li_scope(g, lead, rows)
+}
+
+fn li_revise(g: Graph, base: [LiLink]) -> LiFound {
+    let out = li_paths(g, "")
+    let reuse: Vec<u8> = Vec.filled(file_count(g).to_u64(), 0)
+    for p in g.spans {
+        if p.layer != 0 { continue }
+        for i in p.file..p.file + p.count { reuse[i] = 1 }
+    }
+    for row in base {
+        let from = store_lift_file(g, 0, row.from)
+        if from == NONE { continue }
+        let to = store_lift_file(g, 0, row.to)
+        if to == NONE { reuse[from] = 0; continue }
+        out.links.push(LiLink { from, to, ..row })
+    }
+    let keep = [r for r in out.links if reuse[r.from] == 1]
+    out.links = move keep
+    for r in out.links {
+        out.calls += r.calls
+        out.imports += r.imports
+    }
+    li_walk(g, mut out, reuse)
+    out
+}
+
+fn li_scope(g: Graph, lead: str, rows: [LiLink]) -> LiFound {
+    let out = li_paths(g, lead)
+    for l in rows {
+        if out.paths[l.from].len() == 0 || out.paths[l.to].len() == 0 { continue }
+        out.calls += l.calls
+        out.imports += l.imports
+        out.links.push(l)
+    }
+    out
+}
+
+fn li_kinds(l: LiLink) -> str {
+    let mark = if l.proven { "" } else { certainty_note(.Inferred, 1) }
+    if l.imports == 0 { return "${lk_count(l.calls, "call")}$mark" }
+    if l.calls == 0 { return "${lk_count(l.imports, "import")}$mark" }
+    "${lk_count(l.calls, "call")}, ${lk_count(l.imports, "import")}$mark"
+}
+
+fn li_hub(found: LiFound) -> u32 {
+    let into: Map<u32, u64> = Map.new()
+    let best = NONE
+    let most: u64 = 0
+    for l in found.links {
+        let n = (into.get_cloned(l.to) ?? 0) + l.calls + l.imports
+        into.insert(l.to, n)
+        if n > most {
+            most = n
+            best = l.to
+        }
+    }
+    best
+}
+
+fn li_answer(s: Session, folder: str, files: bool, limit: u64, root: str) -> Answer needs { std.sys.Stdio, std.sys.Fs } {
+    let g = s.graph
+    let lead = if folder.len() == 0 { "" } else { "$folder/" }
+    let found = li_find_cached(s, lead, root)
+    let a = answer_new()
+    a.lines.push("${if folder.len() == 0 { s.checkout.name.clone() } else { lead }} ${lk_count(found.files.len(), "file")}, ${lk_count(found.links.len(), "link")}")
+    if files {
+        a.lines.push("files ${found.files.len()}")
+        let shown = std.num.min(found.files.len(), limit)
+        for k in 0..shown {
+            let i = found.files[k]
+            a.lines.push("  ${found.paths[i]} ${lk_file_size(file_row(g, i))}")
+        }
+        if found.files.len() > shown { a.lines.push("  ${found.files.len() - shown} more, use --limit ${found.files.len()}") }
+    }
+    a.lines.push("links ${found.links.len()}, ${lk_count(found.calls, "call")}, ${lk_count(found.imports, "import")}")
+    let shown = std.num.min(found.links.len(), limit)
+    for i in 0..shown {
+        let l = found.links[i]
+        a.lines.push("  ${found.paths[l.from]} -> ${found.paths[l.to]} ${li_kinds(l)}")
+    }
+    if found.links.len() > shown { a.lines.push("  ${found.links.len() - shown} more, use --limit ${found.links.len()}") }
+    let odd = [i for i in files_unread(g) if found.paths[i].len() > 0]
+    put_unread(mut a, g, odd)
+    let hub = li_hub(found)
+    if hub != NONE { a.next = "veins outline ${shell_word(found.paths[hub])}" }
+    a
+}
+
+fn li_side(found: LiFound, file: u32, inward: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in found.links {
+        let here = if inward { l.to } else { l.from }
+        let there = if inward { l.from } else { l.to }
+        if here == file { out.push("  ${found.paths[there]} ${li_kinds(l)}") }
+    }
+    out
+}
+
+fn li_file(s: Session, file: u32, limit: u64, root: str) -> Answer needs { std.sys.Stdio, std.sys.Fs } {
+    let found = li_find_cached(s, "", root)
+    let path = found.paths[file].clone()
+    let users = li_side(found, file, true)
+    let used = li_side(found, file, false)
+    let a = answer_new()
+    a.lines.push("$path is linked from ${lk_count(users.len(), "file")} and links to ${used.len()}")
+    a.lines.push("calls or imports it, ${users.len()}")
+    put_cut(mut a, users, limit)
+    a.lines.push("it calls or imports, ${used.len()}")
+    put_cut(mut a, used, limit)
+    if users.len() + used.len() == 0 { a.status = 1 }
+    put_unread(mut a, s.graph, [file])
+    a.next = "veins outline ${shell_word(path)}"
+    a
+}
+
+pub fn cmd_links(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let a = read_args(args, ["files", "groups"], ["limit"])
+    if a.wrong.len() > 0 || a.words.len() > 1 || (has_switch(a, "files") && has_switch(a, "groups")) { return usage(LI_USAGE) }
+    let c = find_checkout(start)?
+    let root = store_root() ?? ""
+    let s = open_session(c)?
+    let ids: Vec<u32> = if a.words.len() == 0 { [] } else { lk_files(s, a.words[0], start) }
+    let folder = if a.words.len() == 0 { Option<str>.Some("") } else { lk_folder(s, a.words[0], start) }
+    let out = if folder is .Some(path) {
+        if has_switch(a, "groups") { gr_answer(s, path, list_limit(a), root) } else { li_answer(s, path, has_switch(a, "files"), list_limit(a), root) }
+    } else if ids.len() == 1 {
+        li_file(s, ids[0], list_limit(a), root)
+    } else {
+        nothing("no folder or single file ${a.words[0]} in ${s.checkout.name}, ${file_count(s.graph)} files searched")
+    }
+    close_session(move s)
+    out
+}

@@ -1,0 +1,442 @@
+namespace veins
+
+const CO_POINTER_BYTES: u64 = 65536
+const CO_CONFIG_BYTES: u64 = 4194304
+
+pub struct Change {
+    path: str
+    before: str
+    after: str
+}
+
+pub struct Commit {
+    oid: str
+    at: i64
+    paths: Vec<str>
+}
+
+struct CoStore {
+    repo: git.Repo
+    store: git.object.Store
+}
+
+struct CoPair {
+    base: Option<git.Oid>
+    head: Option<git.Oid>
+    main: Option<git.Oid>
+}
+
+fn co_io(kind: std.sys.IoKind) -> Refusal {
+    match kind {
+        .NotFound | .NotDir => .NotFound
+        _ => .NotReadable
+    }
+}
+
+fn co_git(e: git.Error) -> Refusal {
+    match e {
+        .ObjectNotFound | .RefNotFound | .PathNotFound => .NotFound
+        .ObjectTooLarge { .. } => .TooLarge
+        _ => .BadGit
+    }
+}
+
+fn co_repo(c: Checkout) -> git.Repo {
+    git.Repo { root: c.root.clone(), git_dir: c.git_dir.clone(), common_dir: c.common_dir.clone(), prefix: "" }
+}
+
+fn co_format(repo: git.Repo) -> git.ObjectFormat needs { std.sys.Fs } fails { Refusal } {
+    try { repo.object_format()? } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        git.Error.UnsupportedFormat => .Sha1
+        e => fail co_git(e)
+    }
+}
+
+fn co_open(start: str) -> Option<git.Repo> needs { std.sys.Fs } fails { Refusal } {
+    try { .Some(git.discover(start)?) } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        git.Error.NotARepo => .None
+        e => fail co_git(e)
+    }
+}
+
+fn co_config(path: str, section: str, key: str) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
+    let raw = std.sys.Fs.read_regular_bounded(path, CO_CONFIG_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+    }
+    let text = raw.to_str() catch { std.Malformed { .. } => fail .BadGit }
+    let out: Vec<str> = []
+    let inside = false
+    for line in std.text.lines_views(text) {
+        let rest = line.trim()
+        if rest.starts_with("[") {
+            let end = std.bytes.find_byte(rest, 0, rest.len(), ']')
+            let name = std.text.ascii_lower_str(rest[1..end].clone())
+            inside = name == section || name.starts_with("$section \"") || name.starts_with("$section.")
+            if end == rest.len() { continue }
+            rest = rest[end + 1..].trim()
+        }
+        if !inside { continue }
+        let cut = std.bytes.find_byte(rest, 0, rest.len(), '=')
+        if cut == rest.len() || std.text.ascii_lower_str(rest[0..cut].trim()) != key { continue }
+        out.push(co_config_value(rest[cut + 1..].trim()))
+    }
+    out
+}
+
+fn co_config_value(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b == '"' {
+            quoted = !quoted
+        } else if b == '\\' && i < text.len() {
+            out.push_byte(text.byte(i))
+            i += 1
+        } else if !quoted && (b == '#' || b == ';') {
+            break
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out).trim()
+}
+
+fn co_main_root(repo: git.Repo) -> str needs { std.sys.Fs } fails { Refusal } {
+    if repo.git_dir == repo.common_dir { return repo.root.clone() }
+    let config = std.path.join(repo.common_dir, "config")
+    let set = co_config(config, "core", "worktree")?
+    if set.len() > 0 {
+        return std.path.normalize(std.path.join(repo.common_dir, set[set.len() - 1]))
+    }
+    if repo.common_dir.ends_with("/.git") { return std.path.parent(repo.common_dir) ?? "" }
+    ""
+}
+
+fn co_last_part(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+fn co_repo_name(repo: git.Repo) -> str needs { std.sys.Fs } fails { Refusal } {
+    let main = co_main_root(repo)?
+    if main.len() > 0 { return co_last_part(main) }
+    let last = co_last_part(repo.common_dir)
+    if last.len() > 4 && last.ends_with(".git") { return last[0..last.len() - 4].clone() }
+    if last.starts_with(".") { return co_last_part(std.path.parent(repo.common_dir) ?? last) }
+    last
+}
+
+fn co_head(repo: git.Repo) -> (str, str) needs { std.sys.Fs } fails { Refusal } {
+    let format = co_format(repo)?
+    try {
+        let head = git.refs.read_ref_fmt(repo, format, "HEAD")?
+        let branch = match head.target {
+            .Symbolic { target } => std.text.strip_prefix(target, "refs/heads/") ?? ""
+            .Direct { .. } => ""
+        }
+        let oid = match git.refs.resolve_head_fmt(repo, format)? {
+            .Some(o) => o.to_hex()
+            .None => ""
+        }
+        (branch, oid)
+    } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        e => fail co_git(e)
+    }
+}
+
+fn co_describe(repo: git.Repo) -> Checkout needs { std.sys.Fs } fails { Refusal } {
+    let (branch, head) = co_head(repo)?
+    Checkout {
+        name: co_repo_name(repo)?
+        root: repo.root.clone()
+        git_dir: repo.git_dir.clone()
+        common_dir: repo.common_dir.clone()
+        branch: branch
+        head: head
+    }
+}
+
+pub fn find_checkout(start: str) -> Checkout needs { std.sys.Fs } fails { Refusal } {
+    let from = std.path.resolve(start) catch { std.sys.IoError { kind, .. } => fail co_io(kind) }
+    let st = std.sys.Fs.stat(from) catch { std.sys.IoError { kind, .. } => fail co_io(kind) }
+    if !(st.kind is .Dir) { from = std.path.parent(from) ?? from }
+    if co_open(from)? is .Some(repo) { return co_describe(repo)? }
+    Checkout {
+        name: co_last_part(from)
+        root: from
+        git_dir: ""
+        common_dir: ""
+        branch: ""
+        head: ""
+    }
+}
+
+fn co_checkout_at(root: str) -> Option<Checkout> needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat(std.path.join(root, ".git")) catch { std.sys.IoError { .. } => return .None }
+    try {
+        let real = std.path.resolve(root)?
+        let .Some(repo) = co_open(real)? else { return .None }
+        if repo.root != real { return .None }
+        .Some(co_describe(repo)?)
+    } catch {
+        Refusal.NotFound | Refusal.Corrupt | Refusal.WrongVersion | Refusal.NotReadable | Refusal.NotWritable
+            | Refusal.BadGit | Refusal.TooLarge => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn co_linked_root(admin: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(std.path.join(admin, "gitdir"), CO_POINTER_BYTES) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let text = raw.to_str() catch { std.Malformed { .. } => return "" }
+    let line = text.trim()
+    if line.len() == 0 { return "" }
+    std.path.parent(std.path.normalize(std.path.join(admin, line))) ?? ""
+}
+
+pub fn worktrees(c: Checkout) -> Vec<Checkout> needs { std.sys.Fs } {
+    if c.git_dir.len() == 0 { return [c.clone()] }
+    let out: Vec<Checkout> = []
+    let main = (try co_main_root(co_repo(c))).ok() ?? ""
+    if main.len() > 0 && main != c.root {
+        if co_checkout_at(main) is .Some(m) && m.common_dir == c.common_dir { out.push(m) }
+    }
+    if main == c.root { out.push(c.clone()) }
+    let admins = std.path.join(c.common_dir, "worktrees")
+    let entries = std.sys.Fs.list(admins) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let root = co_linked_root(std.path.join(admins, e.name))
+        if root.len() == 0 { continue }
+        if root == c.root {
+            out.push(c.clone())
+            continue
+        }
+        if co_checkout_at(root) is .Some(w) && w.common_dir == c.common_dir { out.push(w) }
+    }
+    let present = false
+    for w in out { if w.root == c.root { present = true } }
+    if !present { out.push(c.clone()) }
+    out
+}
+
+fn co_inside(path: str) -> bool {
+    if path.len() == 0 || path.byte(0) == '/' { return false }
+    for part in std.text.split_views(path, "/") {
+        if part == ".." || part == "." || part == "" || part == ".git" { return false }
+    }
+    std.bytes.find_byte(path, 0, path.len(), 0) == path.len()
+}
+
+fn co_submodules(root: str) -> Vec<Checkout> needs { std.sys.Fs } {
+    let out: Vec<Checkout> = []
+    let paths = (try co_config(std.path.join(root, ".gitmodules"), "submodule", "path")).ok() ?? []
+    for p in paths {
+        if !co_inside(p) { continue }
+        if co_checkout_at(std.path.join(root, p)) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+fn co_family(c: Checkout, main: str) -> Vec<Checkout> needs { std.sys.Fs } {
+    let up = std.path.parent(main) catch { std.NotFound { .. } => return [] }
+    let .Some(repo) = (try co_open(up)).ok() ?? .None else { return [] }
+    let .Some(top) = co_checkout_at(repo.root) else { return [] }
+    let mine = false
+    let out: Vec<Checkout> = [top]
+    for s in move co_submodules(repo.root) {
+        if s.common_dir == c.common_dir {
+            mine = true
+            out.push(c.clone())
+        } else {
+            out.push(s)
+        }
+    }
+    if mine { out } else { [] }
+}
+
+pub fn workspace(c: Checkout) -> Vec<Checkout> needs { std.sys.Fs } {
+    if c.git_dir.len() == 0 { return [c.clone()] }
+    let found = (try co_main_root(co_repo(c))).ok() ?? ""
+    let main = if found.len() > 0 { found } else { c.root.clone() }
+    let family = co_family(c, main)
+    if family.len() > 0 { return family }
+    let out: Vec<Checkout> = [c.clone()]
+    let own = co_submodules(c.root)
+    if own.len() > 0 {
+        for s in own { out.push(s.clone()) }
+        return out
+    }
+    let up = std.path.parent(main) catch { std.NotFound { .. } => return out }
+    let entries = std.sys.Fs.list(up) catch { std.sys.IoError { .. } => return out }
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(c.common_dir.clone())
+    let linked: Vec<Checkout> = []
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let .Some(s) = co_checkout_at(std.path.join(up, e.name)) else { continue }
+        if s.git_dir != s.common_dir {
+            linked.push(s)
+        } else if seen.insert(s.common_dir.clone()) {
+            out.push(s)
+        }
+    }
+    for s in linked {
+        if seen.insert(s.common_dir.clone()) { out.push(s.clone()) }
+    }
+    out
+}
+
+fn co_store(c: Checkout) -> CoStore needs { std.sys.Fs } fails { Refusal } {
+    if c.git_dir.len() == 0 { fail .BadGit }
+    let repo = co_repo(c)
+    let store = try { git.object.Store.open(repo)? } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        e => fail co_git(e)
+    }
+    CoStore { repo: repo, store: store }
+}
+
+pub fn read_blob(c: Checkout, oid: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    let s = co_store(c)?
+    try { s.store.read_blob(git.Oid.parse(oid)?)? } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        e => fail co_git(e)
+    }
+}
+
+fn co_branch_tip(repo: git.Repo, format: git.ObjectFormat, branch: str) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try { .Some(git.refs.resolve_ref_fmt(repo, format, "refs/heads/$branch")?) } catch {
+        git.Error.RefNotFound => .None
+        _ => ?
+    }
+}
+
+fn co_main_tip(s: CoStore) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let format = s.store.format
+    for name in ["main", "master"] {
+        if co_branch_tip(s.repo, format, name)? is .Some(o) { return .Some(o) }
+    }
+    let top = git.Repo { root: "", git_dir: s.repo.common_dir.clone(), common_dir: s.repo.common_dir.clone(), prefix: "" }
+    git.refs.resolve_head_fmt(top, format)?
+}
+
+fn co_tree(mut s: CoStore, commit: git.Oid) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    s.store.read_commit(commit)?.tree
+}
+
+fn co_fork_point(mut s: CoStore) -> CoPair needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let head = git.refs.resolve_head_fmt(s.repo, s.store.format)?
+    let main = co_main_tip(s)?
+    let pair = CoPair { base: .None, head: head, main: main }
+    let .Some(h) = head else { return pair }
+    let .Some(m) = main else { return pair }
+    pair.base = git.rev.merge_base(mut s.store, h, m)?
+    if pair.base is .None { fail git.Error.RefNotFound }
+    pair
+}
+
+fn co_side(oid: Option<git.Oid>, mode: u32) -> str {
+    if (mode & 0xF000) == git.index.MODE_GITLINK { return "" }
+    match oid {
+        .Some(o) => o.to_hex()
+        .None => ""
+    }
+}
+
+fn co_changes(mut s: CoStore, from: git.Oid, to: git.Oid) -> Vec<Change> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if from == to { return [] }
+    let a = co_tree(mut s, from)?
+    let b = co_tree(mut s, to)?
+    let out: Vec<Change> = []
+    for d in git.diff.diff_trees(mut s.store, .Some(a), .Some(b), git.diff.TreeDiffOptions.default())? {
+        let before = co_side(d.old_oid, d.old_mode)
+        let after = co_side(d.new_oid, d.new_mode)
+        if before.len() == 0 && after.len() == 0 { continue }
+        out.push(Change { path: d.path.clone(), before: before, after: after })
+    }
+    out
+}
+
+fn co_since(c: Checkout, on_main: bool) -> Vec<Change> needs { std.sys.Fs } fails { Refusal } {
+    let s = co_store(c)?
+    try {
+        let pair = co_fork_point(mut s)?
+        let .Some(base) = pair.base else { return [] }
+        let tip = if on_main { pair.main } else { pair.head }
+        let .Some(to) = tip else { return [] }
+        co_changes(mut s, base, to)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        e => fail co_git(e)
+    }
+}
+
+pub fn changes_since_main(c: Checkout) -> Vec<Change> needs { std.sys.Fs } fails { Refusal } { co_since(c, false)? }
+
+pub fn changes_on_main(c: Checkout) -> Vec<Change> needs { std.sys.Fs } fails { Refusal } { co_since(c, true)? }
+
+pub fn head_blobs(c: Checkout) -> Map<str, str> needs { std.sys.Fs } fails { Refusal } {
+    let s = co_store(c)?
+    let out: Map<str, str> = Map.new()
+    try {
+        let .Some(head) = git.refs.resolve_head_fmt(s.repo, s.store.format)? else { return out }
+        let tree = co_tree(mut s, head)?
+        for d in git.diff.diff_trees(mut s.store, .None, .Some(tree), git.diff.TreeDiffOptions.default())? {
+            let oid = co_side(d.new_oid, d.new_mode)
+            if oid.len() > 0 { out.insert(d.path.clone(), oid) }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        e => fail co_git(e)
+    }
+    out
+}
+
+fn co_commits(mut s: CoStore, head: git.Oid, limit: u64) -> Vec<git.rev.Entry> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let ask = if limit > 100000 { 0 } else { limit + limit / 2 + 16 }
+    loop {
+        let w = git.rev.Walk.new(git.rev.WalkOptions { max_count: ask })
+        w.push(head)
+        let all = w.walk(mut s.store)?
+        let plain: u64 = 0
+        for e in all { if e.commit.parents.len() < 2 { plain += 1 } }
+        if ask == 0 || plain >= limit || all.len() < ask { return all }
+        ask = if ask > 100000 { 0 } else { ask * 4 }
+    }
+}
+
+pub fn history(c: Checkout, limit: u64) -> Vec<Commit> needs { std.sys.Fs } fails { Refusal } {
+    let out: Vec<Commit> = []
+    if limit == 0 { return out }
+    let s = co_store(c)?
+    try {
+        let .Some(head) = git.refs.resolve_head_fmt(s.repo, s.store.format)? else { return out }
+        for e in co_commits(mut s, head, limit)? {
+            if out.len() >= limit { break }
+            if e.commit.parents.len() > 1 { continue }
+            let before: Option<git.Oid> = .None
+            if e.commit.parents.len() == 1 && !s.store.is_shallow(e.oid) {
+                before = .Some(co_tree(mut s, e.commit.parents[0])?)
+            }
+            let paths: Vec<str> = []
+            for d in git.diff.diff_trees(mut s.store, before, .Some(e.commit.tree), git.diff.TreeDiffOptions.default())? {
+                paths.push(d.path.clone())
+            }
+            out.push(Commit {
+                oid: e.oid.to_hex()
+                at: e.commit.committer.timestamp
+                paths: paths
+            })
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail co_io(kind)
+        e => fail co_git(e)
+    }
+    out
+}

@@ -1,0 +1,1323 @@
+namespace veins
+
+const STORE_GRAPH_MAGIC: u32 = 1380404822
+const STORE_SECTIONS: u64 = 34
+const STORE_PLAIN: u64 = 16
+const STORE_SWEPT_AT: u64 = 568
+const STORE_GRAPH_HEADER: u64 = 576
+
+const STORE_FILES: u64 = 0
+const STORE_FILE_ORDER: u64 = 1
+const STORE_SYMBOLS: u64 = 2
+const STORE_SYMBOL_ORDER: u64 = 3
+const STORE_EDGES: u64 = 4
+const STORE_EDGE_STARTS: u64 = 5
+const STORE_INTO: u64 = 6
+const STORE_INTO_STARTS: u64 = 7
+const STORE_LOOSE: u64 = 8
+const STORE_LOOSE_STARTS: u64 = 9
+const STORE_LOOSE_ORDER: u64 = 10
+const STORE_ACTION_ROWS: u64 = 11
+const STORE_PASSAGES: u64 = 12
+const STORE_TEXT_STARTS: u64 = 13
+const STORE_TEXT: u64 = 14
+const STORE_ROOT: u64 = 15
+const STORE_CANON: u64 = 16
+const STORE_HOLDER: u64 = 17
+const STORE_IMPORTS: u64 = 18
+const STORE_KIN: u64 = 19
+const STORE_OPEN: u64 = 20
+const STORE_REACH: u64 = 21
+const STORE_AWAY: u64 = 22
+const STORE_BOUND: u64 = 23
+const STORE_ODD: u64 = 24
+const STORE_TAGS: u64 = 25
+const STORE_VOCAB: u64 = 26
+const STORE_STEMS: u64 = 27
+const STORE_READ_KEYS: u64 = 28
+const STORE_READ_STARTS: u64 = 29
+const STORE_READERS: u64 = 30
+const STORE_UNITS: u64 = 31
+const STORE_REFINED: u64 = 32
+const STORE_INFO: u64 = 33
+
+const STORE_ROW_SIZES: [u64; 34] = [
+    60, 4, 60, 4, 16, 4, 4, 4, 24, 4, 4, 20, 12, 8, 1, 1,
+    8, 8, 16, 16, 8, 8, 12, 8, 8, 8, 8, 8, 4, 4, 1, 8, 4, 4,
+]
+const STORE_WORDED: [u64; 34] = [
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+    9, 9, 1, 9, 9, 1, 9, 9, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9,
+]
+
+pub linear struct Graph {
+    priv map: std.ReadMap
+    priv over: std.ReadMap
+    priv starts: Vec<u64>
+    priv counts: Vec<u64>
+    priv spans: Vec<StoreSpan>
+    priv low: Vec<StoreSpan>
+    priv high: Vec<StoreSpan>
+    priv sums: [u32; 4]
+    priv side: [u64; 4]
+}
+
+@derive(Copy)
+struct StoreSpan {
+    layer: u32
+    count: u32
+    file: u32
+    raw_file: u32
+    symbol: u32
+    raw_symbol: u32
+    symbols: u32
+    edge: u32
+    raw_edge: u32
+    edges: u32
+    loose: u32
+    raw_loose: u32
+    looses: u32
+    action: u32
+    raw_action: u32
+    actions: u32
+}
+
+struct StoreExtras {
+    words: Vec<str>
+    tables: Vec<Vec<u32>>
+    readers: Vec<u8>
+    flags: Vec<u8>
+    opened: Vec<bool>
+    files: Vec<u8>
+}
+
+struct StoreTexts {
+    slab: std.bytes.Bytes
+    starts: Vec<u64>
+    hashes: Vec<u64>
+    slots: Vec<u32>
+    uses: Vec<u32>
+}
+
+@derive(Copy)
+struct StoreHead {
+    head: u64
+    id: u32
+}
+
+struct StoreSpread {
+    starts: Vec<u32>
+    order: Vec<u32>
+}
+
+struct StoreOut {
+    bytes: std.bytes.Bytes
+    uses: Vec<u32>
+    used: u64
+}
+
+priv fn store_texts_new(uses: u64) -> StoreTexts {
+    let slots: u64 = 1024
+    while slots < uses * 2 { slots = slots * 2 }
+    let t = StoreTexts {
+        slab: std.bytes.Bytes.with_capacity(uses * 16)
+        starts: [0]
+        hashes: []
+        slots: Vec.filled(slots, 0)
+        uses: Vec.with_capacity(uses)
+    }
+    let _ = store_intern(mut t, "")
+    t
+}
+
+priv fn store_intern(mut t: StoreTexts, s: [u8]) -> u32 {
+    let h = std.hash.xxh64(s, 0)
+    let mask = t.slots.len() - 1
+    let slot = h & mask
+    while t.slots[slot] != 0 {
+        let id = t.slots[slot] - 1
+        let i = id.to_u64()
+        if t.hashes[i] == h && std.bytes.eq(t.slab.view_of()[t.starts[i]..t.starts[i + 1]], s) { return id }
+        slot = (slot + 1) & mask
+    }
+    let id = t.hashes.len().to_u32()
+    t.slots[slot] = id + 1
+    t.hashes.push(h)
+    t.slab.push_bytes(s)
+    t.starts.push(t.slab.len())
+    id
+}
+
+priv fn store_use(mut t: StoreTexts, s: str) {
+    let id = store_intern(mut t, s)
+    t.uses.push(id)
+}
+
+priv fn store_head(slab: [u8], from: u64, to: u64) -> u64 {
+    if to - from >= 8 { return std.bytes.load_u64_be(slab, from) }
+    let x: u64 = 0
+    for i in from..to { x = (x << 8) | slab[i].to_u64() }
+    for _ in to - from..8 { x = x << 8 }
+    x
+}
+
+priv fn store_sorted(t: StoreTexts) -> Vec<u32> {
+    let slab = t.slab.view_of()
+    let starts = t.starts.view_of()
+    let heads: Vec<StoreHead> = Vec.with_capacity(t.hashes.len())
+    for i in 0..t.hashes.len() {
+        heads.push(StoreHead { head: store_head(slab, starts[i], starts[i + 1]), id: i.to_u32() })
+    }
+    heads.sort_unstable_by { a, b =>
+        if a.head != b.head {
+            a.head.cmp(b.head)
+        } else {
+            let x = a.id.to_u64()
+            let y = b.id.to_u64()
+            std.bytes.cmp(slab[starts[x]..starts[x + 1]], slab[starts[y]..starts[y + 1]])
+        }
+    }
+    [h.id for h in heads]
+}
+
+priv fn store_spread(keys: [u32], n: u64) -> StoreSpread {
+    let starts: Vec<u32> = Vec.filled(n + 2, 0)
+    for k in keys { starts[std.num.min(k.to_u64(), n) + 1] += 1 }
+    for i in 1..n + 2 { starts[i] += starts[i - 1] }
+    let next = starts.clone()
+    let order: Vec<u32> = Vec.filled(keys.len(), 0)
+    for i in 0..keys.len() {
+        let k = std.num.min(keys[i].to_u64(), n)
+        order[next[k].to_u64()] = i.to_u32()
+        next[k] += 1
+    }
+    StoreSpread { starts, order }
+}
+
+priv fn store_begin(mut o: StoreOut, section: u64, count: u64) {
+    o.bytes.put_u64_le(24 + section * 16, o.bytes.len())
+    o.bytes.put_u64_le(32 + section * 16, count)
+}
+
+priv fn store_list(mut o: StoreOut, section: u64, list: [u32]) {
+    store_begin(mut o, section, list.len())
+    for x in list { o.bytes.push_u32_le(x) }
+}
+
+priv fn store_next(mut o: StoreOut) -> u32 {
+    let id = o.uses[o.used]
+    o.used += 1
+    id
+}
+
+priv fn store_next_out(mut o: StoreOut) -> u32 {
+    let id = store_next(mut o)
+    o.bytes.push_u32_le(id)
+    id
+}
+
+priv fn store_order(mut keys: Vec<u64>, mut o: StoreOut, section: u64) {
+    keys.sort_u64()
+    store_begin(mut o, section, keys.len())
+    for k in keys { o.bytes.push_u32_le(k.to_u32()) }
+}
+
+priv fn store_no_extras() -> StoreExtras {
+    StoreExtras { words: [], tables: [[] for _ in STORE_PLAIN..STORE_SECTIONS], readers: [], flags: [], opened: [], files: [] }
+}
+
+priv fn store_text_uses(files: [SourceFile], facts: [Facts], linked: Linked, extras: StoreExtras) -> StoreTexts {
+    let uses = files.len() * 3 + linked.qualified.len() + linked.loose.len() * 2 + linked.actions.len() * 2 + extras.words.len()
+    for f in facts { uses += f.symbols.len() * 4 + f.passages.len() }
+    let t = store_texts_new(uses + 1)
+    for f in files {
+        store_use(mut t, f.path)
+        store_use(mut t, f.oid)
+        store_use(mut t, f.unreadable)
+    }
+    let id: u64 = 0
+    for i in 0..std.num.min(files.len(), facts.len()) {
+        for k in 0..facts[i].symbols.len() {
+            let s = facts[i].symbols[k]
+            store_use(mut t, if k == 0 { files[i].path } else { s.name })
+            store_use(mut t, if id < linked.qualified.len() { linked.qualified[id] } else { "" })
+            store_use(mut t, s.signature)
+            store_use(mut t, s.returns)
+            id += 1
+        }
+    }
+    for r in linked.loose {
+        store_use(mut t, r.name)
+        store_use(mut t, r.receiver)
+    }
+    for r in linked.actions {
+        store_use(mut t, r.name)
+        store_use(mut t, r.operand)
+    }
+    for i in 0..std.num.min(files.len(), facts.len()) {
+        for p in facts[i].passages { store_use(mut t, p.text) }
+    }
+    for word in extras.words { store_use(mut t, word) }
+    t
+}
+
+priv fn store_files_out(mut o: StoreOut, files: [SourceFile], facts: [Facts], extras: StoreExtras) {
+    let keys: Vec<u64> = Vec.with_capacity(files.len())
+    let first: u32 = 0
+    let passage: u32 = 0
+    store_begin(mut o, STORE_FILES, files.len())
+    for i in 0..files.len() {
+        let f = files[i]
+        let known = i < facts.len()
+        let symbols = if known { facts[i].symbols.len().to_u32() } else { 0 }
+        let passages = if known { facts[i].passages.len().to_u32() } else { 0 }
+        keys.push((store_next_out(mut o).to_u64() << 32) | i)
+        let _ = store_next_out(mut o)
+        let _ = store_next_out(mut o)
+        o.bytes.push_u64_le(f.size)
+        o.bytes.push_u64_le(f.mtime_ns.to_u64())
+        o.bytes.push_u64_le(f.inode)
+        o.bytes.push_u32_le(store_language_code(f.language) | (if i < extras.files.len() { extras.files[i] } else { 0 }.to_u32() << 8))
+        o.bytes.push_u32_le(f.lines)
+        o.bytes.push_u32_le(first)
+        o.bytes.push_u32_le(symbols)
+        o.bytes.push_u32_le(passage)
+        o.bytes.push_u32_le(passages)
+        first += symbols
+        passage += passages
+    }
+    store_order(mut keys, mut o, STORE_FILE_ORDER)
+}
+
+const STORE_PROPERTY_ARROW: u32 = 1 << 9
+const STORE_CALLBACK: u32 = 1 << 10
+
+priv fn store_symbol_flag(ids: [u32], mut next: u64, id: u32, flag: u32) -> u32 {
+    if next >= ids.len() || ids[next] != id { return 0 }
+    next += 1
+    flag
+}
+
+priv fn store_symbols_out(mut o: StoreOut, files: [SourceFile], facts: [Facts], extras: StoreExtras, total: u64) {
+    let keys: Vec<u64> = Vec.with_capacity(total)
+    let first: u32 = 0
+    store_begin(mut o, STORE_SYMBOLS, total)
+    for i in 0..std.num.min(files.len(), facts.len()) {
+        let count = facts[i].symbols.len().to_u32()
+        let next_arrow: u64 = 0
+        let next_callback: u64 = 0
+        for j in 0..facts[i].symbols.len() {
+            let s = facts[i].symbols[j]
+            let arrow = store_symbol_flag(facts[i].property_arrows, mut next_arrow, j.to_u32(), STORE_PROPERTY_ARROW)
+            let callback = store_symbol_flag(facts[i].callbacks, mut next_callback, j.to_u32(), STORE_CALLBACK)
+            let name = store_next_out(mut o)
+            let qualified = store_next_out(mut o)
+            let _ = store_next_out(mut o)
+            let _ = store_next_out(mut o)
+            let at = keys.len()
+            let bits = if at < extras.flags.len() { (extras.flags[at].to_u32() << 16) | (store_flag(extras.opened[at]) << 24) } else { 0 }
+            keys.push((if name == 0 { qualified } else { name }.to_u64() << 32) | at)
+            o.bytes.push_u32_le(store_symbol_kind_code(s.kind) | (store_flag(s.exported) << 8) | arrow | callback | bits)
+            o.bytes.push_u32_le(store_args(s.min_args, s.max_args))
+            o.bytes.push_u32_le(if s.owner < count { first + s.owner } else { NONE })
+            o.bytes.push_u32_le(i.to_u32())
+            o.bytes.push_u32_le(s.start_byte)
+            o.bytes.push_u32_le(s.end_byte)
+            o.bytes.push_u32_le(s.start_line)
+            o.bytes.push_u32_le(s.end_line)
+            o.bytes.push_u64_le(s.body_hash)
+            o.bytes.push_u32_le(s.body_tokens)
+        }
+        first += count
+    }
+    store_order(mut keys, mut o, STORE_SYMBOL_ORDER)
+}
+
+priv fn store_edges_out(mut o: StoreOut, edges: [Edge], symbols: u64) {
+    let out = store_spread([e.source for e in edges], symbols)
+    store_begin(mut o, STORE_EDGES, edges.len())
+    let targets: Vec<u32> = Vec.with_capacity(edges.len())
+    for i in out.order {
+        let e = edges[i.to_u64()]
+        let kinds = store_ref_kind_code(e.kind) | (store_action_code(e.action) << 4)
+        o.bytes.push_u32_le(e.source)
+        o.bytes.push_u32_le(e.target)
+        o.bytes.push_u32_le(e.line)
+        o.bytes.push_u32_le(kinds | (store_certainty_code(e.certainty) << 8) | (e.args.to_u32() << 16))
+        targets.push(e.target)
+    }
+    store_list(mut o, STORE_EDGE_STARTS, out.starts)
+    let into = store_spread(targets, symbols)
+    store_list(mut o, STORE_INTO, into.order)
+    store_list(mut o, STORE_INTO_STARTS, into.starts)
+}
+
+priv fn store_loose_out(mut o: StoreOut, loose: [LooseRef], symbols: u64) {
+    let out = store_spread([r.source for r in loose], symbols)
+    let from = o.used
+    let keys: Vec<u64> = Vec.with_capacity(loose.len())
+    store_begin(mut o, STORE_LOOSE, loose.len())
+    for i in out.order {
+        let r = loose[i.to_u64()]
+        let name = o.uses[from + i.to_u64() * 2]
+        let receiver = o.uses[from + i.to_u64() * 2 + 1]
+        keys.push((name.to_u64() << 32) | keys.len())
+        o.bytes.push_u32_le(name)
+        o.bytes.push_u32_le(receiver)
+        o.bytes.push_u32_le(r.source)
+        o.bytes.push_u32_le(r.line)
+        o.bytes.push_u32_le(store_ref_kind_code(r.kind) | (store_flag(r.certain) << 8) | (r.args.to_u32() << 16))
+        o.bytes.push_u32_le(r.container)
+    }
+    o.used = from + loose.len() * 2
+    store_list(mut o, STORE_LOOSE_STARTS, out.starts)
+    store_order(mut keys, mut o, STORE_LOOSE_ORDER)
+}
+
+priv fn store_actions_out(mut o: StoreOut, actions: [ActionRow]) {
+    store_begin(mut o, STORE_ACTION_ROWS, actions.len())
+    for r in actions {
+        let _ = store_next_out(mut o)
+        let _ = store_next_out(mut o)
+        o.bytes.push_u32_le(r.source)
+        o.bytes.push_u32_le(r.line)
+        o.bytes.push_u32_le(store_action_code(r.action))
+    }
+}
+
+priv fn store_passages_out(mut o: StoreOut, files: [SourceFile], facts: [Facts]) {
+    let total: u64 = 0
+    let known = std.num.min(files.len(), facts.len())
+    for i in 0..known { total += facts[i].passages.len() }
+    store_begin(mut o, STORE_PASSAGES, total)
+    let first: u32 = 0
+    for i in 0..known {
+        let count = facts[i].symbols.len().to_u32()
+        for p in facts[i].passages {
+            let _ = store_next_out(mut o)
+            o.bytes.push_u32_le(if p.symbol < count { first + p.symbol } else { NONE })
+            o.bytes.push_u32_le(p.line)
+        }
+        first += count
+    }
+}
+
+priv fn store_extras_out(mut o: StoreOut, extras: StoreExtras, files: [SourceFile]) {
+    let words = o.used
+    o.used += extras.words.len()
+    for section in STORE_PLAIN..STORE_SECTIONS {
+        if section == STORE_READERS {
+            store_begin(mut o, section, extras.readers.len())
+            o.bytes.push_bytes(extras.readers)
+            continue
+        }
+        let width = STORE_ROW_SIZES[section] / 4
+        let table = extras.tables[section - STORE_PLAIN].view_of()
+        if section == STORE_INFO {
+            let gaps = [i.to_u32() for i in 0..files.len() if files[i].unreadable.len() > 0]
+            store_begin(mut o, section, 3 + gaps.len())
+            o.bytes.push_u32_le(if table.len() == 0 { 0 } else { table[0] })
+            let start = o.bytes.len()
+            for id in gaps { o.bytes.push_u32_le(id) }
+            let sum = std.hash.xxh64(o.bytes.view_of()[start..], 0)
+            o.bytes.push_u64_le(sum)
+            continue
+        }
+        store_begin(mut o, section, table.len() / width)
+        if section == STORE_ODD || section == STORE_TAGS {
+            let keys: Vec<u64> = Vec.with_capacity(table.len() / 2)
+            for i in 0..table.len() / 2 { keys.push((o.uses[words + table[i * 2].to_u64()].to_u64() << 32) | table[i * 2 + 1].to_u64()) }
+            keys.sort_u64()
+            for k in keys {
+                o.bytes.push_u32_le((k >> 32).to_u32())
+                o.bytes.push_u32_le(k.to_u32())
+            }
+            continue
+        }
+        let worded = STORE_WORDED[section]
+        for i in 0..table.len() {
+            let x = table[i]
+            o.bytes.push_u32_le(if x != NONE && i % width == worded { o.uses[words + x.to_u64()] } else { x })
+        }
+    }
+}
+
+pub fn encode_graph(files: [SourceFile], facts: [Facts], linked: Linked, root: str, swept_at_ns: i64) -> Vec<u8> {
+    encode_with(files, facts, linked, store_no_extras(), root, swept_at_ns)
+}
+
+priv fn encode_with(files: [SourceFile], facts: [Facts], linked: Linked, extras: StoreExtras, root: str, swept_at_ns: i64) -> Vec<u8> {
+    let texts = store_text_uses(files, facts, linked, extras)
+    let sorted = store_sorted(texts)
+    let rank: Vec<u32> = Vec.filled(sorted.len(), 0)
+    for i in 0..sorted.len() { rank[sorted[i].to_u64()] = i.to_u32() }
+    let symbols: u64 = 0
+    for i in 0..std.num.min(files.len(), facts.len()) { symbols += facts[i].symbols.len() }
+    let room = STORE_GRAPH_HEADER + files.len() * 64 + symbols * 72 + linked.edges.len() * 20
+        + linked.loose.len() * 28 + linked.actions.len() * 20 + sorted.len() * 8 + texts.uses.len() * 12
+        + texts.slab.len() + root.len() + extras.readers.len() + 64
+    for t in extras.tables { room += t.len() * 4 }
+    let o = StoreOut {
+        bytes: std.bytes.Bytes.with_capacity(room)
+        uses: [rank[u.to_u64()] for u in texts.uses]
+        used: 0
+    }
+    o.bytes.push_u32_le(STORE_GRAPH_MAGIC)
+    o.bytes.push_u32_le(GRAPH_VERSION)
+    for _ in 1..STORE_GRAPH_HEADER / 8 { o.bytes.push_u64_le(0) }
+    store_files_out(mut o, files, facts, extras)
+    store_symbols_out(mut o, files, facts, extras, symbols)
+    store_edges_out(mut o, linked.edges, symbols)
+    store_loose_out(mut o, linked.loose, symbols)
+    store_actions_out(mut o, linked.actions)
+    store_passages_out(mut o, files, facts)
+    let extra = o.used
+    store_begin(mut o, STORE_TEXT_STARTS, sorted.len() + 1)
+    let end: u64 = 0
+    o.bytes.push_u64_le(0)
+    for id in sorted {
+        end += texts.starts[id.to_u64() + 1] - texts.starts[id.to_u64()]
+        o.bytes.push_u64_le(end)
+    }
+    store_begin(mut o, STORE_TEXT, end)
+    for id in sorted {
+        o.bytes.push_bytes(texts.slab.view_of()[texts.starts[id.to_u64()]..texts.starts[id.to_u64() + 1]])
+    }
+    store_begin(mut o, STORE_ROOT, root.len())
+    o.bytes.push_str(root)
+    o.used = extra
+    store_extras_out(mut o, extras, files)
+    o.bytes.put_u64_le(STORE_SWEPT_AT, swept_at_ns.to_u64())
+    o.bytes.put_u64_le(8, o.bytes.len())
+    o.bytes.put_u64_le(16, std.hash.xxh64(o.bytes.view_of()[STORE_HASHED_FROM..], 0))
+    o.bytes.into_vec()
+}
+
+priv fn store_check_graph(bytes: [u8], mut starts: Vec<u64>, mut counts: Vec<u64>, offset: u64) fails { Refusal } {
+    store_check_head(bytes, STORE_GRAPH_MAGIC, GRAPH_VERSION, STORE_GRAPH_HEADER)?
+    let layer = starts.len()
+    let end = STORE_GRAPH_HEADER
+    for i in 0..STORE_SECTIONS {
+        let from = std.bytes.load_u64_le(bytes, 24 + i * 16)
+        let count = std.bytes.load_u64_le(bytes, 32 + i * 16)
+        if from != end || count > (bytes.len() - from) / STORE_ROW_SIZES[i] { fail Refusal.Corrupt }
+        end = from + count * STORE_ROW_SIZES[i]
+        starts.push(offset + from)
+        counts.push(count)
+    }
+    let own: [u64] = counts[layer..]
+    if end != bytes.len() || own[STORE_TEXT_STARTS] == 0 { fail Refusal.Corrupt }
+    if own[STORE_FILE_ORDER] != own[STORE_FILES] || own[STORE_SYMBOL_ORDER] != own[STORE_SYMBOLS]
+        || own[STORE_INTO] != own[STORE_EDGES] || own[STORE_LOOSE_ORDER] != own[STORE_LOOSE] {
+        fail Refusal.Corrupt
+    }
+    for i in [STORE_EDGE_STARTS, STORE_INTO_STARTS, STORE_LOOSE_STARTS] {
+        if own[i] != own[STORE_SYMBOLS] + 2 { fail Refusal.Corrupt }
+    }
+    let before: u64 = 0
+    let texts = starts[layer + STORE_TEXT_STARTS] - offset
+    for i in 0..own[STORE_TEXT_STARTS] {
+        let x = std.bytes.load_u64_le(bytes, texts + i * 8)
+        if x < before { fail Refusal.Corrupt }
+        before = x
+    }
+    if before != own[STORE_TEXT] { fail Refusal.Corrupt }
+    let count = own[STORE_INFO]
+    if count > 1 {
+        if count < 3 || count - 3 > own[STORE_FILES] { fail Refusal.Corrupt }
+        let from = starts[layer + STORE_INFO] - offset + 4
+        let to = from + (count - 3) * 4
+        if std.hash.xxh64(bytes[from..to], 0) != std.bytes.load_u64_le(bytes, to) { fail Refusal.Corrupt }
+        let least: u64 = 0
+        for i in 0..count - 3 {
+            let id = std.bytes.load_u32_le(bytes, from + i * 4).to_u64()
+            if id < least || id >= own[STORE_FILES] { fail Refusal.Corrupt }
+            least = id + 1
+        }
+    }
+}
+
+priv fn store_graph_over(move map: std.ReadMap) -> Graph needs { std.sys.Stdio } fails { Refusal } {
+    let starts: Vec<u64> = Vec.with_capacity(STORE_SECTIONS * 2)
+    let counts: Vec<u64> = Vec.with_capacity(STORE_SECTIONS * 2)
+    let checked = try store_check_graph(map.view_of(), mut starts, mut counts, 0)
+    if checked is .Err(e) {
+        store_unmap(move map)
+        fail e
+    }
+    let sums: [u32; 4] = [counts[STORE_FILES].to_u32(), counts[STORE_SYMBOLS].to_u32(), counts[STORE_EDGES].to_u32(), counts[STORE_LOOSE].to_u32()]
+    Graph { map: move map, over: std.ReadMap.empty(), starts: move starts, counts: move counts, spans: [], low: [], high: [], sums, side: [0; 4] }
+}
+
+priv fn store_unmap(move map: std.ReadMap) needs { std.sys.Stdio } {
+    map.close() catch {
+        std.os.Errno { code } => {
+            say("could not unmap graph data (errno $code)")
+        }
+    }
+}
+
+pub fn open_graph(path: str) -> Graph needs { std.sys.Stdio, std.sys.Fs } fails { Refusal } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail if kind is .NotFound { Refusal.NotFound } else { Refusal.NotReadable }
+    }
+    store_graph_over(move map)?
+}
+
+pub fn close_graph(move g: Graph) needs { std.sys.Stdio } {
+    let Graph { map, over, .. } = move g
+    store_unmap(move map)
+    store_unmap(move over)
+}
+
+pub fn graph_from_bytes(move bytes: Vec<u8>) -> Graph needs { std.sys.Stdio } fails { Refusal } {
+    store_graph_over(std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes)))?
+}
+
+@inline
+priv fn store_field(g: Graph, layer: u64, section: u64, row: u64, field: u64) -> u32 {
+    let at = layer * STORE_SECTIONS + section
+    if row >= g.counts[at] { return NONE }
+    let from = g.starts[at] + row * STORE_ROW_SIZES[section] + field * 4
+    if layer == 0 { std.bytes.load_u32_le(g.map.view_of(), from) } else { std.bytes.load_u32_le(g.over.view_of(), from) }
+}
+
+priv fn store_rows(g: Graph, layer: u64, section: u64) -> u64 { g.counts[layer * STORE_SECTIONS + section] }
+
+priv fn store_wide(g: Graph, layer: u64, section: u64, row: u64, field: u64) -> u64 {
+    store_field(g, layer, section, row, field).to_u64() | (store_field(g, layer, section, row, field + 1).to_u64() << 32)
+}
+
+priv fn store_bytes(g: Graph, layer: u64, id: u32) -> [u8] {
+    let i = id.to_u64()
+    let bytes = if layer == 0 { g.map.view_of() } else { g.over.view_of() }
+    if i + 1 >= store_rows(g, layer, STORE_TEXT_STARTS) { return bytes[0..0] }
+    let at = g.starts[layer * STORE_SECTIONS + STORE_TEXT_STARTS] + i * 8
+    let base = g.starts[layer * STORE_SECTIONS + STORE_TEXT]
+    bytes[base + std.bytes.load_u64_le(bytes, at)..base + std.bytes.load_u64_le(bytes, at + 8)]
+}
+
+priv fn store_str(g: Graph, layer: u64, section: u64, row: u64, field: u64) -> str {
+    std.text.from_utf8_lossy(store_bytes(g, layer, store_field(g, layer, section, row, field)))
+}
+
+priv fn store_text_id(g: Graph, layer: u64, text: [u8]) -> u32 {
+    let low: u64 = 0
+    let high = store_rows(g, layer, STORE_TEXT_STARTS) - 1
+    while low < high {
+        let middle = low + (high - low) / 2
+        match std.bytes.cmp(store_bytes(g, layer, middle.to_u32()), text) {
+            .Less => low = middle + 1
+            .Equal => return middle.to_u32()
+            .Greater => high = middle
+        }
+    }
+    NONE
+}
+
+priv fn store_key(g: Graph, layer: u64, order: u64, id: u64) -> u32 {
+    if order == STORE_FILE_ORDER { return store_field(g, layer, STORE_FILES, id, 0) }
+    if order == STORE_LOOSE_ORDER { return store_field(g, layer, STORE_LOOSE, id, 0) }
+    let name = store_field(g, layer, STORE_SYMBOLS, id, 0)
+    if name == 0 { store_field(g, layer, STORE_SYMBOLS, id, 1) } else { name }
+}
+
+priv fn store_matches(g: Graph, layer: u64, order: u64, want: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if want == NONE { return out }
+    let low: u64 = 0
+    let count = store_rows(g, layer, order)
+    let high = count
+    while low < high {
+        let middle = low + (high - low) / 2
+        if store_key(g, layer, order, store_field(g, layer, order, middle, 0).to_u64()) < want {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    while low < count {
+        let id = store_field(g, layer, order, low, 0)
+        if store_key(g, layer, order, id.to_u64()) != want { break }
+        out.push(id)
+        low += 1
+    }
+    out
+}
+
+priv fn store_layers(g: Graph) -> u64 { if g.spans.len() == 0 { 1 } else { 2 } }
+
+priv fn store_blank_span() -> StoreSpan {
+    StoreSpan { layer: 0, count: 0, file: 0, raw_file: 0, symbol: 0, raw_symbol: 0, symbols: 0, edge: 0, raw_edge: 0, edges: 0, loose: 0, raw_loose: 0, looses: 0, action: 0, raw_action: 0, actions: 0 }
+}
+
+priv fn store_span_at(spans: [StoreSpan], id: u32, by: u8) -> StoreSpan {
+    let low: u64 = 0
+    let high = spans.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let p = spans[middle]
+        let end = match by {
+            0 => p.file + p.count
+            1 => p.symbol + p.symbols
+            2 => p.edge + p.edges
+            3 => p.raw_file + p.count
+            4 => p.raw_symbol + p.symbols
+            5 => p.raw_edge + p.edges
+            7 => p.loose + p.looses
+            _ => p.raw_loose + p.looses
+        }
+        if end <= id { low = middle + 1 } else { high = middle }
+    }
+    if low == spans.len() { return store_blank_span() }
+    let p = spans[low]
+    let from = match by {
+        0 => p.file
+        1 => p.symbol
+        2 => p.edge
+        3 => p.raw_file
+        4 => p.raw_symbol
+        5 => p.raw_edge
+        7 => p.loose
+        _ => p.raw_loose
+    }
+    if id < from { store_blank_span() } else { p }
+}
+
+priv fn store_place(g: Graph, id: u32) -> (u64, u32) {
+    if g.spans.len() == 0 { return (0, id) }
+    let p = store_span_at(g.spans, id, 1)
+    if p.symbols == 0 { (0, NONE) } else { (p.layer.to_u64(), id - p.symbol + p.raw_symbol) }
+}
+
+priv fn store_place_file(g: Graph, id: u32) -> (u64, u32) {
+    if g.spans.len() == 0 { return (0, id) }
+    let p = store_span_at(g.spans, id, 0)
+    if p.count == 0 { (0, NONE) } else { (p.layer.to_u64(), id - p.file + p.raw_file) }
+}
+
+priv fn store_lift(g: Graph, layer: u64, raw: u32) -> u32 {
+    if g.spans.len() == 0 { return raw }
+    let p = store_span_at(if layer == 0 { g.low.view_of() } else { g.high.view_of() }, raw, 4)
+    if p.symbols == 0 { NONE } else { raw - p.raw_symbol + p.symbol }
+}
+
+priv fn store_lift_file(g: Graph, layer: u64, raw: u32) -> u32 {
+    if g.spans.len() == 0 { return raw }
+    let p = store_span_at(if layer == 0 { g.low.view_of() } else { g.high.view_of() }, raw, 3)
+    if p.count == 0 { NONE } else { raw - p.raw_file + p.file }
+}
+
+priv fn store_lift_loose(g: Graph, layer: u64, raw: u32) -> u32 {
+    if g.spans.len() == 0 { return raw }
+    let p = store_span_at(if layer == 0 { g.low.view_of() } else { g.high.view_of() }, raw, 6)
+    if p.looses == 0 { NONE } else { raw - p.raw_loose + p.loose }
+}
+
+priv fn store_goal(g: Graph, layer: u64, raw: u32) -> u32 {
+    if layer == 1 || g.spans.len() == 0 || raw == NONE { return raw }
+    let up = store_lift(g, 0, raw)
+    if up != NONE { up } else { store_moved(g, raw) }
+}
+
+priv fn store_moved(g: Graph, raw: u32) -> u32 {
+    let bytes = g.over.view_of()
+    let from = g.side[0]
+    let low: u64 = 0
+    let high = g.side[1]
+    while low < high {
+        let middle = low + (high - low) / 2
+        if std.bytes.load_u32_le(bytes, from + middle * 8) < raw { low = middle + 1 } else { high = middle }
+    }
+    if low < g.side[1] && std.bytes.load_u32_le(bytes, from + low * 8) == raw { std.bytes.load_u32_le(bytes, from + low * 8 + 4) } else { NONE }
+}
+
+priv fn store_unmoved(g: Graph, id: u32, mut out: Vec<u32>) {
+    let bytes = g.over.view_of()
+    for i in 0..g.side[1] {
+        if std.bytes.load_u32_le(bytes, g.side[0] + i * 8 + 4) == id { out.push(std.bytes.load_u32_le(bytes, g.side[0] + i * 8)) }
+    }
+}
+
+pub fn graph_root(g: Graph) -> str {
+    let from = g.starts[STORE_ROOT]
+    std.text.from_utf8_lossy(g.map.view_of()[from..from + g.counts[STORE_ROOT]])
+}
+
+pub fn graph_id(g: Graph) -> u64 { g.map.read_le(16, 8) }
+
+pub fn graph_is_layered(g: Graph) -> bool { g.spans.len() > 0 }
+
+pub fn overlay_id(g: Graph) -> u64 { if g.spans.len() == 0 { 0 } else { g.over.read_le(16, 8) } }
+
+pub fn file_from_base(g: Graph, base: u32) -> u32 { store_lift_file(g, 0, base) }
+
+pub fn files_unread(g: Graph) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for layer in 0..store_layers(g) {
+        let count = store_rows(g, layer, STORE_INFO)
+        if count >= 3 {
+            for i in 1..count - 2 {
+                let id = store_lift_file(g, layer, store_field(g, layer, STORE_INFO, i, 0))
+                if id != NONE { out.push(id) }
+            }
+        } else {
+            for raw in 0..store_rows(g, layer, STORE_FILES) {
+                if store_bytes(g, layer, store_field(g, layer, STORE_FILES, raw, 2)).len() == 0 { continue }
+                let id = store_lift_file(g, layer, raw.to_u32())
+                if id != NONE { out.push(id) }
+            }
+        }
+    }
+    if graph_is_layered(g) { std.slice.sort_u32(mut out.view_of_mut()) }
+    out
+}
+
+pub fn edge_span(g: Graph, starts: u64, id: u32) -> u64 {
+    let (layer, raw) = store_place(g, id)
+    if raw == NONE { return 0 }
+    let (from, to) = store_range(g, layer, starts, STORE_EDGES, raw)
+    if to > from { to - from } else { 0 }
+}
+
+pub fn file_count(g: Graph) -> u32 { g.sums[0] }
+
+pub fn file_row(g: Graph, id: u32) -> SourceFile {
+    let (layer, raw) = store_place_file(g, id)
+    let i = raw.to_u64()
+    let code = store_field(g, layer, STORE_FILES, i, 9)
+    let language = if code == NONE { store_language(code) } else { store_language(code & 255) }
+    if language is .Some(known) {
+        SourceFile {
+            path: store_str(g, layer, STORE_FILES, i, 0)
+            oid: store_str(g, layer, STORE_FILES, i, 1)
+            unreadable: store_str(g, layer, STORE_FILES, i, 2)
+            size: store_wide(g, layer, STORE_FILES, i, 3)
+            mtime_ns: store_wide(g, layer, STORE_FILES, i, 5).to_i64()
+            inode: store_wide(g, layer, STORE_FILES, i, 7)
+            language: known
+            lines: store_field(g, layer, STORE_FILES, i, 10)
+            first_symbol: store_first(g, layer, raw)
+            symbol_count: store_field(g, layer, STORE_FILES, i, 12)
+        }
+    } else {
+        SourceFile {
+            path: ""
+            oid: ""
+            unreadable: ""
+            size: 0
+            mtime_ns: 0
+            inode: 0
+            language: .Unknown
+            lines: 0
+            first_symbol: 0
+            symbol_count: 0
+        }
+    }
+}
+
+priv fn store_first(g: Graph, layer: u64, raw: u32) -> u32 {
+    let first = store_field(g, layer, STORE_FILES, raw.to_u64(), 11)
+    if g.spans.len() == 0 { return first }
+    let p = store_span_at(if layer == 0 { g.low.view_of() } else { g.high.view_of() }, raw, 3)
+    if p.count == 0 || first < p.raw_symbol || first - p.raw_symbol > p.symbols { NONE } else { first - p.raw_symbol + p.symbol }
+}
+
+priv fn files_ending_in(g: Graph, suffix: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for layer in 0..store_layers(g) {
+        for raw in 0..store_rows(g, layer, STORE_FILES) {
+            let path = store_bytes(g, layer, store_field(g, layer, STORE_FILES, raw, 0))
+            if !std.bytes.ends_with(path, suffix) { continue }
+            let id = store_lift_file(g, layer, raw.to_u32())
+            if id != NONE { out.push(id) }
+        }
+    }
+    if graph_is_layered(g) { std.slice.sort_u32(mut out.view_of_mut()) }
+    out
+}
+
+pub fn file_named(g: Graph, path: str) -> u32 {
+    let best = NONE
+    for layer in 0..store_layers(g) {
+        for id in store_matches(g, layer, STORE_FILE_ORDER, store_text_id(g, layer, path)) { best = std.num.min(best, store_lift_file(g, layer, id)) }
+    }
+    best
+}
+
+pub fn symbol_count(g: Graph) -> u32 { g.sums[1] }
+
+pub fn symbol_row(g: Graph, id: u32) -> SymbolRow {
+    let (layer, raw) = store_place(g, id)
+    let i = raw.to_u64()
+    let head = store_field(g, layer, STORE_SYMBOLS, i, 4)
+    let kind = store_symbol_kind(head & 255)
+    if kind is .Some(known) {
+        let args = store_field(g, layer, STORE_SYMBOLS, i, 5)
+        SymbolRow {
+            id: id
+            file: symbol_file(g, id)
+            kind: known
+            name: store_str(g, layer, STORE_SYMBOLS, i, 0)
+            qualified: store_str(g, layer, STORE_SYMBOLS, i, 1)
+            owner: symbol_owner(g, id)
+            start_byte: store_field(g, layer, STORE_SYMBOLS, i, 8)
+            end_byte: store_field(g, layer, STORE_SYMBOLS, i, 9)
+            start_line: store_field(g, layer, STORE_SYMBOLS, i, 10)
+            end_line: store_field(g, layer, STORE_SYMBOLS, i, 11)
+            signature: store_str(g, layer, STORE_SYMBOLS, i, 2)
+            returns: store_str(g, layer, STORE_SYMBOLS, i, 3)
+            min_args: args.to_u16()
+            max_args: (args >> 16).to_u16()
+            exported: (head >> 8) & 1 == 1
+            body_hash: store_wide(g, layer, STORE_SYMBOLS, i, 12)
+            body_tokens: store_field(g, layer, STORE_SYMBOLS, i, 14)
+        }
+    } else {
+        SymbolRow {
+            id: NONE
+            file: NONE
+            kind: .File
+            name: ""
+            qualified: ""
+            owner: NONE
+            start_byte: 0
+            end_byte: 0
+            start_line: 0
+            end_line: 0
+            signature: ""
+            returns: ""
+            min_args: 0
+            max_args: 0
+            exported: false
+            body_hash: 0
+            body_tokens: 0
+        }
+    }
+}
+
+pub fn symbol_file(g: Graph, id: u32) -> u32 {
+    let (layer, raw) = store_place(g, id)
+    let file = store_field(g, layer, STORE_SYMBOLS, raw.to_u64(), 7)
+    if file.to_u64() < store_rows(g, layer, STORE_FILES) { store_lift_file(g, layer, file) } else { NONE }
+}
+
+pub fn symbol_kind(g: Graph, id: u32) -> SymbolKind {
+    let (layer, raw) = store_place(g, id)
+    store_symbol_kind(store_field(g, layer, STORE_SYMBOLS, raw.to_u64(), 4) & 255) ?? .File
+}
+
+pub fn symbol_owner(g: Graph, id: u32) -> u32 {
+    let (layer, raw) = store_place(g, id)
+    let owner = store_field(g, layer, STORE_SYMBOLS, raw.to_u64(), 6)
+    if owner < raw && raw != NONE { store_lift(g, layer, owner) } else { NONE }
+}
+
+priv fn store_separator(name: [u8], at: u64) -> u64 {
+    if name[at] == '.' || name[at] == '#' { return 1 }
+    if name[at] == ':' && at + 1 < name.len() && name[at + 1] == ':' { 2 } else { 0 }
+}
+
+priv fn store_ends_qualified(whole: [u8], name: [u8]) -> bool {
+    if whole.len() < name.len() { return false }
+    let from = whole.len() - name.len()
+    if !std.bytes.eq(whole[from..], name) { return false }
+    from == 0 || whole[from - 1] == '.' || whole[from - 1] == '#'
+        || (from > 1 && whole[from - 1] == ':' && whole[from - 2] == ':')
+}
+
+pub fn symbols_named(g: Graph, name: str) -> Vec<u32> {
+    let text: [u8] = name
+    if text.len() == 0 { return [] }
+    let out: Vec<u32> = []
+    for layer in 0..store_layers(g) {
+        for id in store_matches(g, layer, STORE_SYMBOL_ORDER, store_text_id(g, layer, text)) { out.push(store_lift(g, layer, id)) }
+        let at: u64 = 0
+        while at < text.len() {
+            let gap = store_separator(text, at)
+            if gap > 0 && at + gap < text.len() {
+                for id in store_matches(g, layer, STORE_SYMBOL_ORDER, store_text_id(g, layer, text[at + gap..])) {
+                    let qualified = store_field(g, layer, STORE_SYMBOLS, id.to_u64(), 1)
+                    if store_ends_qualified(store_bytes(g, layer, qualified), text) { out.push(store_lift(g, layer, id)) }
+                }
+            }
+            at += std.num.max(gap, 1)
+        }
+    }
+    store_distinct(move out)
+}
+
+priv fn store_distinct(move ids: Vec<u32>) -> Vec<u32> {
+    std.slice.sort_u32(mut ids.view_of_mut())
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        if ids[i] != NONE && (i == 0 || ids[i] != ids[i - 1]) { out.push(ids[i]) }
+    }
+    out
+}
+
+priv fn store_folded(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let bytes: [u8] = text
+    for b in bytes { out.push(lower_byte(b)) }
+    out
+}
+
+priv fn store_holds(text: [u8], folded: [u8]) -> bool {
+    if folded.len() == 0 { return true }
+    if text.len() < folded.len() { return false }
+    let first = folded[0]
+    for i in 0..=text.len() - folded.len() {
+        if lower_byte(text[i]) == first && same_word(text[i..i + folded.len()], folded) { return true }
+    }
+    false
+}
+
+pub fn symbols_like(g: Graph, fragment: str, limit: u64) -> Vec<u32> {
+    store_similar(g, fragment, "", limit)
+}
+
+priv fn store_longest(text: [u8], prefix: [u8], minimum: u64) -> u64 {
+    if text.len() < minimum { return 0 }
+    let best: u64 = 0
+    for at in 0..=text.len() - minimum {
+        if lower_byte(text[at]) != prefix[0] { continue }
+        let n: u64 = 1
+        while n < prefix.len() && at + n < text.len() && lower_byte(text[at + n]) == prefix[n] { n += 1 }
+        best = std.num.max(best, n)
+        if best == prefix.len() { break }
+    }
+    best
+}
+
+priv fn store_similar(g: Graph, fragment: str, tail: str, limit: u64) -> Vec<u32> {
+    store_rank_names(g, fragment, tail, limit, [])
+}
+
+fn store_rank_names(g: Graph, fragment: str, tail: str, limit: u64, mask: [u8]) -> Vec<u32> {
+    let folded = store_folded(fragment)
+    let prefix = store_folded(tail)
+    let qualified = fragment != tail
+    let minimum = std.num.min(tail.len(), std.num.max(3, (fragment.len() + 1) / 2))
+    let best: u64 = 0
+    let found: Vec<u64> = []
+    for layer in 0..store_layers(g) {
+        for i in 0..store_rows(g, layer, STORE_SYMBOLS) {
+            if layer == 0 && mask.len() > 0 && mask[i] == 0 { continue }
+            let name = store_bytes(g, layer, store_field(g, layer, STORE_SYMBOLS, i, 1))
+            let score = fragment.len() + 1
+            let full_only = tail.len() <= 2 || best > tail.len()
+            if full_only {
+                if !store_holds(name, folded) { continue }
+            } else if !qualified || !store_holds(name, folded) {
+                let matched = store_longest(name, prefix, std.num.max(best, minimum))
+                score = tail.floor_char_boundary(matched)
+                if score < minimum || score < best { continue }
+            }
+            let id = store_lift(g, layer, i.to_u32())
+            if id == NONE { continue }
+            if score > best {
+                found.truncate(0)
+                best = score
+            }
+            found.push((name.len() << 32) | id.to_u64())
+        }
+    }
+    found.sort_u64()
+    found.truncate(limit)
+    [x.to_u32() for x in found]
+}
+
+fn store_gram(bytes: [u8], i: u64) -> u64 {
+    let a = lower_byte(bytes[i]).to_u64()
+    let b = lower_byte(bytes[i + 1]).to_u64()
+    let c = lower_byte(bytes[i + 2]).to_u64()
+    let one: u64 = 1
+    one << ((a * 31 + b * 17 + c) & 63)
+}
+
+fn store_name_index(g: Graph) -> Vec<u8> {
+    let count = store_rows(g, 0, STORE_SYMBOLS)
+    if count > 2000000 { return [] }
+    let out = std.bytes.Bytes.with_capacity(24 + count * 8)
+    out.push_u64_le(graph_id(g))
+    out.push_u64_le(count)
+    out.push_u64_le(0)
+    for i in 0..count {
+        let bits: u64 = 0
+        let name = store_bytes(g, 0, store_field(g, 0, STORE_SYMBOLS, i, 1))
+        if name.len() >= 3 {
+            for j in 0..name.len() - 2 { bits = bits | store_gram(name, j) }
+        }
+        out.push_u64_le(bits)
+    }
+    out.put_u64_le(16, std.hash.xxh64(out.view_of()[24..], 0))
+    out.into_vec()
+}
+
+fn store_name_candidates(bytes: [u8], g: Graph, full: u64, partial: u64) -> Option<Vec<u8>> {
+    let count = store_rows(g, 0, STORE_SYMBOLS)
+    if count > 2000000 || bytes.len() != 24 + count * 8 { return .None }
+    if std.bytes.load_u64_le(bytes, 0) != graph_id(g) || std.bytes.load_u64_le(bytes, 8) != count { return .None }
+    if std.bytes.load_u64_le(bytes, 16) != std.hash.xxh64(bytes[24..], 0) { return .None }
+    let mask: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count {
+        let bits = std.bytes.load_u64_le(bytes, 24 + i * 8)
+        mask.push(if bits & partial == partial || bits & full == full { 1 } else { 0 })
+    }
+    .Some(mask)
+}
+
+fn store_index_mask(path: str, g: Graph, full: u64, partial: u64) -> Option<Vec<u8>> needs { std.sys.Stdio, std.sys.Fs } {
+    let opened = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+    match move opened {
+        .Ok(map) => {
+            let found = store_name_candidates(map.view_of(), g, full, partial)
+            store_unmap(move map)
+            if found is .Some(_) { return found }
+        }
+        .Err(_) => ()
+    }
+    let built = store_name_index(g)
+    if built.len() == 0 { return .None }
+    let found = store_name_candidates(built, g, full, partial)
+    let _ = stored(path, built)
+    found
+}
+
+pub fn store_similar_indexed(root: str, c: Checkout, g: Graph, fragment: str, tail: str, limit: u64) -> Vec<u32> needs { std.sys.Stdio, std.sys.Fs } {
+    if fragment.len() < 3 || tail.len() < 3 || graph_root(g) != c.root { return store_similar(g, fragment, tail, limit) }
+    let folded = store_folded(fragment)
+    let prefix = store_folded(tail)
+    let minimum = std.num.min(tail.len(), std.num.max(3, (fragment.len() + 1) / 2))
+    let full: u64 = 0
+    let partial: u64 = 0
+    for i in 0..folded.len() - 2 { full = full | store_gram(folded, i) }
+    for i in 0..minimum - 2 { partial = partial | store_gram(prefix, i) }
+    let path = "${graph_path(root, c)}.names"
+    let .Some(mask) = store_index_mask(path, g, full, partial) else { return store_similar(g, fragment, tail, limit) }
+    store_rank_names(g, fragment, tail, limit, mask)
+}
+
+pub fn symbol_at(g: Graph, file: u32, line: u32) -> u32 {
+    let (layer, raw) = store_place_file(g, file)
+    let first = store_field(g, layer, STORE_FILES, raw.to_u64(), 11).to_u64()
+    let count = store_field(g, layer, STORE_FILES, raw.to_u64(), 12).to_u64()
+    let best = NONE
+    let span = NONE
+    for i in first..std.num.min(first + count, store_rows(g, layer, STORE_SYMBOLS)) {
+        let from = store_field(g, layer, STORE_SYMBOLS, i, 10)
+        let to = store_field(g, layer, STORE_SYMBOLS, i, 11)
+        if from <= line && line <= to && to - from <= span {
+            best = i.to_u32()
+            span = to - from
+        }
+    }
+    if best == NONE { NONE } else { store_lift(g, layer, best) }
+}
+
+pub fn edge_count(g: Graph) -> u32 { g.sums[2] }
+
+pub fn loose_count(g: Graph) -> u32 { g.sums[3] }
+
+priv fn store_edge(g: Graph, layer: u64, i: u64) -> Option<Edge> {
+    let head = store_field(g, layer, STORE_EDGES, i, 3)
+    let .Some(kind) = store_ref_kind(head & 15) else { return .None }
+    let .Some(action) = store_action((head >> 4) & 15) else { return .None }
+    let .Some(certainty) = store_certainty((head >> 8) & 255) else { return .None }
+    .Some(Edge {
+        source: store_lift(g, layer, store_field(g, layer, STORE_EDGES, i, 0))
+        target: store_goal(g, layer, store_field(g, layer, STORE_EDGES, i, 1))
+        line: store_field(g, layer, STORE_EDGES, i, 2)
+        kind: kind
+        action: action
+        certainty: certainty
+        args: (head >> 16).to_u16()
+    })
+}
+
+pub fn edge_at(g: Graph, i: u32) -> Edge {
+    let layer: u64 = 0
+    let raw = i
+    if g.spans.len() > 0 {
+        let p = store_span_at(g.spans, i, 2)
+        layer = p.layer.to_u64()
+        raw = if p.edges == 0 { NONE } else { i - p.edge + p.raw_edge }
+    }
+    store_edge(g, layer, raw.to_u64()) ?? Edge {
+        source: NONE
+        target: NONE
+        line: 0
+        kind: .Mention
+        action: .Nothing
+        certainty: .Ambiguous
+        args: ANY_ARGS
+    }
+}
+
+priv fn store_range(g: Graph, layer: u64, section: u64, rows: u64, raw: u32) -> (u64, u64) {
+    if raw.to_u64() >= store_rows(g, layer, STORE_SYMBOLS) { return (0, 0) }
+    let from = store_field(g, layer, section, raw.to_u64(), 0).to_u64()
+    (from, std.num.min(store_field(g, layer, section, raw.to_u64() + 1, 0).to_u64(), store_rows(g, layer, rows)))
+}
+
+pub fn edges_from(g: Graph, id: u32) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let (layer, raw) = store_place(g, id)
+    let (from, to) = store_range(g, layer, STORE_EDGE_STARTS, STORE_EDGES, raw)
+    for i in from..to {
+        if store_edge(g, layer, i) is .Some(e) && e.source == id { out.push(e) }
+    }
+    out
+}
+
+pub fn edges_into(g: Graph, id: u32) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    if g.spans.len() == 0 {
+        store_into(g, id, mut out)
+        return out
+    }
+    let raws: Vec<u32> = []
+    let (layer, raw) = store_place(g, id)
+    if layer == 0 { raws.push(raw) } else { store_unmoved(g, id, mut raws) }
+    let rows: Vec<u64> = []
+    for from in raws {
+        let (low, high) = store_range(g, 0, STORE_INTO_STARTS, STORE_EDGES, from)
+        for i in low..high {
+            let at = store_field(g, 0, STORE_INTO, i, 0)
+            let p = store_span_at(g.low, at, 5)
+            if p.edges > 0 { rows.push((at - p.raw_edge + p.edge).to_u64() << 32 | at.to_u64()) }
+        }
+    }
+    let bytes = g.over.view_of()
+    let count = store_rows(g, 1, STORE_EDGES)
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = low + (high - low) / 2
+        let edge = std.bytes.load_u32_le(bytes, g.side[2] + middle * 4).to_u64()
+        if store_field(g, 1, STORE_EDGES, edge, 1) < id { low = middle + 1 } else { high = middle }
+    }
+    while low < count {
+        let edge = std.bytes.load_u32_le(bytes, g.side[2] + low * 4)
+        if store_field(g, 1, STORE_EDGES, edge.to_u64(), 1) != id { break }
+        let p = store_span_at(g.high, edge, 5)
+        if p.edges > 0 { rows.push((edge - p.raw_edge + p.edge).to_u64() << 32 | 2147483648 | edge.to_u64()) }
+        low += 1
+    }
+    rows.sort_u64()
+    for row in rows {
+        let raw = row & 2147483647
+        if store_edge(g, (row >> 31) & 1, raw) is .Some(e) && e.target == id { out.push(e) }
+    }
+    out
+}
+
+priv fn store_into(g: Graph, id: u32, mut out: Vec<Edge>) {
+    let (from, to) = store_range(g, 0, STORE_INTO_STARTS, STORE_EDGES, id)
+    for i in from..to {
+        if store_edge(g, 0, store_field(g, 0, STORE_INTO, i, 0).to_u64()) is .Some(e) && e.target == id { out.push(e) }
+    }
+}
+
+priv fn store_push_loose(g: Graph, layer: u64, i: u64, mut out: Vec<LooseRef>) {
+    let head = store_field(g, layer, STORE_LOOSE, i, 4)
+    let .Some(kind) = store_ref_kind(head & 255) else { return }
+    out.push(LooseRef {
+        source: store_lift(g, layer, store_field(g, layer, STORE_LOOSE, i, 2))
+        line: store_field(g, layer, STORE_LOOSE, i, 3)
+        kind: kind
+        args: (head >> 16).to_u16()
+        name: store_str(g, layer, STORE_LOOSE, i, 0)
+        receiver: store_str(g, layer, STORE_LOOSE, i, 1)
+        container: store_goal(g, layer, store_field(g, layer, STORE_LOOSE, i, 5))
+        certain: (head >> 8) & 1 == 1
+    })
+}
+
+pub fn loose_at(g: Graph, index: u32) -> LooseRef fails { Refusal } {
+    if index >= loose_count(g) { fail Refusal.Corrupt }
+    let out: Vec<LooseRef> = []
+    if g.spans.len() == 0 {
+        store_push_loose(g, 0, index.to_u64(), mut out)
+        return out[0].clone()
+    }
+    let p = store_span_at(g.spans, index, 7)
+    if p.looses == 0 { fail Refusal.Corrupt }
+    store_push_loose(g, p.layer.to_u64(), (p.raw_loose + (index - p.loose)).to_u64(), mut out)
+    out[0].clone()
+}
+
+pub fn loose_rows(g: Graph) -> Vec<LooseRef> {
+    let out: Vec<LooseRef> = Vec.with_capacity(g.sums[3].to_u64())
+    if g.spans.len() == 0 {
+        for i in 0..store_rows(g, 0, STORE_LOOSE) { store_push_loose(g, 0, i, mut out) }
+    }
+    for p in g.spans {
+        for i in p.raw_loose..p.raw_loose + p.looses { store_push_loose(g, p.layer.to_u64(), i.to_u64(), mut out) }
+    }
+    out
+}
+
+pub fn loose_from(g: Graph, id: u32) -> Vec<LooseRef> {
+    let out: Vec<LooseRef> = []
+    let (layer, raw) = store_place(g, id)
+    let (from, to) = store_range(g, layer, STORE_LOOSE_STARTS, STORE_LOOSE, raw)
+    for i in from..to {
+        if store_field(g, layer, STORE_LOOSE, i, 2) == raw { store_push_loose(g, layer, i, mut out) }
+    }
+    out
+}
+
+pub fn loose_named(g: Graph, name: str) -> Vec<LooseRef> {
+    let rows: Vec<u64> = []
+    for layer in 0..store_layers(g) {
+        for i in store_matches(g, layer, STORE_LOOSE_ORDER, store_text_id(g, layer, name)) {
+            let at = store_lift_loose(g, layer, i)
+            if at != NONE { rows.push((at.to_u64() << 32) | (layer << 31) | i.to_u64()) }
+        }
+    }
+    rows.sort_u64()
+    let out: Vec<LooseRef> = []
+    for row in rows { store_push_loose(g, (row >> 31) & 1, row & 2147483647, mut out) }
+    out
+}
+
+pub fn action_rows(g: Graph, action: Action, fragment: str) -> Vec<ActionRow> {
+    let folded = store_folded(fragment)
+    let out: Vec<ActionRow> = []
+    if g.spans.len() == 0 { store_push_actions(g, 0, 0, store_rows(g, 0, STORE_ACTION_ROWS), action, folded, mut out) }
+    for p in g.spans { store_push_actions(g, p.layer.to_u64(), p.raw_action.to_u64(), (p.raw_action + p.actions).to_u64(), action, folded, mut out) }
+    out
+}
+
+priv fn store_push_actions(g: Graph, layer: u64, from: u64, to: u64, action: Action, folded: [u8], mut out: Vec<ActionRow>) {
+    let code = store_action_code(action)
+    for i in from..to {
+        if store_field(g, layer, STORE_ACTION_ROWS, i, 4) != code { continue }
+        if !store_holds(store_bytes(g, layer, store_field(g, layer, STORE_ACTION_ROWS, i, 1)), folded) { continue }
+        out.push(ActionRow {
+            source: store_lift(g, layer, store_field(g, layer, STORE_ACTION_ROWS, i, 2))
+            line: store_field(g, layer, STORE_ACTION_ROWS, i, 3)
+            action: action
+            name: store_str(g, layer, STORE_ACTION_ROWS, i, 0)
+            operand: store_str(g, layer, STORE_ACTION_ROWS, i, 1)
+        })
+    }
+}
+
+pub fn passage_rows(g: Graph, file: u32) -> Vec<PassageFact> {
+    let (layer, raw) = store_place_file(g, file)
+    let first = store_field(g, layer, STORE_FILES, raw.to_u64(), 13).to_u64()
+    let count = store_field(g, layer, STORE_FILES, raw.to_u64(), 14).to_u64()
+    let out: Vec<PassageFact> = []
+    for i in first..std.num.min(first + count, store_rows(g, layer, STORE_PASSAGES)) {
+        let symbol = store_field(g, layer, STORE_PASSAGES, i, 1)
+        out.push(PassageFact {
+            symbol: if symbol == NONE { NONE } else { store_lift(g, layer, symbol) }
+            line: store_field(g, layer, STORE_PASSAGES, i, 2)
+            text: store_str(g, layer, STORE_PASSAGES, i, 0)
+        })
+    }
+    out
+}

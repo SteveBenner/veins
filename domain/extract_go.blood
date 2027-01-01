@@ -1,0 +1,231 @@
+namespace veins
+
+@derive(Copy, Eq)
+enum GoTag {
+    Other
+    Package
+    Import
+    Type
+    Struct
+    Interface
+    Field
+    Function
+    Method
+    MethodSpec
+    Var
+    Const
+    Call
+    Selector
+    Name
+    TypeName
+    Param
+    Variadic
+    Comment
+    Index
+}
+
+const GO_KINDS: [(str, GoTag); 20] = [
+    ("package_clause", GoTag.Package)
+    ("import_spec", GoTag.Import)
+    ("type_spec", GoTag.Type)
+    ("struct_type", GoTag.Struct)
+    ("interface_type", GoTag.Interface)
+    ("field_declaration", GoTag.Field)
+    ("function_declaration", GoTag.Function)
+    ("method_declaration", GoTag.Method)
+    ("method_elem", GoTag.MethodSpec)
+    ("var_spec", GoTag.Var)
+    ("const_spec", GoTag.Const)
+    ("call_expression", GoTag.Call)
+    ("selector_expression", GoTag.Selector)
+    ("identifier", GoTag.Name)
+    ("type_identifier", GoTag.TypeName)
+    ("field_identifier", GoTag.Name)
+    ("parameter_declaration", GoTag.Param)
+    ("variadic_parameter_declaration", GoTag.Variadic)
+    ("comment", GoTag.Comment)
+    ("index_expression", GoTag.Index)
+]
+
+struct GoLang {
+    tags: Vec<GoTag>
+    name: u16
+    kind: u16
+    body: u16
+    receiver: u16
+    parameters: u16
+    function: u16
+    arguments: u16
+    operand: u16
+    field: u16
+    path: u16
+}
+
+fn go_tag(l: GoLang, t: SyntaxTree, at: u32) -> GoTag {
+    if at == NONE { return .Other }
+    let k = t.nodes[at.to_u64()].kind.to_u64()
+    if k < l.tags.len() { l.tags[k] } else { .Other }
+}
+
+fn go_item(mut b: RsBook, t: SyntaxTree, src: [u8], at: u32, kind: SymbolKind, name: str, owner: u32, body: u32) -> u32 {
+    rs_add(mut b, t, src, at, RsItem { kind: kind, name: name.clone(), owner: owner, body: body, exported: rs_upper(name) })
+}
+
+fn go_count(l: GoLang, t: SyntaxTree, at: u32) -> u16 {
+    if at == NONE { return ANY_ARGS }
+    let count: u32 = 0
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && go_tag(l, t, c) != .Comment { count += 1 }
+        c = n.next
+    }
+    if count > 60000 { ANY_ARGS } else { count.to_u16() }
+}
+
+fn go_params(l: GoLang, t: SyntaxTree, at: u32) -> (u16, u16) {
+    if at == NONE { return (0, 0) }
+    let count: u32 = 0
+    let variadic = false
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        let tag = go_tag(l, t, c)
+        if tag == .Variadic {
+            variadic = true
+        } else if tag == .Param {
+            let names: u32 = 0
+            let p = t.nodes[c.to_u64()].child
+            while p != NONE {
+                let part = t.nodes[p.to_u64()]
+                if part.named && part.field == l.name { names += 1 }
+                p = part.next
+            }
+            count += if names == 0 { 1 } else { names }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    let least = if count > 60000 { 60000 } else { count.to_u16() }
+    (least, if variadic { ANY_ARGS } else { least })
+}
+
+fn go_receiver(l: GoLang, t: SyntaxTree, src: [u8], at: u32) -> str {
+    if at == NONE { return "" }
+    let end = rs_after(t, at)
+    let i = at.to_u64()
+    while i < end {
+        if go_tag(l, t, i.to_u32()) == .TypeName { return rs_text_at(t, src, i.to_u32()) }
+        i += 1
+    }
+    ""
+}
+
+
+pub fn extract_go(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let l = GoLang {
+        tags: rs_tag_table(g, GO_KINDS, GoTag.Other)
+        name: field_of(g, "name")
+        kind: field_of(g, "type")
+        body: field_of(g, "body")
+        receiver: field_of(g, "receiver")
+        parameters: field_of(g, "parameters")
+        function: field_of(g, "function")
+        arguments: field_of(g, "arguments")
+        operand: field_of(g, "operand")
+        field: field_of(g, "field")
+        path: field_of(g, "path")
+    }
+    let b = rs_book(.Go, t, src)
+    let types: Map<str, u32> = Map.new()
+    let made: Map<u32, u32> = Map.new()
+    for i in 0..t.nodes.len() {
+        let at = i.to_u32()
+        if go_tag(l, t, at) == .Type {
+            let n = t.nodes[i]
+            if n.parent == NONE { continue }
+            let parent = t.nodes[n.parent.to_u64()]
+            if parent.parent != 0 { continue }
+            let name = rs_text_at(t, src, field_child(t, at, l.name))
+            if name.len() == 0 { continue }
+            let body = field_child(t, at, l.kind)
+            let kind: SymbolKind = match go_tag(l, t, body) { .Struct => .Struct, .Interface => .Interface, _ => .Alias }
+            let id = go_item(mut b, t, src, at, kind, name, 0, NONE)
+            types.insert(name, id)
+            made.insert(at, id)
+        }
+    }
+    for i in 0..t.nodes.len() {
+        let at = i.to_u32()
+        let n = t.nodes[i]
+        let (owner, _) = rs_enter(mut b, n, at, 0)
+        match go_tag(l, t, at) {
+            .Package => {
+                let name = rs_text_at(t, src, first_named_child(t, at))
+                if name.len() > 0 { go_item(mut b, t, src, at, .Module, name, 0, NONE) }
+            }
+            .Import => {
+                let raw = std.bytes.of_str(rs_text_at(t, src, field_child(t, at, l.path)))
+                if raw.len() < 3 || raw[0] != raw[raw.len() - 1] || (raw[0] != '"' && raw[0] != '`') { continue }
+                let path = std.text.from_utf8_lossy(raw[1..raw.len() - 1])
+                let alias = rs_text_at(t, src, field_child(t, at, l.name))
+                if alias.len() == 0 { alias = ln_base(path).to_owned() }
+                if path.len() > 0 { b.out.imports.push(ImportFact { path: path, name: "", alias: alias, line: n.line }) }
+            }
+            .Type => {
+                if made.lookup(at) is .Some(id) { b.scope[i] = id }
+            }
+            .Function | .Method | .MethodSpec => {
+                let tag = go_tag(l, t, at)
+                let name = rs_text_at(t, src, field_child(t, at, l.name))
+                if name.len() == 0 { continue }
+                let receiver = field_child(t, at, l.receiver)
+                let type_name = if tag == .Method { go_receiver(l, t, src, receiver) } else { "" }
+                let home = if type_name.len() > 0 { types.lookup(type_name) ?? 0 } else { owner }
+                let label = if home == 0 && type_name.len() > 0 { "${type_name}.${name}" } else { name.clone() }
+                let body = field_child(t, at, l.body)
+                let id = go_item(mut b, t, src, at, if tag == .Function { .Function } else { .Method }, label, home, body)
+                b.scope[i] = id
+                let (least, most) = go_params(l, t, field_child(t, at, l.parameters))
+                b.out.symbols[id.to_u64()].min_args = least
+                b.out.symbols[id.to_u64()].max_args = most
+                if receiver != NONE {
+                    let param = first_named_child(t, receiver)
+                    if param != NONE {
+                        let receiver_name = rs_text_at(t, src, field_child(t, param, l.name))
+                        rs_bind(mut b, id, receiver_name, rs_typed(type_name), n.line)
+                    }
+                }
+            }
+            .Field | .Var | .Const => {
+                let tag = go_tag(l, t, at)
+                let inside = b.out.symbols[owner.to_u64()].kind
+                if tag != .Field && inside is .Function | .Method { continue }
+                let c = n.child
+                while c != NONE {
+                    let part = t.nodes[c.to_u64()]
+                    if part.field == l.name && part.named {
+                        let kind: SymbolKind = if tag == .Field { .Field } else if tag == .Const { .Constant } else { .Variable }
+                        go_item(mut b, t, src, at, kind, rs_text_at(t, src, c), owner, NONE)
+                    }
+                    c = part.next
+                }
+            }
+            .Call => {
+                let f = field_child(t, at, l.function)
+                if go_tag(l, t, f) == .Index { f = field_child(t, f, l.operand) }
+                if f == NONE { continue }
+                let name = ""
+                let receiver = ""
+                if go_tag(l, t, f) == .Name {
+                    name = rs_text_at(t, src, f)
+                } else if go_tag(l, t, f) == .Selector {
+                    name = rs_text_at(t, src, field_child(t, f, l.field))
+                    receiver = rs_text_at(t, src, field_child(t, f, l.operand))
+                }
+                rs_refer(mut b, .Call, name, receiver, owner, n.line, go_count(l, t, field_child(t, at, l.arguments)))
+            }
+            _ => ()
+        }
+    }
+    let done = move b.out
+    done
+}

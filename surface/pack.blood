@@ -1,0 +1,222 @@
+namespace veins
+
+const LK_TOKENS: u64 = 2000
+const LK_TAIL_BYTES: u64 = 240
+
+struct LkPack {
+    lines: Vec<str>
+    used: u64
+    budget: u64
+    left: Vec<str>
+}
+
+fn lk_tokens(bytes: u64) -> u64 { (bytes * 2 + 6) / 7 }
+
+fn lk_pack_line(mut p: LkPack, line: str) {
+    p.used += line.len() + 1
+    p.lines.push(line.clone())
+}
+
+fn lk_pack_group(mut p: LkPack, title: str, rows: [str], counted: bool) {
+    if rows.len() == 0 { return }
+    let head = if counted { "$title ${rows.len()}" } else { title.clone() }
+    let n: u64 = 0
+    let size = head.len() + 1
+    while n < rows.len() && p.used + size + rows[n].len() + 1 <= p.budget {
+        size += rows[n].len() + 1
+        n += 1
+    }
+    if n > 0 {
+        lk_pack_line(mut p, head)
+        for i in 0..n { lk_pack_line(mut p, rows[i]) }
+    }
+    if n < rows.len() { p.left.push(if counted { "${rows.len() - n} of ${rows.len()} $title" } else { "${if n == 0 { "the" } else { "some" }} $title" }) }
+}
+
+fn lk_pack_source(mut p: LkPack, s: SymbolRow, source: str) {
+    let rows = source.lines()
+    let numbered: Vec<str> = []
+    let size: u64 = 0
+    for i in 0..rows.len() {
+        let line = "${s.start_line + i.to_u32()} ${rows[i]}"
+        size += line.len() + 1
+        numbered.push(move line)
+    }
+    if p.used + size <= p.budget {
+        for l in numbered { lk_pack_line(mut p, l) }
+        return
+    }
+    let room = p.budget - std.num.min(p.used + 80, p.budget)
+    let head: u64 = 0
+    let used: u64 = 0
+    while head < numbered.len() && used + numbered[head].len() + 1 <= room * 2 / 3 {
+        used += numbered[head].len() + 1
+        head += 1
+    }
+    let tail = numbered.len()
+    while tail > head && used + numbered[tail - 1].len() + 1 <= room {
+        used += numbered[tail - 1].len() + 1
+        tail -= 1
+    }
+    for i in 0..head { lk_pack_line(mut p, numbered[i]) }
+    if tail > head {
+        lk_pack_line(mut p, "... lines ${s.start_line.to_u64() + head} to ${s.start_line.to_u64() + tail - 1} left out")
+        p.left.push("${tail - head} source lines")
+    }
+    for i in tail..numbered.len() { lk_pack_line(mut p, numbered[i]) }
+}
+
+fn lk_signature_line(g: Graph, id: u32, at: str) -> str {
+    let s = symbol_row(g, id)
+    let name = lk_owner_name(g, id)
+    if s.signature.len() == 0 || s.kind == .File { return "  $at $name" }
+    let sig = lk_short(s.signature, LK_SIGNATURE)
+    if s.signature.contains(name) { "  $at $sig" } else { "  $at $name: $sig" }
+}
+
+fn lk_callee_rows(g: Graph, id: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in lk_callees(g, id) {
+        if c.target == id { continue }
+        if c.candidates > 1 {
+            out.push(lk_callee_line(g, c, LK_LINES))
+        } else {
+            out.push("${lk_signature_line(g, c.target, place(g, c.target))}${lk_note(c.certainty, 1)}")
+        }
+    }
+    out
+}
+
+fn lk_caller_rows(g: Graph, ids: Vec<u32>) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in lk_users(g, ids, [RefKind.Call, RefKind.Construct]) {
+        if ids.contains(u.id) { continue }
+        out.push("${lk_signature_line(g, u.id, "${u.path}:${u.lines[0]}")}${lk_note(u.certainty, u.candidates)}")
+    }
+    out
+}
+
+fn lk_owner_fields(g: Graph, id: u32) -> Vec<str> {
+    let owner = symbol_owner(g, id)
+    if owner == NONE || !lk_typed(symbol_kind(g, owner)) { return [] }
+    let parts = lk_parts(g, owner)
+    let fields: Vec<u32> = []
+    for p in parts {
+        for k in lk_kids(g, p) { if symbol_kind(g, k) == .Field { fields.push(k) } }
+    }
+    lk_symbol_lines(g, fields, "  ", true)
+}
+
+fn lk_pack_selector(name: str) -> bool {
+    if std.bytes.rfind_byte(name, ':') is .Some(at) {
+        return at > 0 && (name.contains("/") || (at + 1 < name.len() && name.byte(at + 1) >= '0' && name.byte(at + 1) <= '9'))
+    }
+    false
+}
+
+fn lk_pack_matches(s: Session, name: str) -> Vec<LkMatch> {
+    let g = s.graph
+    if !lk_pack_selector(name) { return lk_matches(g, name) }
+    let at = std.bytes.rfind_byte(name, ':') ?? return []
+    let path = name[0..at].clone()
+    let line = name[at + 1..].clone()
+    if line.len() == 0 { return [] }
+    for i in 0..line.len() { if line.byte(i) < '0' || line.byte(i) > '9' { return [] } }
+    let root = "${s.checkout.root}/"
+    if path.starts_with(root) { path = path[root.len()..].clone() }
+    let file = file_named(g, path)
+    if file == NONE { return [] }
+    let f = file_row(g, file)
+    let found: Vec<LkMatch> = []
+    let taken: Set<u32> = Set.new()
+    for id in f.first_symbol..f.first_symbol + f.symbol_count {
+        let row = symbol_row(g, id)
+        if row.kind == .File || "${row.start_line}" != line || taken.contains(id) { continue }
+        let ids = lk_parts(g, id)
+        for part in ids { let _ = taken.insert(part) }
+        let match_row = lk_match(g, move ids)
+        match_row.main = id
+        match_row.path = path.clone()
+        match_row.line = row.start_line
+        found.push(move match_row)
+    }
+    found
+}
+
+fn lk_pack_choice(s: Session, m: LkMatch) -> str {
+    let row = symbol_row(s.graph, m.main)
+    let path = file_row(s.graph, row.file).path
+    let selector = "${s.checkout.root}/$path:${row.start_line}"
+    "$path:${row.start_line} ${kind_word(row.kind)} ${shown_name(row)}; veins pack ${shell_word(selector)}"
+}
+
+fn lk_pack(s: Session, name: str, tokens: u64) -> Answer needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Refusal } {
+    let g = s.graph
+    let found = lk_pack_matches(s, name)
+    if found.len() == 0 {
+        if lk_pack_selector(name) {
+            let a = nothing("no indexed definition at $name")
+            lk_put_gaps(mut a, s)
+            return a
+        }
+        let a = lk_missing(s, name, 10)
+        lk_put_gaps(mut a, s)
+        return a
+    }
+    if found.len() > 1 {
+        let a = nothing("${found.len()} definitions match; choose an exact file and line")
+        let budget = tokens * 7 / 2
+        let used = a.lines[0].len() + 1
+        let shown: u64 = 0
+        for m in found {
+            let choice = lk_pack_choice(s, m)
+            if used + choice.len() + 50 > budget { break }
+            used += choice.len() + 1
+            a.lines.push(choice)
+            shown += 1
+        }
+        if shown < found.len() { a.lines.push("${found.len() - shown} choices omitted; increase --tokens") }
+        if lk_pack_selector(name) { a.lines.push("same-line definitions cannot be selected by file:line") }
+        return a
+    }
+    let m = found[0]
+    let row = symbol_row(g, m.main)
+    let budget = tokens * 7 / 2
+    let p = LkPack { lines: [], used: 0, budget: budget - std.num.min(LK_TAIL_BYTES, budget / 4), left: [] }
+    lk_pack_line(mut p, "${place(g, m.main)} ${kind_word(row.kind)} ${shown_name(row)}")
+    if row.kind != .File || row.end_line > 0 { lk_pack_source(mut p, row, source_lines(s, row.file, row.start_line, row.end_line)?) }
+    lk_pack_group(mut p, "callees", lk_callee_rows(g, m.main), true)
+    let callers = lk_caller_rows(g, m.ids)
+    if callers.len() == 0 {
+        lk_pack_group(mut p, "caller coverage", ["  no indexed caller links; other callers may exist"], false)
+    } else { lk_pack_group(mut p, "callers", callers, true) }
+    let extra = answer_new()
+    lk_put_name_calls(mut extra, g, found, 10)
+    lk_put_gaps(mut extra, s)
+    lk_pack_group(mut p, "other evidence", extra.lines, false)
+    let owner = symbol_owner(g, m.main)
+    if owner != NONE { lk_pack_group(mut p, "fields of ${shown_name(symbol_row(g, owner))}", lk_owner_fields(g, m.main), false) }
+    let others: Vec<u32> = [id for id in m.ids if id != m.main]
+    lk_pack_group(mut p, "also defined at", ["  ${place(g, id)}" for id in others], true)
+    let a = answer_new()
+    a.lines = std.mem.take(mut p.lines)
+    let last = if p.left.len() == 0 { "nothing left out" } else { "left out: ${std.text.join(p.left, ", ")}" }
+    let used = lk_tokens(p.used + last.len() + 26)
+    a.lines.push("$used of $tokens tokens used, $last")
+    a.next = "veins impact ${shell_word(shown_name(row))}"
+    a
+}
+
+pub fn cmd_pack(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let a = read_args(args, [], ["tokens"])
+    let tokens = number_of(a, "tokens", LK_TOKENS)
+    if a.wrong.len() > 0 || a.words.len() != 1 || lk_clean_name(a.words[0]).len() == 0 || tokens < 50 {
+        return usage("pack NAME or FILE:LINE [--tokens N], N from 50")
+    }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    let selector = if lk_pack_selector(a.words[0]) { a.words[0].clone() } else { lk_clean_name(a.words[0]) }
+    let out = try lk_pack(s, selector, tokens)
+    close_session(move s)
+    out?
+}

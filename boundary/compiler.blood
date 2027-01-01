@@ -1,0 +1,146 @@
+namespace veins
+
+const TS_INPUT_MAX: u64 = 8388608
+const TS_COMPILER_MAX: u64 = 33554432
+const TS_OUTPUT_MAX: u64 = 4096
+const TS_TIMEOUT_NS: u64 = 5000000000
+fn ts_program() -> str {
+    std.text.join([
+        "const ts = require(process.argv[1]), fs = require('fs'), path = require('path').posix",
+        "const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))",
+        "const file = '/' + process.argv[3], line = Number(process.argv[4]) - 1, col = Number(process.argv[5]) - 1",
+        "const files = new Map(input.map(x => ['/' + x[0], x[1]]))",
+        "function decline(reason) {",
+        "    process.stdout.write(reason)",
+        "    process.exit(0)",
+        "}",
+        "let dir = path.dirname(file), cfg",
+        "for (;;) {",
+        "    const n = path.join(dir, 'tsconfig.json')",
+        "    if (files.has(n)) {",
+        "        cfg = ts.parseConfigFileTextToJson(n, files.get(n))",
+        "        if (cfg.error || !cfg.config || cfg.config.extends) decline('unsupported-config')",
+        "        break",
+        "    }",
+        "    if (dir === '/') break",
+        "    dir = path.dirname(dir)",
+        "}",
+        "const raw = cfg && cfg.config.compilerOptions || {}, safe = {}",
+        "const keys = ['target', 'module', 'moduleResolution', 'jsx', 'strict', 'strictNullChecks', 'allowJs', 'checkJs', 'baseUrl', 'paths', 'esModuleInterop', 'allowSyntheticDefaultImports', 'resolveJsonModule']",
+        "for (const k of keys) if (Object.prototype.hasOwnProperty.call(raw, k)) safe[k] = raw[k]",
+        "const converted = ts.convertCompilerOptionsFromJson(safe, dir)",
+        "if (converted.errors.length) decline('invalid-config')",
+        "const options = Object.assign({target: ts.ScriptTarget.Latest, moduleResolution: ts.ModuleResolutionKind.Node10}, converted.options, {noLib: true, noEmit: true})",
+        "const folders = new Set(['/'])",
+        "for (const name of files.keys()) {",
+        "    let parent = path.dirname(name)",
+        "    while (!folders.has(parent)) {",
+        "        folders.add(parent)",
+        "        parent = path.dirname(parent)",
+        "    }",
+        "}",
+        "const host = {",
+        "    getSourceFile: (n, v) => files.has(n) ? ts.createSourceFile(n, files.get(n), v, true) : undefined,",
+        "    getDefaultLibFileName: () => '',",
+        "    writeFile: () => {},",
+        "    getCurrentDirectory: () => '/',",
+        "    getDirectories: () => [],",
+        "    directoryExists: n => folders.has(n),",
+        "    fileExists: n => files.has(n),",
+        "    readFile: n => files.get(n),",
+        "    realpath: n => n,",
+        "    getCanonicalFileName: n => n,",
+        "    useCaseSensitiveFileNames: () => true,",
+        "    getNewLine: () => String.fromCharCode(10)",
+        "}",
+        "const program = ts.createProgram([file], options, host)",
+        "const sf = program.getSourceFile(file)",
+        "if (!sf) decline('no-file')",
+        "let pos",
+        "try { pos = sf.getPositionOfLineAndCharacter(line, col) } catch { decline('invalid') }",
+        "const actual = sf.getLineAndCharacterOfPosition(pos)",
+        "if (actual.line !== line || actual.character !== col) decline('invalid')",
+        "let hit",
+        "function walk(n) {",
+        "    if (pos < n.pos || pos >= n.end) return",
+        "    if (ts.isCallExpression(n)) {",
+        "        const key = ts.isPropertyAccessExpression(n.expression) ? n.expression.name : n.expression",
+        "        if (ts.isIdentifier(key) && pos >= key.getStart(sf) && pos < key.getEnd()) hit = key",
+        "    }",
+        "    ts.forEachChild(n, walk)",
+        "}",
+        "walk(sf)",
+        "if (!hit) decline('no-site')",
+        "const expected = process.argv[6], first = Number(process.argv[7]), last = Number(process.argv[8])",
+        "let owner = hit.parent, matched = false",
+        "while (owner) {",
+        "    if (ts.isFunctionLike(owner)) {",
+        "        const parent = owner.parent",
+        "        const bound = (ts.isPropertyAssignment(parent) || ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent)) && parent.initializer === owner",
+        "        const assigned = ts.isBinaryExpression(parent) && parent.right === owner && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken",
+        "        const key = owner.name || (bound ? parent.name : assigned ? parent.left : undefined)",
+        "        const label = ts.isConstructorDeclaration(owner) ? 'constructor' : key && (ts.isPropertyAccessExpression(key) ? key.name.text : key.getText(sf))",
+        "        if (label) {",
+        "            const firstLine = sf.getLineAndCharacterOfPosition(owner.getStart(sf)).line + 1",
+        "            const lastLine = sf.getLineAndCharacterOfPosition(owner.getEnd()).line + 1",
+        "            matched = expected === label && firstLine === first && lastLine === last",
+        "            break",
+        "        }",
+        "    }",
+        "    owner = owner.parent",
+        "}",
+        "if (expected ? !matched : owner) decline('owner-mismatch')",
+        "const checker = program.getTypeChecker()",
+        "let symbol = checker.getSymbolAtLocation(hit)",
+        "if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol)",
+        "const declarations = symbol && symbol.declarations",
+        "if (!declarations || declarations.length !== 1) decline('unavailable')",
+        "const decl = declarations[0], target = decl.getSourceFile()",
+        "if (!files.has(target.fileName) || !decl.name || decl.name.getText(target) !== hit.text) decline('unavailable')",
+        "const callable = ts.isFunctionLike(decl) || ts.isPropertyAssignment(decl) && ts.isFunctionLike(decl.initializer) || ts.isVariableDeclaration(decl) && decl.initializer && ts.isFunctionLike(decl.initializer)",
+        "if (!callable) decline('unavailable')",
+        "const loc = target.getLineAndCharacterOfPosition(decl.getStart(target))",
+        "process.stdout.write('resolved|' + ts.version + '|' + hit.text + '|' + target.fileName.slice(1) + '|' + (loc.line + 1) + '|' + (loc.character + 1))"
+    ], "\n")
+}
+
+pub struct TsSite {
+    data: str
+    file: str
+    line: u64
+    column: u64
+    owner: str
+    first: u32
+    last: u32
+}
+
+pub fn ts_evidence(node: str, compiler: str, site: TsSite) -> str needs { std.sys.Process } {
+    let TsSite { data, file, line, column, owner, first, last } = site
+    if compiler.contains("*") || data.contains("*") { return "unavailable: invalid tool path" }
+    let cmd = std.sys.command(node)
+    std.sys.arg(mut cmd, "--permission")
+    std.sys.arg(mut cmd, "--allow-fs-read=$compiler")
+    std.sys.arg(mut cmd, "--allow-fs-read=$data")
+    std.sys.arg(mut cmd, "--no-addons")
+    std.sys.arg(mut cmd, "--max-old-space-size=384")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, ts_program())
+    std.sys.arg(mut cmd, compiler)
+    std.sys.arg(mut cmd, data)
+    std.sys.arg(mut cmd, file)
+    std.sys.arg(mut cmd, "$line")
+    std.sys.arg(mut cmd, "$column")
+    std.sys.arg(mut cmd, owner)
+    std.sys.arg(mut cmd, "$first")
+    std.sys.arg(mut cmd, "$last")
+    cmd.env = .Some([])
+    std.sys.timeout(mut cmd, TS_TIMEOUT_NS)
+    let run = try std.sys.run_bytes(cmd, TS_OUTPUT_MAX)
+    let .Ok(result) = move run else { return "unavailable: compiler launch failed" }
+    if result.timed_out { return "unavailable: compiler timed out" }
+    if result.truncated { return "unavailable: compiler output exceeded limit" }
+    if !(result.status is .Code { code: 0 }) { return "unavailable: compiler failed or permission controls unavailable" }
+    let answer = std.text.from_utf8_lossy(result.stdout)
+    if answer.starts_with("resolved|") { return answer }
+    "unavailable: $answer"
+}

@@ -1,0 +1,315 @@
+namespace veins
+
+priv const CFG_KEYS: u64 = 400
+
+@derive(Copy, Eq)
+priv enum CfgTag {
+    Plain
+    Pair
+    Map
+    List
+    Table
+    Text
+    Name
+    Dotted
+}
+
+@derive(Copy)
+priv struct CfgFrame {
+    end: u32
+    sym: u32
+    depth: u32
+}
+
+priv fn cfg_tags(g: Grammar) -> Vec<CfgTag> {
+    let table: Vec<CfgTag> = Vec.filled<CfgTag>(1024, .Plain)
+    let rows: Vec<(str, CfgTag)> = match g.language {
+        .Yaml => [
+            ("block_mapping_pair", .Pair)
+            ("flow_pair", .Pair)
+            ("block_mapping", .Map)
+            ("flow_mapping", .Map)
+            ("block_sequence", .List)
+            ("flow_sequence", .List)
+            ("string_scalar", .Text)
+            ("double_quote_scalar", .Text)
+            ("single_quote_scalar", .Text)
+        ]
+        .Toml => [
+            ("pair", .Pair)
+            ("table", .Table)
+            ("table_array_element", .Table)
+            ("inline_table", .Map)
+            ("array", .List)
+            ("string", .Text)
+            ("bare_key", .Name)
+            ("quoted_key", .Name)
+            ("dotted_key", .Dotted)
+        ]
+        _ => [
+            ("pair", .Pair)
+            ("object", .Map)
+            ("array", .List)
+            ("string", .Text)
+        ]
+    }
+    for (name, tag) in rows {
+        let id = kind_of(g, name).to_u64()
+        if id < table.len() { table[id] = tag }
+    }
+    table
+}
+
+priv fn cfg_bare(text: [u8]) -> [u8] {
+    if text.len() >= 6 && (std.bytes.starts_with(text, b"\"\"\"") || std.bytes.starts_with(text, b"'''")) {
+        return text[3..text.len() - 3]
+    }
+    if text.len() >= 2 && (text[0] == '"' || text[0] == '\'') && text[text.len() - 1] == text[0] {
+        return text[1..text.len() - 1]
+    }
+    text
+}
+
+priv fn cfg_path_like(text: [u8]) -> bool {
+    if text.len() < 4 || text.len() > 256 || text[0] == '/' { return false }
+    let slash: u64 = 0
+    let slashes: u64 = 0
+    let dot = text.len()
+    let first_dot = text.len()
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '/' {
+            if i > 0 && text[i - 1] == '/' { return false }
+            if slashes == 0 && first_dot > 0 && first_dot < i { return false }
+            slashes += 1
+            slash = i
+            dot = text.len()
+        } else if b == '.' {
+            if slashes == 0 && first_dot == text.len() { first_dot = i }
+            dot = i
+        } else if !(is_word_byte(b) || b == '-' || b == '@' || b == '+' || b == '[' || b == ']' || b >= 128) {
+            return false
+        }
+    }
+    if slashes == 0 || dot >= text.len() - 1 || dot < slash { return false }
+    let tail = text[dot + 1..]
+    if tail.len() > 10 { return false }
+    let letters = false
+    for b in tail {
+        if !is_word_byte(b) { return false }
+        if !(b >= '0' && b <= '9') { letters = true }
+    }
+    letters && !std.bytes.starts_with(text, b"application/")
+}
+
+priv fn cfg_mention(mut out: Facts, text: [u8], owner: u32, line: u32) {
+    if !cfg_path_like(text) { return }
+    out.refs.push(RefFact {
+        kind: .Mention
+        name: std.text.from_utf8_lossy(text)
+        receiver: ""
+        owner: owner
+        line: line
+        args: ANY_ARGS
+        action: .Nothing
+        operand: ""
+    })
+}
+
+priv fn cfg_symbol(mut out: Facts, src: [u8], n: SyntaxNode, stop: u32, name: [u8], owner: u32) -> u32 {
+    let id = out.symbols.len().to_u32()
+    let limit = std.num.min(name.len(), 240)
+    let end = n.end
+    let end_line = n.end_line
+    while end > n.start + 1 {
+        let b = src[end.to_u64() - 1]
+        if !(b == ' ' || b == '\n' || b == '\r' || b == '\t') { break }
+        if b == '\n' && end_line > n.line { end_line -= 1 }
+        end -= 1
+    }
+    out.symbols.push(SymbolFact {
+        kind: .Key
+        name: std.text.from_utf8_lossy(name[..limit])
+        owner: owner
+        start_byte: n.start
+        end_byte: end
+        start_line: n.line
+        end_line: end_line
+        signature: collapse_space(src[n.start.to_u64()..std.num.max(stop, n.start).to_u64()], 240)
+        returns: ""
+        min_args: 0
+        max_args: ANY_ARGS
+        exported: true
+        body_hash: 0
+        body_tokens: 0
+    })
+    id
+}
+
+priv fn cfg_holds_more(tags: Vec<CfgTag>, t: SyntaxTree, from: u32) -> bool {
+    let at = from
+    for _ in 0..8 {
+        if at == NONE { return false }
+        let n = t.nodes[at.to_u64()]
+        let tag: CfgTag = if n.kind.to_u64() < tags.len() { tags[n.kind.to_u64()] } else { .Plain }
+        if tag == .Map || tag == .List { return true }
+        if tag != .Plain { return false }
+        at = first_named_child(t, at)
+        while at != NONE && t.nodes[at.to_u64()].next != NONE && t.nodes[t.nodes[at.to_u64()].next.to_u64()].named {
+            at = t.nodes[at.to_u64()].next
+        }
+    }
+    false
+}
+
+priv fn cfg_toml_value(tags: Vec<CfgTag>, t: SyntaxTree, key: u32) -> u32 {
+    let c = if key == NONE { NONE } else { t.nodes[key.to_u64()].next }
+    while c != NONE && !t.nodes[c.to_u64()].named { c = t.nodes[c.to_u64()].next }
+    c
+}
+
+priv fn cfg_brackets(src: [u8], n: SyntaxNode) -> u32 {
+    if std.bytes.starts_with(node_text(src, n), b"[[") { 2 } else { 1 }
+}
+
+priv fn css_x_plain(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in raw { if b != '\\' { out.push(b) } }
+    out
+}
+
+pub fn extract_config(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let out = web_x_start(g.language, t, src)
+    let tags = cfg_tags(g)
+    let key_field = field_of(g, "key")
+    let value_field = field_of(g, "value")
+    let frames: Vec<CfgFrame> = [CfgFrame { end: 4294967295, sym: 0, depth: 0 }]
+    let keys: u64 = 0
+    let skip: u32 = 0
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.start < skip { continue }
+        while frames.len() > 1 && n.start >= frames[frames.len() - 1].end { frames.truncate(frames.len() - 1) }
+        let frame = frames[frames.len() - 1]
+        let tag: CfgTag = if n.named && n.kind.to_u64() < tags.len() { tags[n.kind.to_u64()] } else { .Plain }
+        match tag {
+            .Text => {
+                cfg_mention(mut out, cfg_bare(node_text(src, n)), frame.sym, n.line)
+            }
+            .List => frames.push(CfgFrame { end: n.end, sym: frame.sym, depth: 9 })
+            .Table | .Pair => {
+                let toml = g.language == .Toml
+                let key = if toml { first_named_child(t, i.to_u32()) } else { field_child(t, i.to_u32(), key_field) }
+                if key == NONE { continue }
+                let k = t.nodes[key.to_u64()]
+                skip = k.end
+                if frame.depth >= 2 || keys >= CFG_KEYS {
+                    if tag == .Pair { frames.push(CfgFrame { end: n.end, sym: frame.sym, depth: 9 }) }
+                    continue
+                }
+                let value = if tag == .Table { NONE } else if toml { cfg_toml_value(tags, t, key) } else { field_child(t, i.to_u32(), value_field) }
+                let more = tag == .Table || cfg_holds_more(tags, t, value)
+                let stop = if more { if tag == .Table { k.end + cfg_brackets(src, n) } else { k.end } } else { n.end }
+                let id = cfg_symbol(mut out, src, n, std.num.min(stop, n.end), cfg_bare(node_text(src, k)), frame.sym)
+                keys += 1
+                frames.push(CfgFrame { end: n.end, sym: id, depth: frame.depth + 1 })
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+pub fn extract_css(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let out = web_x_start(g.language, t, src)
+    let class_selector = kind_of(g, "class_selector")
+    let class_name = kind_of(g, "class_name")
+    let id_name = kind_of(g, "id_name")
+    let property_name = kind_of(g, "property_name")
+    let import_statement = kind_of(g, "import_statement")
+    let string_value = kind_of(g, "string_value")
+    let plain_value = kind_of(g, "plain_value")
+    let rule_set = kind_of(g, "rule_set")
+    let selectors = kind_of(g, "selectors")
+    let seen: Set<str> = Set.new()
+    let rules: Vec<u32> = []
+    let importing: u32 = 0
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        while rules.len() > 0 && n.start >= t.nodes[rules[rules.len() - 1].to_u64()].end { rules.truncate(rules.len() - 1) }
+        if !n.named { continue }
+        if n.kind == rule_set {
+            rules.push(i.to_u32())
+        } else if n.kind == import_statement {
+            importing = n.end
+        } else if n.start < importing && (n.kind == string_value || n.kind == plain_value) {
+            importing = 0
+            out.imports.push(ImportFact { path: std.text.from_utf8_lossy(cfg_bare(node_text(src, n))), name: "", alias: "", line: n.line })
+        } else if n.kind == id_name || (n.kind == class_name && n.parent != NONE && t.nodes[n.parent.to_u64()].kind == class_selector) {
+            let from = if n.kind == id_name && n.start > 0 && src[n.start.to_u64() - 1] == '#' { n.start - 1 } else { n.start }
+            let raw = css_x_plain(node_text(src, n))
+            let mark: str =if n.kind == id_name { "#" } else { "." }
+            mark.push(std.text.from_utf8_lossy(raw))
+            if !seen.insert(mark) { continue }
+            let whole = if rules.len() > 0 { t.nodes[rules[rules.len() - 1].to_u64()] } else { SyntaxNode { start: from, ..n } }
+            let head = if rules.len() > 0 { kind_child(t, rules[rules.len() - 1], selectors) } else { NONE }
+            let stop = if head == NONE { n.end } else { t.nodes[head.to_u64()].end }
+            let id = cfg_symbol(mut out, src, whole, stop, raw, 0)
+            out.symbols[id.to_u64()].start_line = n.line
+            out.symbols[id.to_u64()].start_byte = from
+        } else if n.kind == property_name && std.bytes.starts_with(node_text(src, n), b"--") {
+            let raw = node_text(src, n)
+            if !seen.insert(std.text.from_utf8_lossy(raw)) { continue }
+            let whole = if n.parent == NONE { n } else { t.nodes[n.parent.to_u64()] }
+            cfg_symbol(mut out, src, whole, whole.end, raw, 0)
+        }
+    }
+    out
+}
+
+priv fn html_x_attribute(g: Grammar, t: SyntaxTree, src: [u8], tag: u32, name: [u8]) -> u32 {
+    let attribute = kind_of(g, "attribute")
+    let attribute_name = kind_of(g, "attribute_name")
+    let c = t.nodes[tag.to_u64()].child
+    while c != NONE {
+        if t.nodes[c.to_u64()].kind == attribute {
+            let key = kind_child(t, c, attribute_name)
+            if key != NONE && std.bytes.eq(node_text(src, t.nodes[key.to_u64()]), name) {
+                let quoted = kind_child(t, c, kind_of(g, "quoted_attribute_value"))
+                return kind_child(t, if quoted == NONE { c } else { quoted }, kind_of(g, "attribute_value"))
+            }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    NONE
+}
+
+pub fn extract_html(g: Grammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let out = web_x_start(g.language, t, src)
+    let start_tag = kind_of(g, "start_tag")
+    let closed_tag = kind_of(g, "self_closing_tag")
+    let tag_name = kind_of(g, "tag_name")
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.named || (n.kind != start_tag && n.kind != closed_tag) { continue }
+        let at = i.to_u32()
+        let name = kind_child(t, at, tag_name)
+        if name == NONE { continue }
+        let tag = node_text(src, t.nodes[name.to_u64()])
+        let id = html_x_attribute(g, t, src, at, b"id")
+        if id != NONE {
+            let whole = if n.parent == NONE { n } else { t.nodes[n.parent.to_u64()] }
+            cfg_symbol(mut out, src, whole, n.end, node_text(src, t.nodes[id.to_u64()]), 0)
+        }
+        let link = if std.bytes.eq(tag, b"script") {
+            html_x_attribute(g, t, src, at, b"src")
+        } else if std.bytes.eq(tag, b"link") {
+            html_x_attribute(g, t, src, at, b"href")
+        } else { NONE }
+        if link != NONE && !std.bytes.starts_with(node_text(src, t.nodes[link.to_u64()]), b"data:") {
+            let l = t.nodes[link.to_u64()]
+            out.imports.push(ImportFact { path: node_str(src, l), name: "", alias: "", line: l.line })
+        }
+    }
+    out
+}

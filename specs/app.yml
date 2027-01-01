@@ -1,0 +1,10 @@
+schema: veins.app/v1
+app: veins
+repository_environment: public
+version: 0.14.0
+language: Blood
+purpose: Answer code questions about a local checkout with file, symbol, and relationship evidence.
+interface: specs/cli.yml
+evidence: docs/graph.md
+supported_artifact: linux-x86_64
+license: MIT

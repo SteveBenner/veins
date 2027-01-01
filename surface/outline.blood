@@ -1,0 +1,274 @@
+namespace veins
+
+const LK_SIGNATURE: u64 = 160
+const LK_OUTLINE: u64 = 150
+const LK_VALUE: u64 = 80
+
+struct LkFolder {
+    path: str
+    files: u64
+    lines: u64
+    symbols: u64
+}
+
+fn lk_short(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    "${text[0..text.floor_char_boundary(limit)]}..."
+}
+
+fn lk_span(s: SymbolRow) -> str { if s.start_line == s.end_line { "${s.start_line}" } else { "${s.start_line}-${s.end_line}" } }
+
+fn lk_described(s: SymbolRow) -> str {
+    let kind = kind_word(s.kind)
+    let sig = lk_short(s.signature, LK_SIGNATURE)
+    if sig.len() == 0 || sig == s.name { return if s.kind == .Section { s.name.clone() } else { "$kind ${s.name}" } }
+    if !sig.contains(s.name) { return if s.kind == .Section { sig } else { "$kind ${s.name} $sig" } }
+    if s.kind is .Constant | .Variable {
+        let short = lk_short(sig, LK_VALUE)
+        return if lk_declares(short) { short } else { "$kind $short" }
+    }
+    if s.kind == .Section || lk_callable(s.kind) || sig.contains(kind) { sig } else { "$kind $sig" }
+}
+
+fn lk_declares(sig: str) -> bool {
+    for word in ["const ", "static ", "let ", "var "] { if sig.contains(word) { return true } }
+    false
+}
+
+fn lk_small_text(s: SymbolRow) -> str {
+    if s.kind == .Field && s.signature.contains(s.name) { lk_short(s.signature, 60) } else { s.name.clone() }
+}
+
+fn lk_run_word(k: SymbolKind, count: u64) -> str { if count == 1 { kind_word(k) } else { "${kind_word(k)}s" } }
+
+fn lk_run(g: Graph, ids: [u32], from: u64, parents: Set<u32>) -> u64 {
+    let s = symbol_row(g, ids[from])
+    let to = from + 1
+    if !(s.kind is .Field | .Constant | .Variable) || parents.contains(ids[from]) { return to }
+    while to < ids.len() && !parents.contains(ids[to]) {
+        let o = symbol_row(g, ids[to])
+        if o.kind != s.kind || o.file != s.file || o.owner != s.owner { break }
+        to += 1
+    }
+    if s.kind == .Field || to - from > 2 { to } else { from + 1 }
+}
+
+fn lk_run_lines(g: Graph, ids: [u32], indent: str, wide: bool) -> Vec<str> {
+    let first = symbol_row(g, ids[0])
+    let lead = if wide { "$indent${file_row(g, first.file).path}:" } else { indent.clone() }
+    if ids.len() == 1 && first.kind != .Field { return ["$lead${lk_span(first)} ${lk_described(first)}"] }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < ids.len() {
+        let from = symbol_row(g, ids[i]).start_line
+        let end = from
+        let text = ""
+        let count: u64 = 0
+        while i < ids.len() && text.len() < LK_SIGNATURE {
+            let s = symbol_row(g, ids[i])
+            if count > 0 { text.push(", ") }
+            text.push(lk_small_text(s))
+            end = std.num.max(end, s.end_line)
+            count += 1
+            i += 1
+        }
+        out.push("$lead${if end == from { "$end" } else { "$from-$end" }} ${lk_run_word(first.kind, count)} $text")
+    }
+    out
+}
+
+fn lk_symbol_lines(g: Graph, ids: [u32], indent: str, wide: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let none: Set<u32> = Set.new()
+    let i: u64 = 0
+    while i < ids.len() {
+        let to = lk_run(g, ids, i, none)
+        for l in move lk_run_lines(g, ids[i..to], indent, wide) { out.push(l) }
+        i = to
+    }
+    out
+}
+
+fn lk_file_size(f: SourceFile) -> str {
+    let own = f.symbol_count - std.num.min(f.symbol_count, 1)
+    if f.language == .Unknown { "not indexed" } else { "${f.lines} lines, $own symbols" }
+}
+
+fn lk_from_root(s: Session, text: str, start: str) -> str needs { std.sys.Fs } {
+    let path = text.clone()
+    let colon = std.bytes.rfind_byte(path, ':') ?? 0
+    if colon > 0 && colon + 1 < path.len() && path.byte(colon + 1) >= '0' && path.byte(colon + 1) <= '9' { path = path[0..colon].clone() }
+    let here = std.path.resolve(start) catch { std.sys.IoError { .. } => s.checkout.root.clone() }
+    let whole = std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(here, path) })
+    if whole == s.checkout.root { return "" }
+    let lead = "${s.checkout.root}/"
+    if whole.starts_with(lead) { whole[lead.len()..].clone() } else { std.path.normalize(path) }
+}
+
+fn lk_files(s: Session, text: str, start: str) -> Vec<u32> needs { std.sys.Fs } {
+    let g = s.graph
+    let near = lk_from_root(s, text, start)
+    let direct = file_named(g, near)
+    if direct != NONE { return [direct] }
+    let plain = std.path.normalize(text)
+    let rooted = file_named(g, plain)
+    if rooted != NONE { return [rooted] }
+    if !plain.contains(".") && !plain.contains("/") { return [] }
+    files_ending_in(g, "/$plain")
+}
+
+fn lk_folder(s: Session, text: str, start: str) -> Option<str> needs { std.sys.Fs } {
+    let near = lk_from_root(s, text, start)
+    if near.len() == 0 { return .Some("") }
+    let plain = std.path.normalize(text)
+    let inner = "/$plain/"
+    let found: Set<str> = Set.new()
+    for i in 0..file_count(s.graph) {
+        let path = file_row(s.graph, i).path
+        if path.starts_with("$near/") { return .Some(near) }
+        if path.starts_with("$plain/") { return .Some(plain) }
+        let at = std.bytes.find(path, 0, path.len(), inner)
+        if at < path.len() { let _ = found.insert(path[0..at + inner.len() - 1].clone()) }
+    }
+    if found.len() == 1 { .Some(found.items_view()[0].clone()) } else { .None }
+}
+
+fn lk_busiest(g: Graph, file: u32) -> str {
+    let f = file_row(g, file)
+    let best = NONE
+    let most: u64 = 0
+    for id in f.first_symbol..f.first_symbol + f.symbol_count {
+        let k = symbol_kind(g, id)
+        if lk_named_only(k) { continue }
+        let n: u64 = 1
+        for e in edges_into(g, id) { if e.kind is .Call | .Construct { n += if e.certainty == .Ambiguous { 1 } else { 1000 } } }
+        if lk_weight(k) == 0 { n += 1 }
+        if n > most {
+            best = id
+            most = n
+        }
+    }
+    if best == NONE { "" } else { shown_name(symbol_row(g, best)) }
+}
+
+fn lk_outline_file(s: Session, file: u32, limit: u64) -> Answer {
+    let g = s.graph
+    let f = file_row(g, file)
+    let a = answer_new()
+    let total = f.symbol_count - std.num.min(f.symbol_count, 1)
+    a.lines.push("${f.path}:1-${std.num.max(f.lines, 1)} ${language_word(f.language)}, $total symbols")
+    let kids: Map<u32, Vec<u32>> = Map.new()
+    for id in f.first_symbol + std.num.min(f.symbol_count, 1)..f.first_symbol + f.symbol_count {
+        let up = symbol_owner(g, id)
+        kids.push_entry(if up == NONE { f.first_symbol } else { up }, id)
+    }
+    let lines: Vec<str> = []
+    let parents: Set<u32> = Set.new()
+    for k in kids.keys_view() { let _ = parents.insert(k) }
+    let stack: Vec<(Vec<u32>, u64)> = [([f.first_symbol], 0)]
+    while stack.try_pop() is .Some((run, depth)) {
+        if run[0] != f.first_symbol {
+            for l in move lk_run_lines(g, run, " ".repeat(depth * 2), false) { lines.push(l) }
+        }
+        let own = kids.get_cloned(run[0]) ?? []
+        own.sort_by { x, y => symbol_row(g, x).start_byte.cmp(symbol_row(g, y).start_byte) }
+        let runs: Vec<Vec<u32>> = []
+        let i: u64 = 0
+        while i < own.len() {
+            let to = lk_run(g, own, i, parents)
+            runs.push(own.slice(i, to))
+            i = to
+        }
+        runs.reverse()
+        for r in move runs { stack.push((r, depth + 1)) }
+    }
+    put_cut(mut a, lines, limit)
+    put_unread(mut a, g, [file])
+    let name = lk_busiest(g, file)
+    if name.len() > 0 { a.next = "veins find ${shell_word(name)}" }
+    a
+}
+
+fn lk_outline_folder(s: Session, folder: str, limit: u64) -> Answer {
+    let g = s.graph
+    let lead = if folder.len() == 0 { "" } else { "$folder/" }
+    let subs: Vec<LkFolder> = []
+    let slots: Map<str, u64> = Map.new()
+    let rows: Vec<str> = []
+    let sum = LkFolder { path: folder.clone(), files: 0, lines: 0, symbols: 0 }
+    let odd: Vec<u32> = []
+    let big = NONE
+    let most: u32 = 0
+    for i in 0..file_count(g) {
+        let f = file_row(g, i)
+        if !f.path.starts_with(lead) { continue }
+        let own = (f.symbol_count - std.num.min(f.symbol_count, 1)).to_u64()
+        sum.files += 1
+        sum.lines += f.lines.to_u64()
+        sum.symbols += own
+        if ln_family(f.language) != LN_OTHER && f.lines > most && !f.path.contains("vendor/") {
+            big = i
+            most = f.lines
+        }
+        let rest = f.path[lead.len()..].clone()
+        let cut = std.bytes.find_byte(rest, 0, rest.len(), '/')
+        if cut == rest.len() {
+            if f.unreadable.len() > 0 { odd.push(i) }
+            rows.push("${f.path} ${lk_file_size(f)}")
+            continue
+        }
+        let name = "$lead${rest[0..cut]}/"
+        let at = slots.get_cloned(name) ?? subs.len()
+        if at == subs.len() {
+            slots.insert(name.clone(), at)
+            subs.push(LkFolder { path: move name, files: 0, lines: 0, symbols: 0 })
+        }
+        subs[at].files += 1
+        subs[at].lines += f.lines.to_u64()
+        subs[at].symbols += own
+    }
+    let a = answer_new()
+    a.lines.push("${if folder.len() == 0 { s.checkout.name.clone() } else { lead }} ${lk_count(sum.files, "file")},${sum.lines} lines, ${sum.symbols} symbols")
+    let lines = ["  ${d.path} ${lk_count(d.files, "file")},${d.lines} lines, ${d.symbols} symbols" for d in subs]
+    for r in rows { lines.push("  $r") }
+    put_cut(mut a, lines, limit)
+    put_unread(mut a, g, odd)
+    if big != NONE { a.next = "veins outline ${shell_word(file_row(g, big).path)}" }
+    a
+}
+
+fn lk_outline(s: Session, text: str, limit: u64, start: str) -> Answer needs { std.sys.Fs } {
+    let g = s.graph
+    let files = lk_files(s, text, start)
+    if files.len() == 1 { return lk_outline_file(s, files[0], limit) }
+    if lk_folder(s, text, start) is .Some(folder) { return lk_outline_folder(s, folder, limit) }
+    if files.len() > 1 {
+        let a = nothing("${files.len()} files end in $text, name one")
+        put_cut(mut a, ["  ${file_row(g, i).path}" for i in files], limit)
+        a.next = "veins outline ${shell_word(file_row(g, files[0]).path)}"
+        return a
+    }
+    let a = nothing("no file or folder $text in ${s.checkout.name}, ${file_count(g)} files searched")
+    let base = lk_last_part(text)
+    let near = [id for id in symbols_like(g, base, 1000) if symbol_kind(g, id) == .File]
+    if near.len() > 0 {
+        a.lines.push("similar ${near.len()}")
+        put_cut(mut a, ["  ${symbol_row(g, id).qualified}" for id in near], 10)
+        a.next = "veins outline ${shell_word(symbol_row(g, near[0]).qualified)}"
+    }
+    a
+}
+
+fn lk_last_part(path: str) -> str {
+    if std.bytes.rfind_byte(path, '/') is .Some(at) && at + 1 < path.len() { path[at + 1..].clone() } else { path.clone() }
+}
+
+pub fn cmd_outline(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let a = read_args(args, [], ["limit"])
+    if a.wrong.len() > 0 || a.words.len() != 1 || a.words[0].len() == 0 { return usage("outline FILE|FOLDER [--limit N]") }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    let out = lk_outline(s, a.words[0], std.num.max(number_of(a, "limit", LK_OUTLINE), 1), start)
+    close_session(move s)
+    out
+}

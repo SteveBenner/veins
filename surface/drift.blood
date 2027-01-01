@@ -1,0 +1,560 @@
+namespace veins
+
+const TR_LOGS: str = " sessions session logs log history archive archived plans transcripts roasts changelogs releases migrations "
+const TR_DIARIES: [str; 14] = [
+    "changelog", "changes", "roadmap", "history", "decisions", "todo", "epic", "devlog", "release-notes", "release_notes", "wip", "journal", "news", "backlog"
+]
+const TR_PLANS: [str; 6] = [".blueprint.", ".impl.", ".implementation.", ".plan.", ".frontend.", ".concept."]
+const TR_PARTING: [str; 14] = [
+    "remove", "retire", "delete", "no longer", "replace", "rename", "gone", "dropped", "former", "used to", "supersede", "moved", "instead of", "legacy"
+]
+const TR_PEEKS: u64 = 200
+const TR_COPIED_TOKENS: u32 = 30
+const TR_SHOWN_NAMES: u64 = 4
+
+struct TrTouch {
+    commit: str
+    at: i64
+    paths: Vec<str>
+}
+
+struct TrPast {
+    touches: Vec<TrTouch>
+    last: Map<str, u32>
+    read: bool
+}
+
+struct TrClaim {
+    doc: str
+    line: u32
+    name: str
+    owner: str
+    bare: str
+    file: str
+}
+
+struct TrShape {
+    name: str
+    body: u64
+    tokens: u32
+}
+
+struct TrHome {
+    paths: Vec<str>
+    oids: Map<str, str>
+    shapes: Vec<Map<str, TrShape>>
+    bodies: Map<str, Vec<u32>>
+}
+
+struct TrCopy {
+    mine: str
+    theirs: str
+    same: u32
+    differ: Vec<str>
+}
+
+struct TrOther {
+    at: Checkout
+    copies: Vec<TrCopy>
+    twin: bool
+    problem: str
+}
+
+fn tr_is_diary(path: str) -> bool {
+    let name = std.text.ascii_lower_str(co_last_part(path))
+    for lead in TR_DIARIES { if name.starts_with(lead) { return true } }
+    for part in TR_PLANS { if name.contains(part) { return true } }
+    tr_has_part(std.text.ascii_lower_str(path), TR_LOGS)
+}
+
+fn tr_is_paper(f: SourceFile) -> bool {
+    if tr_is_history(f.path) || tr_is_diary(f.path) || tr_has_part(f.path, TR_FOREIGN) { return false }
+    match f.language {
+        .Markdown | .Text | .Docx => true
+        .Yaml => tr_has_part(f.path, " specs spec docs doc ")
+        _ => false
+    }
+}
+
+fn tr_no_past() -> TrPast { TrPast { touches: [], last: Map.new(), read: false } }
+
+fn tr_read_past(c: Checkout, mut p: TrPast) needs { std.sys.Fs } fails { Refusal } {
+    if p.read { return }
+    p.read = true
+    for commit in history(c, 1000000)? {
+        let at = p.touches.len().to_u32()
+        for path in commit.paths { if !p.last.contains(path) { p.last.insert(path.clone(), at) } }
+        p.touches.push(TrTouch { commit: commit.oid.clone(), at: commit.at, paths: commit.paths.clone() })
+    }
+}
+
+fn tr_plain_path(name: str) -> bool {
+    if name.starts_with("/") || name.starts_with("~") || !name.contains("/") || name.contains("...") || name.contains("//") { return false }
+    let bytes: [u8] = name
+    for b in bytes { if !(is_word_byte(b) || b == '/' || b == '.' || b == '-' || b == '+' || b == '@') { return false } }
+    let last = co_last_part(name)
+    let dot = std.bytes.find_byte(last, 0, last.len(), '.')
+    dot > 0 && dot + 1 < last.len()
+}
+
+fn tr_folders(files: [SourceFile]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let _ = out.insert("")
+    for f in files {
+        let end = f.path.len()
+        while end > 0 {
+            end -= 1
+            if f.path.byte(end) == '/' && !out.insert(f.path[0..end].clone()) { break }
+        }
+    }
+    out
+}
+
+fn tr_split_name(name: str) -> (str, str) {
+    let b: [u8] = name
+    let cut: u64 = 0
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == ':' || b[i] == '.' || b[i] == '#' {
+            if cut == 0 || i > from { cut = i }
+            from = i + 1
+        } else if !(is_word_byte(b[i]) || ((b[i] == '?' || b[i] == '!') && i + 1 == b.len())) {
+            return ("", "")
+        }
+    }
+    if cut == 0 || from >= b.len() { return ("", "") }
+    (name[0..cut].clone(), name[from..].clone())
+}
+
+fn tr_is_holder(k: SymbolKind) -> bool { k is .Class | .Struct | .Enum | .Interface | .Trait | .Module }
+
+fn tr_holder(g: Graph, name: str) -> u32 {
+    if name.len() == 0 || !(name.byte(0) >= 'A' && name.byte(0) <= 'Z') { return NONE }
+    let found: u32 = NONE
+    for id in symbols_named(g, name) {
+        if !tr_is_holder(symbol_kind(g, id)) || symbol_file(g, id) == NONE { continue }
+        if tr_outside_kin(g, id) || tr_has_part(file_row(g, symbol_file(g, id)).path, TR_FOREIGN) { return NONE }
+        if found == NONE { found = id }
+    }
+    found
+}
+
+fn tr_called_in(line: [u8], name: str) -> bool {
+    let at: u64 = 0
+    let want = "$name("
+    while at < line.len() {
+        let i = std.bytes.find(line, at, line.len(), want)
+        if i == line.len() { return false }
+        if i == 0 || !(is_word_byte(line[i - 1]) || line[i - 1] == '.' || line[i - 1] == ':') { return true }
+        at = i + 1
+    }
+    false
+}
+
+fn tr_line_of(src: [u8], line: u32) -> [u8] {
+    let at: u64 = 0
+    let n: u32 = 0
+    while at < src.len() {
+        let from = at
+        let _ = std.bytes.next_line(src, mut at)
+        n += 1
+        if n == line { return src[from..at] }
+    }
+    src[0..0]
+}
+
+fn tr_around(src: [u8], line: u32) -> str {
+    let at: u64 = 0
+    let n: u32 = 0
+    let from: u64 = 0
+    while at < src.len() && n <= line {
+        if n + 2 <= line { from = at }
+        let _ = std.bytes.next_line(src, mut at)
+        n += 1
+    }
+    std.text.ascii_lower_str(collapse_space(src[from..at], 4000))
+}
+
+fn tr_says_gone(g: Graph, c: Checkout, files: [SourceFile], x: TrClaim, mut failed: Vec<str>) -> bool needs { std.sys.Fs } {
+    let at = file_named(g, x.doc)
+    let text = ""
+    if files[at.to_u64()].language == .Docx {
+        for p in passage_rows(g, at) { if p.line == x.line { text.push(" ${std.text.ascii_lower_str(p.text)}") } }
+    } else {
+        text = tr_around(tr_bytes(c, x.doc, mut failed), x.line)
+    }
+    if text.len() == 0 { return true }
+    for word in TR_PARTING { if text.contains(word) { return true } }
+    false
+}
+
+fn tr_named_file(g: Graph, source: u32, line: u32) -> str {
+    let best: u32 = 0
+    let path = ""
+    for e in edges_from(g, source) {
+        if e.kind != .Mention || e.certainty == .Ambiguous || e.line > line || e.line < best || symbol_kind(g, e.target) != .File { continue }
+        let f = file_row(g, symbol_file(g, e.target))
+        if !tr_is_code(f.language) { continue }
+        best = e.line
+        path = f.path
+    }
+    path
+}
+
+fn tr_claims(c: Checkout, g: Graph, files: [SourceFile], mut paths: Vec<TrClaim>, mut names: Vec<TrClaim>, mut failed: Vec<str>) needs { std.sys.Fs } {
+    let folders = tr_folders(files)
+    let papers = [tr_is_paper(f) for f in files]
+    let held: u32 = NONE
+    let src: Vec<u8> = []
+    for l in loose_rows(g) {
+        if l.kind != .Mention { continue }
+        let at = symbol_file(g, l.source)
+        if at == NONE || !papers[at.to_u64()] { continue }
+        let doc = files[at.to_u64()].path.clone()
+        if l.name.contains("/") {
+            if !tr_plain_path(l.name) { continue }
+            for base in [std.path.parent(doc) ?? "", ""] {
+                let full = std.path.normalize(std.path.join(base, l.name))
+                if full.starts_with("..") || file_named(g, full) != NONE { continue }
+                if !folders.contains(std.path.parent(full) ?? "") { continue }
+                paths.push(TrClaim { doc: doc.clone(), line: l.line, name: l.name.clone(), owner: "", bare: "", file: full })
+            }
+            continue
+        }
+        let (lead, tail) = tr_split_name(l.name)
+        if lead.len() > 0 {
+            if language_of(l.name, "") != .Unknown { continue }
+            let holder = tr_holder(g, lead)
+            if holder == NONE { continue }
+            names.push(TrClaim { doc: doc.clone(), line: l.line, name: l.name.clone(), owner: place(g, holder), bare: std.text.from_utf8_lossy(tr_bare(tail)), file: "" })
+            continue
+        }
+        if files[at.to_u64()].language == .Docx || tr_bare(l.name).len() < 3 { continue }
+        let file = tr_named_file(g, l.source, l.line)
+        if file.len() == 0 { continue }
+        if held != at {
+            held = at
+            src = tr_bytes(c, doc, mut failed)
+        }
+        if !tr_called_in(tr_line_of(src, l.line), l.name) { continue }
+        names.push(TrClaim { doc: doc.clone(), line: l.line, name: "${l.name}()", owner: "", bare: std.text.from_utf8_lossy(tr_bare(l.name)), file: file })
+    }
+}
+
+fn tr_unspoken(c: Checkout, files: [SourceFile], move claims: Vec<TrClaim>) -> Vec<TrClaim> needs { std.sys.Fs, std.tasks.Tasks } {
+    if claims.len() == 0 { return [] }
+    let names: Map<Vec<u8>, u32> = Map.new()
+    for x in claims { let _ = names.ensure(tr_bare(x.bare).to_vec(), 0) }
+    let code = [f.clone() for f in files if tr_is_code(f.language) || f.language is .Css | .Html | .Toml | .Json]
+    let scans = std.tasks.par_map_dynamic(code, 8, { f => tr_scan_file(c, f, names) })
+    let spoken: Vec<bool> = Vec.filled(names.len(), false)
+    for s in scans {
+        if s.failed { return [] }
+        for (name, _) in s.hits { spoken[name.to_u64()] = true }
+    }
+    [x.clone() for x in claims if !spoken[tr_known_word(names, x.bare).to_u64()]]
+}
+
+fn tr_now_at(g: Graph, t: TrTouch, path: str) -> str {
+    let name = co_last_part(path)
+    let found = ""
+    for p in t.paths {
+        if p == path || co_last_part(p) != name || file_named(g, p) == NONE { continue }
+        if found.len() > 0 { return "" }
+        found = p.clone()
+    }
+    found
+}
+
+fn tr_was_in(mut s: CoStore, past: TrPast, file: str, bare: str, mut left: u64) -> str needs { std.sys.Fs } fails { Refusal } {
+    let names: Map<Vec<u8>, u32> = Map.new()
+    let _ = names.ensure(tr_bare(bare).to_vec(), 0)
+    let last = ""
+    for t in past.touches {
+        if left == 0 { return "" }
+        if !t.paths.contains(file) { continue }
+        left -= 1
+        let oid = tr_blob_at(mut s, t.commit, file)
+        if oid.len() == 0 { continue }
+        let src = tr_blob(mut s, oid)?
+        if tr_scan_words(src, names).hits.len() > 0 { return last }
+        last = t.commit.clone()
+    }
+    ""
+}
+
+fn tr_short(commit: str) -> str {
+    let hex: [u8] = commit
+    std.text.from_utf8_lossy(hex[..std.num.min(hex.len(), 9)])
+}
+
+fn tr_papers(c: Checkout, g: Graph, files: [SourceFile], mut past: TrPast, mut failed: Vec<str>) -> Vec<TrRow> needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
+    let out: Vec<TrRow> = []
+    let paths: Vec<TrClaim> = []
+    let names: Vec<TrClaim> = []
+    tr_claims(c, g, files, mut paths, mut names, mut failed)
+    let lost = tr_unspoken(c, files, move names)
+    if c.git_dir.len() > 0 && (paths.len() > 0 || lost.len() > 0) { tr_read_past(c, mut past)? }
+    let told: Set<str> = Set.new()
+    for x in paths {
+        let present = std.sys.Fs.exists(std.path.join(c.root, x.file)) ?? true
+        let at = past.last.get(x.file) ?? NONE
+        if present || at == NONE || told.contains("${x.doc}\n${x.file}") || tr_says_gone(g, c, files, x, mut failed) { continue }
+        let _ = told.insert("${x.doc}\n${x.file}")
+        let t = past.touches[at.to_u64()]
+        let now = tr_now_at(g, t, x.file)
+        let more = if now.len() > 0 { ", now $now" } else { "" }
+        out.push(TrRow { rank: 0, path: x.doc.clone(), line: x.line, text: "${x.doc}:${x.line} names ${x.file}, gone since ${tr_short(t.commit)}$more", subject: "" })
+    }
+    let left = TR_PEEKS
+    for x in lost {
+        if !told.insert("${x.doc}\n${x.name}") || tr_says_gone(g, c, files, x, mut failed) { continue }
+        if x.owner.len() > 0 {
+            let holder = tr_split_name(x.name).0
+            out.push(TrRow { rank: 1, path: x.doc.clone(), line: x.line, text: "${x.doc}:${x.line} names ${x.name}, but $holder at ${x.owner} has no ${x.bare}", subject: holder })
+            continue
+        }
+        if c.git_dir.len() == 0 { continue }
+        let store = co_store(c)?
+        let commit = tr_was_in(mut store, past, x.file, x.bare, mut left)?
+        if commit.len() == 0 { continue }
+        out.push(TrRow { rank: 2, path: x.doc.clone(), line: x.line, text: "${x.doc}:${x.line} names ${x.name}, gone from ${x.file} since ${tr_short(commit)}", subject: "" })
+    }
+    out
+}
+
+fn tr_shapes(g: Graph, f: SourceFile) -> Map<str, TrShape> {
+    let out: Map<str, TrShape> = Map.new()
+    for id in f.first_symbol..f.first_symbol + f.symbol_count {
+        if !tr_is_callable(symbol_kind(g, id)) { continue }
+        let s = symbol_row(g, id)
+        if s.name.len() == 0 { continue }
+        out.insert(tr_local_key(g, id), TrShape { name: s.name.clone(), body: s.body_hash, tokens: s.body_tokens })
+    }
+    out
+}
+
+fn tr_can_copy(f: SourceFile) -> bool {
+    tr_is_code(f.language) && f.unreadable.len() == 0 && !tr_is_history(f.path) && !tr_is_check(f.path)
+        && !tr_has_part(f.path, " node_modules dist build target out generated gen ")
+}
+
+fn tr_home(g: Graph, files: [SourceFile]) -> TrHome {
+    let out = TrHome { paths: [], oids: Map.new(), shapes: [], bodies: Map.new() }
+    for f in files {
+        out.oids.insert(f.path.clone(), f.oid.clone())
+        if !tr_can_copy(f) { continue }
+        let shapes = tr_shapes(g, f)
+        let at = out.paths.len().to_u32()
+        for s in shapes.values_view() {
+            if s.tokens < TR_COPIED_TOKENS { continue }
+            let key = "${s.name}\n${s.body}"
+            let list: Vec<u32> = out.bodies.get(key) ?? []
+            if list.len() >= 8 { continue }
+            list.push(at)
+            out.bodies.insert(key, list)
+        }
+        out.paths.push(f.path.clone())
+        out.shapes.push(shapes)
+    }
+    out
+}
+
+fn tr_match(home: TrHome, path: str, theirs: Map<str, TrShape>) -> Option<TrCopy> {
+    let votes: Map<u32, u32> = Map.new()
+    for s in theirs.values_view() {
+        if s.tokens < TR_COPIED_TOKENS { continue }
+        let list: Vec<u32> = home.bodies.get("${s.name}\n${s.body}") ?? []
+        for f in list { votes.insert(f, (votes.get(f) ?? 0) + 1) }
+    }
+    let best: u32 = NONE
+    let most: u32 = 1
+    for (f, n) in votes.entries() {
+        let nearer = best != NONE && n == most && co_last_part(home.paths[f.to_u64()]) == co_last_part(path)
+        if n > most || nearer {
+            best = f
+            most = n
+        }
+    }
+    if best == NONE { return .None }
+    let out = TrCopy { mine: home.paths[best.to_u64()].clone(), theirs: path.clone(), same: 0, differ: [] }
+    for (key, a) in home.shapes[best.to_u64()].entries() {
+        let .Some(b) = theirs.get_view(key) else { continue }
+        if a.body == b.body { out.same += 1 } else if a.tokens >= 10 || b.tokens >= 10 { out.differ.push(key.clone()) }
+    }
+    if out.differ.len() == 0 || out.same < 2 { return .None }
+    out.differ.sort()
+    .Some(out)
+}
+
+fn tr_fill_other(home: TrHome, g: Graph, mut out: TrOther) {
+    let total = file_count(g)
+    let equal: u64 = 0
+    for i in 0..total {
+        let f = file_row(g, i)
+        if home.oids.get_view(f.path) is .Some(o) && o == f.oid { equal += 1 }
+    }
+    if equal * 2 > std.num.min(total.to_u64(), home.oids.len()) {
+        out.twin = true
+        return
+    }
+    for i in 0..total {
+        let f = file_row(g, i)
+        if !tr_can_copy(f) { continue }
+        if tr_match(home, f.path, tr_shapes(g, f)) is .Some(x) { out.copies.push(x) }
+    }
+}
+
+fn tr_other(root: str, home: TrHome, c: Checkout) -> TrOther needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let out = TrOther { at: c.clone(), copies: [], twin: false, problem: "" }
+    let opened = try open_session_at(root, c)
+    match move opened {
+        .Ok(s) => {
+            tr_fill_other(home, s.graph, mut out)
+            close_session(move s)
+        }
+        .Err(e) => out.problem = tr_refusal_word(e)
+    }
+    out
+}
+
+fn tr_touched_at(p: TrPast, path: str) -> i64 {
+    let at = p.last.get(path) ?? NONE
+    if at == NONE { 0 } else { p.touches[at.to_u64()].at }
+}
+
+fn tr_newer(mine: i64, theirs: i64, name: str, other: str) -> str {
+    if mine == 0 || theirs == 0 || mine == theirs { return "no side is newer by commits" }
+    let days = (if mine > theirs { mine - theirs } else { theirs - mine }) / 86400
+    let by = if days > 1 { " by $days days" } else { "" }
+    "${if mine > theirs { name } else { other }} is newer$by"
+}
+
+fn tr_copy_rows(c: Checkout, others: [TrOther], mut past: TrPast) -> Vec<TrRow> needs { std.sys.Fs } fails { Refusal } {
+    let out: Vec<TrRow> = []
+    for o in others {
+        if o.copies.len() == 0 { continue }
+        tr_read_past(c, mut past)?
+        let theirs = tr_no_past()
+        tr_read_past(o.at, mut theirs)?
+        for x in o.copies {
+            let names = [x.differ[i].clone() for i in 0..std.num.min(x.differ.len(), TR_SHOWN_NAMES)]
+            let more = if x.differ.len() > names.len() { ", ${x.differ.len() - names.len()} more" } else { "" }
+            let side = tr_newer(tr_touched_at(past, x.mine), tr_touched_at(theirs, x.theirs), c.name, o.at.name)
+            out.push(TrRow {
+                rank: 0
+                path: x.mine.clone()
+                line: 0
+                text: "${x.mine} and ${o.at.name}:${x.theirs}, ${x.same} functions equal, ${x.differ.len()} differ: ${std.text.join(names, ", ")}$more; $side"
+                subject: ""
+            })
+        }
+    }
+    out
+}
+
+fn tr_main_moved(root: str, gs: Grammars, c: Checkout) -> Map<str, (TrPart, u8, str)> needs { std.sys.Fs, TreeSitter } fails { Refusal } {
+    let out: Map<str, (TrPart, u8, str)> = Map.new()
+    let changes = changes_on_main(c)?
+    if changes.len() == 0 { return out }
+    let store = co_store(c)?
+    for ch in changes {
+        if ch.before.len() == 0 || !tr_is_code(language_of(ch.path, "")) { continue }
+        let old = tr_before(mut store, root, gs, ch.path, ch.before)?.parts
+        let new = tr_before(mut store, root, gs, ch.path, ch.after)?.parts
+        for o in old.values_view() {
+            let key = "${ch.path}\n${o.key}"
+            if new.get_view(o.key) is .Some(n) {
+                if n.print == o.print { continue }
+                let counts = tr_is_callable(o.kind) && (n.min != o.min || n.max != o.max)
+                out.insert(key, (o.clone(), if counts { 0 } else { 2 }, if counts { "takes ${tr_takes(n.min, n.max)} on main, here ${tr_takes(o.min, o.max)}" } else { "main changed it" }))
+            } else {
+                out.insert(key, (o.clone(), 1, "main removed it"))
+            }
+        }
+    }
+    out
+}
+
+fn tr_tree_rows(root: str, gs: Grammars, c: Checkout, g: Graph) -> Vec<TrRow> needs { std.sys.Fs, TreeSitter } fails { Refusal } {
+    let out: Vec<TrRow> = []
+    if c.git_dir.len() == 0 { return out }
+    let moved = tr_main_moved(root, gs, c)?
+    if moved.len() == 0 { return out }
+    let t = TrTree { at: c.clone(), edits: [], calls: [], unread: [], problem: "" }
+    tr_fill_tree(root, gs, c, g, mut t)?
+    let told: Set<str> = Set.new()
+    for e in t.edits {
+        if moved.get_view("${e.path}\n${e.key}") is .Some(m) {
+            let at = if e.did == .Removed { e.path.clone() } else { "${e.path}:${e.part.from}-${e.part.to}" }
+            out.push(TrRow { rank: 0, path: e.path.clone(), line: e.part.from, text: "$at ${e.shown} ${tr_did_word(e.did)} here, and ${m.2}", subject: e.shown.clone() })
+        }
+        if e.did == .Removed { continue }
+        for x in edges_from(g, e.part.id) {
+            if !(x.kind is .Call | .Construct) || x.certainty == .Ambiguous { continue }
+            let target = symbol_row(g, x.target)
+            if target.file == NONE || target.kind == .File { continue }
+            let key = "${file_row(g, target.file).path}\n${tr_local_key(g, x.target)}"
+            if moved.get_view(key) is .Some(m) && told.insert("${e.path}\n${e.key}\n$key") {
+                out.push(TrRow {
+                    rank: 1 + m.1
+                    path: e.path.clone()
+                    line: x.line
+                    text: "${e.path}:${x.line} ${e.shown} calls ${shown_name(target)}, ${m.2}${certainty_note(x.certainty, 1)}"
+                    subject: shown_name(target)
+                })
+            }
+        }
+    }
+    out
+}
+
+fn tr_drift(s: Session, root: str, others: [Checkout], limit: u64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let g: view Graph = s.graph
+    let c: view Checkout = s.checkout
+    let files = [file_row(g, i) for i in 0..file_count(g)]
+    let a = answer_new()
+    let past = tr_no_past()
+    let failed: Vec<str> = []
+    let papers = tr_papers(c, g, files, mut past, mut failed)?
+    let trees = tr_tree_rows(root, load_grammars(), c, g)?
+    let home = tr_home(g, files)
+    let seen = std.tasks.par_map_dynamic(others, 1, { o => tr_other(root, home, o) })
+    let copies = tr_copy_rows(c, seen, mut past)?
+    let compared: u64 = 0
+    for o in seen { if !o.twin && o.problem.len() == 0 { compared += 1 } }
+    let read: u64 = 0
+    for f in files { if tr_is_paper(f) { read += 1 } }
+    if papers.len() + trees.len() + copies.len() == 0 {
+        a.lines.push("nothing has drifted: $read documents read, $compared other repositories compared")
+        a.status = 1
+    }
+    let subject = tr_first(papers)
+    if trees.len() > 0 { a.next = "veins clash" } else if subject.len() > 0 { a.next = "veins find ${shell_word(subject)}" }
+    if a.next.len() == 0 && papers.len() > 0 { a.next = "veins outline ${shell_word(tr_sorted(papers.clone())[0].path)}" }
+    if a.next.len() == 0 && copies.len() > 0 { a.next = "veins outline ${shell_word(tr_sorted(copies.clone())[0].path)}" }
+    tr_put(mut a, "main has moved under this worktree", move trees, limit)
+    tr_put(mut a, "documents name what is gone", move papers, limit)
+    tr_put(mut a, "copies that differ", move copies, limit)
+    for o in seen { if o.problem.len() > 0 { a.lines.push("not read: ${o.at.name} (${o.problem})") } }
+    let cut = [i.to_u32() for i in 0..files.len() if files[i].unreadable.len() > 0 && tr_is_paper(files[i])]
+    put_unread(mut a, g, cut)
+    tr_put_failed(mut a, s.unread)
+    tr_put_failed(mut a, failed)
+    a
+}
+
+pub fn cmd_drift(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, TreeSitter, std.sys.Clock } fails { Refusal } {
+    let a = read_args(args, [], ["limit"])
+    if a.wrong.len() > 0 || a.words.len() > 0 { return usage("drift [--limit N]") }
+    let c = find_checkout(start)?
+    let root = store_root()?
+    let others = [w.clone() for w in workspace(c) if w.root != c.root && (w.common_dir != c.common_dir || c.common_dir.len() == 0)]
+    let s = open_session_at(root, c)?
+    let out = try tr_drift(s, root, others, list_limit(a))
+    close_session(move s)
+    match move out {
+        .Ok(x) => x
+        .Err(e) => fail e
+    }
+}

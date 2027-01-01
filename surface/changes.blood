@@ -1,0 +1,255 @@
+namespace veins
+
+const CH_MAX_ROWS: u64 = 2200000
+const CH_MAX_BYTES: u64 = 268435456
+
+struct ChRecord {
+    key: str
+    evidence: str
+    confidence: str
+}
+
+fn ch_path(g: Graph, file: u32) -> str {
+    let (layer, raw) = store_place_file(g, file)
+    store_str(g, layer, STORE_FILES, raw.to_u64(), 0)
+}
+
+fn ch_owner(g: Graph, id: u32) -> str {
+    let row = symbol_row(g, id)
+    let path = ch_path(g, row.file)
+    let signature = ch_signature(row.signature)
+    "$path:${shown_name(row)}:$signature"
+}
+
+fn ch_signature(signature: str) -> str {
+    ch_id(std.bytes.of_str(signature))
+}
+
+fn ch_certainty(c: Certainty) -> str {
+    match c {
+        .Proven => "proven"
+        .Inferred => "inferred"
+        .Ambiguous => "ambiguous"
+    }
+}
+
+fn ch_graph_rows(g: Graph) -> Vec<ChRecord> fails { Refusal } {
+    if symbol_count(g).to_u64() > CH_MAX_ROWS { fail Refusal.TooLarge }
+    let rows: Vec<ChRecord> = Vec.with_capacity(symbol_count(g).to_u64())
+    let bytes: u64 = 0
+    for i in 0..symbol_count(g) {
+        let row = symbol_row(g, i)
+        let path = ch_path(g, row.file)
+        let label = shown_name(row)
+        let kind = kind_word(row.kind)
+        let signature = ch_signature(row.signature)
+        let key = "symbol\t$path\t$label\t$kind\t$signature"
+        let evidence = "$path:${row.start_line}"
+        bytes += key.len() + evidence.len()
+        if bytes > CH_MAX_BYTES || rows.len() >= CH_MAX_ROWS { fail Refusal.TooLarge }
+        rows.push(ChRecord { key, evidence, confidence: "" })
+    }
+    for i in 0..edge_count(g) {
+        let edge = edge_at(g, i)
+        if !(edge.kind is .Call | .Construct | .Import) { continue }
+        if edge.source >= symbol_count(g) || edge.target >= symbol_count(g) { fail Refusal.Corrupt }
+        let source = ch_owner(g, edge.source)
+        let target = ch_owner(g, edge.target)
+        let kind = if edge.kind == .Import { "import" } else if edge.kind == .Construct { "constructor caller" } else { "caller" }
+        let path = ch_path(g, symbol_file(g, edge.source))
+        let key = "$kind\t$source\t$target"
+        let evidence = "$path:${edge.line}"
+        let confidence = ch_certainty(edge.certainty)
+        bytes += key.len() + evidence.len() + confidence.len()
+        if bytes > CH_MAX_BYTES || rows.len() >= CH_MAX_ROWS { fail Refusal.TooLarge }
+        rows.push(ChRecord { key, evidence, confidence })
+    }
+    for i in 0..loose_count(g) {
+        let item = loose_at(g, i)?
+        if !(item.kind is .Call | .Construct | .Import) { continue }
+        if item.source >= symbol_count(g) { fail Refusal.Corrupt }
+        let source = ch_owner(g, item.source)
+        let kind = if item.kind == .Import { "unresolved import" } else if item.kind == .Construct { "unresolved construction" } else { "unresolved call" }
+        let path = ch_path(g, symbol_file(g, item.source))
+        let key = "$kind\t$source\t${item.receiver}\t${item.name}"
+        let evidence = "$path:${item.line}"
+        let confidence = if item.certain { "certain" } else { "uncertain" }
+        bytes += key.len() + evidence.len() + confidence.len()
+        if bytes > CH_MAX_BYTES || rows.len() >= CH_MAX_ROWS { fail Refusal.TooLarge }
+        rows.push(ChRecord { key, evidence, confidence })
+    }
+    if bytes > CH_MAX_BYTES { fail Refusal.TooLarge }
+    rows.sort_by { a, b =>
+        let order = a.key.cmp(b.key)
+        if order != .Equal { order } else if a.confidence != b.confidence { a.confidence.cmp(b.confidence) } else { a.evidence.cmp(b.evidence) }
+    }
+    rows
+}
+
+fn ch_escape(s: str) -> str { s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0a").replace("\r", "%0d") }
+
+fn ch_unescape(s: str) -> str { s.replace("%0d", "\r").replace("%0a", "\n").replace("%09", "\t").replace("%25", "%") }
+
+fn ch_id(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_hex(std.hash.xxh64(bytes, 0), 16, .Lower)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn ch_valid_id(id: str) -> bool {
+    if id.len() != 16 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+fn ch_encode(root: str, rows: [ChRecord]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_bytes("CH3\t${ch_escape(root)}\n")
+    for r in rows { out.push_bytes("${ch_escape(r.key)}\t${ch_escape(r.evidence)}\t${ch_escape(r.confidence)}\n") }
+    out.into_vec()
+}
+
+fn ch_read(path: str, id: str, root: str) -> Vec<ChRecord> needs { std.sys.Fs } fails { Refusal } {
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail Refusal.NotReadable }
+    if info.len > CH_MAX_BYTES + 17 { fail Refusal.TooLarge }
+    let held = std.sys.Fs.read_regular_bounded_nofollow(path, CH_MAX_BYTES + 17) catch { std.sys.IoError { .. } => fail Refusal.NotReadable }
+    let data = held.view_of()
+    if data.len() < 17 || std.text.from_utf8_lossy(data[0..16]) != id || data[16] != '\n' || ch_id(data[17..]) != id { fail Refusal.Corrupt }
+    let text = std.text.from_utf8_lossy(data[17..])
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0] != "CH3\t${ch_escape(root)}" || lines.len() > CH_MAX_ROWS + 1 { fail Refusal.Corrupt }
+    let rows: Vec<ChRecord> = []
+    for i in 1..lines.len() {
+        let fields = lines[i].split("\t")
+        if fields.len() != 3 { fail Refusal.Corrupt }
+        rows.push(ChRecord { key: ch_unescape(fields[0]), evidence: ch_unescape(fields[1]), confidence: ch_unescape(fields[2]) })
+    }
+    if ch_encode(root, rows) != data[17..] { fail Refusal.Corrupt }
+    for i in 1..rows.len() {
+        if rows[i - 1].key.cmp(rows[i].key) == .Greater { fail Refusal.Corrupt }
+    }
+    rows
+}
+
+fn ch_compare(old: [ChRecord], now: [ChRecord], limit: u64) -> Answer {
+    let out = answer_new()
+    let a: u64 = 0
+    let b: u64 = 0
+    let total: u64 = 0
+    while a < old.len() || b < now.len() {
+        if a < old.len() && b < now.len() && old[a].key == now[b].key {
+            if old[a].confidence != now[b].confidence {
+                total += 1
+                if total <= limit { out.lines.push("${now[b].evidence} confidence ${old[a].confidence} -> ${now[b].confidence}: ${now[b].key}") }
+            }
+            a += 1
+            b += 1
+        } else if b == now.len() || (a < old.len() && old[a].key.cmp(now[b].key) == .Less) {
+            total += 1
+            if total <= limit { out.lines.push("${old[a].evidence} lost ${old[a].key} (${old[a].confidence})") }
+            a += 1
+        } else {
+            total += 1
+            if total <= limit { out.lines.push("${now[b].evidence} added ${now[b].key} (${now[b].confidence})") }
+            b += 1
+        }
+    }
+    if total == 0 { out.lines.push("no graph changes") }
+    if total > limit { out.lines.push("${total - limit} more changes") }
+    out
+}
+
+fn ch_publish(dir: str, root: str, since: str, limit: u64, rows: [ChRecord]) -> Answer needs { std.sys.Fs } fails { Refusal } {
+    let bytes = ch_encode(root, rows)
+    if bytes.len() > CH_MAX_BYTES { fail Refusal.TooLarge }
+    let id = ch_id(bytes)
+    let previous = ""
+    let existing = ""
+    let oldest = ""
+    let oldest_time: i64 = 9223372036854775807
+    let vacant = ""
+    for i in 0..8 {
+        let path = "$dir/slot-$i"
+        let stat = try std.sys.Fs.lstat(path)
+        if stat is .Ok(info) {
+            if !(info.kind is .File) || info.len > CH_MAX_BYTES + 17 { fail Refusal.Corrupt }
+            let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => fail Refusal.NotReadable }
+            let head = std.bytes.Bytes.with_capacity(17)
+            let got = try std.sys.Fs.read_at(fd, 0, 17, mut head)
+            std.sys.Fs.close_quiet(move fd)
+            if got is .Err(_) || head.len() != 17 || head.view_of()[16] != '\n' { fail Refusal.Corrupt }
+            let found = std.text.from_utf8_lossy(head.view_of()[0..16])
+            if !ch_valid_id(found) { fail Refusal.Corrupt }
+            if found == since { previous = path.clone() }
+            if found == id { existing = path.clone() }
+            if info.modified.ns < oldest_time {
+                oldest_time = info.modified.ns
+                oldest = path
+            }
+        } else if stat is .Err(e) && e.kind is .NotFound {
+            if vacant.len() == 0 { vacant = path }
+        } else { fail Refusal.NotReadable }
+    }
+    let old: Vec<ChRecord> = []
+    if since.len() > 0 && previous.len() == 0 { return nothing("checkpoint $since is unknown or has expired in this checkout") }
+    if since.len() > 0 && since != id {
+        let earlier = try ch_read(previous, since, root)
+        let .Ok(before) = move earlier else { return nothing("checkpoint $since cannot be read or validated") }
+        old = move before
+    }
+    if existing.len() > 0 {
+        let same = std.sys.Fs.read_regular_bounded_nofollow(existing, CH_MAX_BYTES + 17) catch { std.sys.IoError { .. } => fail Refusal.NotReadable }
+        if same.len() != 17 + bytes.len() || same.view_of()[17..] != bytes { return nothing("checkpoint $id does not match its stored contents") }
+    } else {
+        let file = std.bytes.Bytes.with_capacity(bytes.len() + 17)
+        file.push_bytes(id)
+        file.push_byte('\n')
+        file.push_bytes(bytes)
+        let target = if vacant.len() > 0 { vacant } else { oldest }
+        write_atomic(target, file.view_of())?
+    }
+    let out = if since.len() == 0 || since == id { answer_new() } else { ch_compare(old, rows, limit) }
+    if since == id { out.lines.push("no graph changes") }
+    if since.len() == 0 { out.lines.push("checkpoint captured") }
+    out.lines.push("checkpoint $id")
+    out.next = "veins changes --since $id"
+    out
+}
+
+pub fn cmd_changes(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let syntax = "changes [--since ID | A B] [--limit N]"
+    let since = ""
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--since" {
+            if since.len() > 0 || i + 1 >= args.len() || !ch_valid_id(args[i + 1]) { return usage(syntax) }
+            since = args[i + 1].clone()
+            i += 2
+        } else {
+            rest.push(args[i].clone())
+            i += 1
+        }
+    }
+    let a = read_args(rest, [], ["limit"])
+    if a.wrong.len() > 0 || !(a.words.len() == 0 || (a.words.len() == 2 && since.len() == 0)) { return usage(syntax) }
+    let c = find_checkout(start)?
+    if a.words.len() == 2 { return cm_between(c, a.words, list_limit(a), start)? }
+    let root = store_root()?
+    let s = open_session(c)?
+    if s.unread.len() > 0 {
+        close_session(move s)
+        fail Refusal.NotReadable
+    }
+    let collected = try ch_graph_rows(s.graph)
+    close_session(move s)
+    let rows = collected?
+    let dir = "${graph_path(root, c)}.changes"
+    co_make_folders(dir)?
+    if !re_real_folder(dir) { return nothing("invalid checkpoint folder") }
+    let locked = std.sys.Fs.with_lock("$dir/lock", .ExclusiveNonBlocking, { => try ch_publish(dir, c.root, since, list_limit(a), rows) }) catch { std.sys.IoError { .. } => fail Refusal.NotWritable }
+    locked?
+}

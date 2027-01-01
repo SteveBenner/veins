@@ -1,0 +1,738 @@
+namespace veins
+
+const PDF_GAP: f64 = 0.17
+const PDF_NEAR: f64 = 0.9
+const PDF_BACK: f64 = -0.3
+const PDF_MAX_FORMS: u64 = 8
+const PDF_MAX_STATES: u64 = 10_000
+const PDF_MAX_TEXT: u64 = 50_000_000
+const PDF_MAX_RUNS: u64 = 1_000_000
+
+struct PdfLine {
+    page: u32
+    text: str
+}
+
+struct PdfText {
+    lines: Vec<PdfLine>
+    pages: u32
+    shown: u64
+    lost: u64
+    bytes: u64
+}
+
+@derive(Copy)
+struct PdfMatrix {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    e: f64
+    f: f64
+}
+
+struct PdfState {
+    ctm: PdfMatrix
+    font: u32
+    size: f64
+    letter: f64
+    word: f64
+    scale: f64
+    lead: f64
+    rise: f64
+}
+
+struct PdfRun {
+    way: u32
+    seq: u32
+    v: f64
+    from_u: f64
+    to_u: f64
+    size: f64
+    em: f64
+    from: u64
+    to: u64
+    spaced: bool
+}
+
+@derive(Copy)
+struct PdfLast {
+    from: u64
+    to: u64
+    u: f64
+    end: f64
+    before: f64
+    v: f64
+}
+
+struct PdfPen {
+    state: PdfState
+    saved: Vec<PdfState>
+    line: PdfMatrix
+    text: PdfMatrix
+    runs: Vec<PdfRun>
+    ways: Vec<(f64, f64)>
+    bytes: Vec<u8>
+    last: PdfLast
+    space: bool
+    depth: u64
+    actual: Vec<u8>
+    actual_at: u64
+    cover: Vec<PdfRun>
+    shown: u64
+    lost: u64
+}
+
+struct PdfFrame {
+    bytes: Vec<u8>
+    at: u64
+    resources: PdfVal
+    depth: u64
+    object: u64
+    names: Vec<(u64, u32)>
+}
+
+struct PdfRow {
+    way: u32
+    seq: u32
+    v: f64
+    size: f64
+    from_u: f64
+    to_u: f64
+    text: Vec<u8>
+}
+
+fn pdf_unit() -> PdfMatrix { PdfMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 } }
+
+fn PdfMatrix.then(m: PdfMatrix, n: PdfMatrix) -> PdfMatrix {
+    PdfMatrix {
+        a: m.a * n.a + m.b * n.c
+        b: m.a * n.b + m.b * n.d
+        c: m.c * n.a + m.d * n.c
+        d: m.c * n.b + m.d * n.d
+        e: m.e * n.a + m.f * n.c + n.e
+        f: m.e * n.b + m.f * n.d + n.f
+    }
+}
+
+fn pdf_shift(x: f64, y: f64) -> PdfMatrix { PdfMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y } }
+
+fn pdf_new_pen() -> PdfPen {
+    PdfPen {
+        state: PdfState { ctm: pdf_unit(), font: NONE, size: 0.0, letter: 0.0, word: 0.0, scale: 1.0, lead: 0.0, rise: 0.0 }
+        saved: []
+        line: pdf_unit()
+        text: pdf_unit()
+        runs: []
+        ways: []
+        bytes: []
+        last: PdfLast { from: 0, to: 0, u: 0.0, end: 0.0, before: 0.0, v: 0.0 }
+        space: false
+        depth: 0
+        actual: []
+        actual_at: 0
+        cover: []
+        shown: 0
+        lost: 0
+    }
+}
+
+fn pdf_page_text(mut doc: PdfDoc, mut fonts: PdfFonts, move content: Vec<u8>, resources: PdfVal, mut out: PdfText) {
+    let pen = pdf_new_pen()
+    pdf_play(mut doc, mut fonts, mut pen, PdfFrame { bytes: content, at: 0, resources, depth: 0, object: PDF_NO, names: [] })
+    if pen.actual_at > 0 { pdf_untag(mut pen, fonts.glyphs) }
+    out.shown += pen.shown
+    out.lost += pen.lost
+    out.bytes += pen.bytes.len()
+    if out.bytes > PDF_MAX_TEXT { doc.fail_with("over 50 MB of text") }
+    for line in move pdf_rows(pen) { out.lines.push(PdfLine { page: out.pages, text: line }) }
+    out.pages += 1
+}
+
+fn pdf_play(mut doc: PdfDoc, mut fonts: PdfFonts, mut pen: PdfPen, move first: PdfFrame) {
+    let frame = first
+    let waiting: Vec<PdfFrame> = []
+    let args: Vec<(u64, u64)> = []
+    doc.charge(frame.bytes.len())
+    while doc.fault.len() == 0 {
+        let at = pdf_next(frame.bytes, frame.at)
+        if at >= frame.bytes.len() {
+            let .Some(back) = waiting.try_pop() else { break }
+            frame = back
+            if pen.actual_at > 0 { pdf_untag(mut pen, fonts.glyphs) }
+            pdf_restore(mut pen, frame.depth)
+            args.clear()
+            continue
+        }
+        let c = frame.bytes[at]
+        if pdf_digit(c) || c == '-' || c == '.' || c == '+' || c == '/' || c == '(' || c == '<' || c == '[' {
+            let end = std.num.max<u64>(pdf_value_end(frame.bytes, at, false), at + 1)
+            if args.len() >= 64 { args.clear() }
+            args.push((at, end))
+            frame.at = end
+            continue
+        }
+        let end = std.num.max<u64>(pdf_token_end(frame.bytes, at), at + 1)
+        frame.at = end
+        let op = std.text.from_utf8_lossy(frame.bytes.view_of()[at..std.num.min<u64>(end, at + 12)])
+        if op == "Do" {
+            if waiting.len() < PDF_MAX_FORMS && args.len() > 0 {
+                let a = args[args.len() - 1]
+                let v = pdf_form(mut doc, frame.resources, frame.bytes.view_of()[a.0..a.1])
+                let number = pdf_reference_of(doc, v)
+                let open = number != PDF_NO && (frame.object == number || waiting.any({ w => w.object == number }))
+                if !open && pdf_enter(mut doc, mut fonts, mut pen, frame.resources, v) is .Some(form) {
+                    frame.depth = form.depth
+                    waiting.push(frame)
+                    frame = form
+                }
+            }
+        } else if op == "Tf" {
+            if args.len() >= 2 {
+                pen.state.font = pdf_choose(mut doc, mut fonts, mut frame, args[args.len() - 2])
+                pen.state.size = pdf_real(frame.bytes.view_of()[args[args.len() - 1].0..args[args.len() - 1].1])
+            }
+        } else if op == "gs" {
+            if args.len() > 0 { pdf_graphics(mut doc, mut fonts, mut pen, frame, args[args.len() - 1]) }
+        } else if op == "BMC" || op == "BDC" {
+            pen.depth += 1
+            if op == "BDC" && args.len() > 1 && pen.actual_at == 0 { pdf_tag(mut doc, mut pen, frame, args[args.len() - 1]) }
+        } else if op == "EMC" {
+            if pen.depth == pen.actual_at { pdf_untag(mut pen, fonts.glyphs) }
+            if pen.depth > 0 { pen.depth -= 1 }
+        } else if op == "BI" {
+            frame.at = pdf_image_end(frame.bytes, end)
+        } else if pdf_shows(op) {
+            pdf_show_op(mut pen, fonts, op, frame.bytes, args)
+            if pen.runs.len() > PDF_MAX_RUNS || pen.bytes.len() > PDF_MAX_TEXT { doc.fail_with("too much text on one page") }
+        } else {
+            pdf_move_op(mut pen, op, frame.bytes, args)
+        }
+        args.clear()
+    }
+}
+
+fn pdf_restore(mut pen: PdfPen, depth: u64) {
+    if depth < pen.saved.len() {
+        pen.state = pen.saved[depth].clone()
+        pen.saved.truncate(depth)
+    }
+}
+
+fn pdf_choose(mut doc: PdfDoc, mut fonts: PdfFonts, mut frame: PdfFrame, name: (u64, u64)) -> u32 {
+    let raw = pdf_name(frame.bytes.view_of()[name.0..name.1])
+    let mark = std.hash.fnv1a(raw)
+    doc.charge(frame.names.len())
+    for known in frame.names {
+        if known.0 == mark { return known.1 }
+    }
+    let list = pdf_at(mut doc, frame.resources, b"Font")
+    let v = pdf_field(mut doc, list, raw)
+    let slot = if v == PDF_NULL { NONE } else { pdf_font_at(mut doc, mut fonts, v) }
+    if frame.names.len() < 1000 { frame.names.push((mark, slot)) }
+    slot
+}
+
+fn pdf_graphics(mut doc: PdfDoc, mut fonts: PdfFonts, mut pen: PdfPen, frame: PdfFrame, name: (u64, u64)) {
+    let raw = pdf_name(frame.bytes.view_of()[name.0..name.1])
+    let list = pdf_at(mut doc, frame.resources, b"ExtGState")
+    let dict = pdf_at(mut doc, list, raw)
+    let font = pdf_at(mut doc, dict, b"Font")
+    let items = pdf_items(mut doc, font, 2)
+    if items.len() < 2 { return }
+    pen.state.font = pdf_font_at(mut doc, mut fonts, items[0])
+    pen.state.size = pdf_number(mut doc, items[1])
+}
+
+fn pdf_tag(mut doc: PdfDoc, mut pen: PdfPen, frame: PdfFrame, a: (u64, u64)) {
+    let raw = frame.bytes.view_of()[a.0..a.1]
+    let text: Vec<u8> = []
+    if raw.starts_with(b"<<") {
+        let place = pdf_seek(raw, 0, b"ActualText")
+        text = raw[place.0..place.1].to_vec()
+    } else {
+        let list = pdf_at(mut doc, frame.resources, b"Properties")
+        let name = pdf_name(raw)
+        let dict = pdf_at(mut doc, list, name)
+        let v = pdf_at(mut doc, dict, b"ActualText")
+        text = doc.bytes(v).to_vec()
+    }
+    if text.len() == 0 || (text[0] != '(' && text[0] != '<') { return }
+    let actual: Vec<u8> = []
+    if !pdf_document_text(pdf_string(text), mut actual) { return }
+    pen.actual = std.bytes.of_str(pdf_logical(std.text.from_utf8_lossy(actual)))
+    pen.actual_at = pen.depth
+    pen.cover = []
+}
+
+fn pdf_document_text(raw: [u8], mut out: Vec<u8>) -> bool {
+    if raw.starts_with(b"\xef\xbb\xbf") {
+        out.push_bytes(raw[3..])
+        return raw.is_valid_utf8()
+    }
+    if !raw.starts_with(b"\xfe\xff") {
+        for b in raw {
+            let c = if b >= 160 || b < 128 { b.to_u32() } else { PDF_WIN[(b - 128).to_u64()].to_u32() }
+            if !pdf_scalar(c, mut out) { return false }
+        }
+        return true
+    }
+    let map = pdf_cmap_empty()
+    map.ranges.push(PdfRange { low: 0, high: 0, from: 0, size: (raw.len() - 2).to_u32() })
+    map.slab.push_bytes(raw[2..])
+    raw.len() == 2 || pdf_mapped(map, 0, mut out)
+}
+
+fn pdf_untag(mut pen: PdfPen, glyphs: Map<str, str>) {
+    pen.actual_at = 0
+    if pen.cover.len() == 0 || pen.actual.len() == 0 { return }
+    let glyph = pen.cover[0].clone()
+    let from = pen.bytes.len()
+    let text = std.mem.take(mut pen.actual)
+    pen.bytes.push_bytes(text)
+    pen.shown -= 1
+    pdf_put(mut pen, glyphs, true, PdfRun { from, to: from, ..glyph })
+}
+
+fn pdf_cover(mut pen: PdfPen, glyph: PdfRun) {
+    pen.shown += 1
+    pen.bytes.truncate(glyph.from)
+    if pen.cover.len() == 0 {
+        pen.cover.push(glyph.clone())
+    } else if pen.cover[0].way == glyph.way && std.f64.abs(pen.cover[0].v - glyph.v) < 0.25 * glyph.size {
+        pen.cover[0].from_u = std.f64.min(pen.cover[0].from_u, glyph.from_u)
+        pen.cover[0].to_u = std.f64.max(pen.cover[0].to_u, glyph.to_u)
+    }
+}
+
+fn pdf_has_text(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] == 'T' && i + 1 < b.len() && (b[i + 1] == 'j' || b[i + 1] == 'J') { return true }
+        if b[i] == 'D' && i + 1 < b.len() && b[i + 1] == 'o' { return true }
+        if b[i] == '\'' || b[i] == '"' { return true }
+    }
+    false
+}
+
+fn pdf_form(mut doc: PdfDoc, resources: PdfVal, raw: [u8]) -> PdfVal {
+    let list = pdf_at(mut doc, resources, b"XObject")
+    let name = pdf_name(raw)
+    pdf_field(mut doc, list, name)
+}
+
+fn pdf_enter(mut doc: PdfDoc, mut fonts: PdfFonts, mut pen: PdfPen, resources: PdfVal, v: PdfVal) -> Option<PdfFrame> {
+    let number = pdf_reference_of(doc, v)
+    if number < fonts.quiet.len() && fonts.quiet[number] { return .None }
+    let dict = pdf_resolve(mut doc, v)
+    let form = pdf_is(mut doc, dict, b"Subtype", b"Form")
+    let bytes: Vec<u8> = if form { pdf_stream(mut doc, dict) ?? [] } else { [] }
+    if !pdf_has_text(bytes) {
+        if number < fonts.quiet.len() { fonts.quiet[number] = true }
+        return .None
+    }
+    let own = pdf_at(mut doc, dict, b"Resources")
+    let placed = pdf_at(mut doc, dict, b"Matrix")
+    let numbers: Vec<f64> = []
+    for item in pdf_items(mut doc, placed, 6) { numbers.push(pdf_number(mut doc, item)) }
+    let depth = pen.saved.len()
+    pen.saved.push(pen.state.clone())
+    pen.state.ctm = pdf_matrix(numbers).then(pen.state.ctm)
+    doc.charge(bytes.len())
+    .Some(PdfFrame { bytes, at: 0, resources: if own == PDF_NULL { resources } else { own }, depth, object: number, names: [] })
+}
+
+fn pdf_matrix(n: [f64]) -> PdfMatrix {
+    if n.len() < 6 { return pdf_unit() }
+    PdfMatrix { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5] }
+}
+
+fn pdf_image_end(b: [u8], from: u64) -> u64 {
+    let at = std.bytes.find(b, from, b.len(), b"ID")
+    while at < b.len() {
+        at = std.bytes.find(b, at + 1, b.len(), b"EI")
+        if at == b.len() { break }
+        let after = at + 2
+        if !pdf_blank(b[at - 1]) || (after < b.len() && !pdf_blank(b[after])) { continue }
+        let clear = true
+        for i in after..std.num.min<u64>(after + 12, b.len()) {
+            if (b[i] < 32 && !pdf_blank(b[i])) || b[i] > 126 { clear = false }
+        }
+        if clear { return after }
+    }
+    b.len()
+}
+
+fn pdf_numbers(b: [u8], args: [(u64, u64)]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for a in args { out.push(pdf_real(b[a.0..a.1])) }
+    out
+}
+
+fn pdf_tail(n: [f64], count: u64) -> [f64] { if n.len() > count { n[n.len() - count..] } else { n } }
+
+fn pdf_move_op(mut pen: PdfPen, op: str, b: [u8], args: [(u64, u64)]) {
+    if op.len() > 2 { return }
+    let all = pdf_numbers(b, args)
+    let n = pdf_tail(all, 6)
+    let one = if n.len() > 0 { n[n.len() - 1] } else { 0.0 }
+    match op {
+        "q" => {
+            if pen.saved.len() < PDF_MAX_STATES { pen.saved.push(pen.state.clone()) }
+        },
+        "Q" => {
+            if pen.saved.try_pop() is .Some(state) { pen.state = state }
+        },
+        "cm" => { pen.state.ctm = pdf_matrix(n).then(pen.state.ctm) },
+        "BT" => {
+            pen.line = pdf_unit()
+            pen.text = pdf_unit()
+        },
+        "Tm" => {
+            pen.line = pdf_matrix(n)
+            pen.text = pen.line
+        },
+        "Td" => { pdf_step(mut pen, n) },
+        "TD" => {
+            pen.state.lead = 0.0 - one
+            pdf_step(mut pen, n)
+        },
+        "T*" => { pdf_new_line(mut pen) },
+        "Tc" => { pen.state.letter = one },
+        "Tw" => { pen.state.word = one },
+        "Tz" => { pen.state.scale = one / 100.0 },
+        "TL" => { pen.state.lead = one },
+        "Ts" => { pen.state.rise = one },
+        _ => {},
+    }
+}
+
+fn pdf_step(mut pen: PdfPen, n: [f64]) {
+    if n.len() < 2 { return }
+    pen.line = pdf_shift(n[n.len() - 2], n[n.len() - 1]).then(pen.line)
+    pen.text = pen.line
+}
+
+fn pdf_new_line(mut pen: PdfPen) {
+    pen.line = pdf_shift(0.0, 0.0 - pen.state.lead).then(pen.line)
+    pen.text = pen.line
+}
+
+fn pdf_shows(op: str) -> bool { op == "Tj" || op == "TJ" || op == "'" || op == "\"" }
+
+fn pdf_show_op(mut pen: PdfPen, fonts: PdfFonts, op: str, b: [u8], args: [(u64, u64)]) {
+    if op == "\"" && args.len() >= 3 {
+        pen.state.word = pdf_real(b[args[args.len() - 3].0..args[args.len() - 3].1])
+        pen.state.letter = pdf_real(b[args[args.len() - 2].0..args[args.len() - 2].1])
+    }
+    if op == "'" || op == "\"" { pdf_new_line(mut pen) }
+    if args.len() == 0 { return }
+    let a = args[args.len() - 1]
+    let raw = b[a.0..a.1]
+    if pen.state.font == NONE {
+        let hidden = pdf_string(raw).len()
+        pen.shown += hidden
+        pen.lost += hidden
+        return
+    }
+    let font = fonts.fonts[pen.state.font.to_u64()]
+    if raw[0] != '[' {
+        pdf_show(mut pen, fonts.glyphs, font, pdf_string(raw))
+        return
+    }
+    let at = pdf_next(raw, 1)
+    while at < raw.len() && raw[at] != ']' {
+        let end = std.num.max<u64>(pdf_token_end(raw, at), at + 1)
+        if raw[at] == '(' || raw[at] == '<' {
+            pdf_show(mut pen, fonts.glyphs, font, pdf_string(raw[at..end]))
+        } else {
+            let back = 0.0 - pdf_real(raw[at..end]) / 1000.0 * pen.state.size
+            pdf_advance(mut pen, font.vertical, if font.vertical { back } else { back * pen.state.scale })
+        }
+        at = pdf_next(raw, end)
+    }
+}
+
+fn pdf_advance(mut pen: PdfPen, vertical: bool, by: f64) {
+    if vertical {
+        pen.text.e += by * pen.text.c
+        pen.text.f += by * pen.text.d
+    } else {
+        pen.text.e += by * pen.text.a
+        pen.text.f += by * pen.text.b
+    }
+}
+
+fn pdf_length(x: f64, y: f64) -> f64 { (x * x + y * y).sqrt() }
+
+fn pdf_show(mut pen: PdfPen, glyphs: Map<str, str>, font: PdfFont, raw: [u8]) {
+    let s = pen.state.clone()
+    let m = pdf_shift(0.0, s.rise).then(pen.text).then(s.ctm)
+    let along: (f64, f64) = if font.vertical { (m.c, m.d) } else { (m.a, m.b) }
+    let across = if font.vertical { pdf_length(m.a, m.b) } else { pdf_length(m.c, m.d) }
+    let length = pdf_length(along.0, along.1)
+    let stretch = if font.vertical { 1.0 } else { s.scale }
+    let forward = if font.vertical { s.size < 0.0 } else { s.size * s.scale >= 0.0 }
+    let sign: f64 = if forward { 1.0 } else { -1.0 }
+    let em = std.f64.abs(s.size * stretch) * length * font.em
+    let size = std.f64.abs(s.size) * across * font.em
+    let visible = em > 0.000001 && size > 0.000001 && em < 1000000000.0 && size < 1000000000.0
+    let ux = if visible { along.0 / length * sign } else { 1.0 }
+    let uy = if visible { along.1 / length * sign } else { 0.0 }
+    let way = pdf_way(mut pen, ux, uy)
+    ux = pen.ways[way.to_u64()].0
+    uy = pen.ways[way.to_u64()].1
+    let start = m.e * ux + m.f * uy
+    let v = m.f * ux - m.e * uy
+    let done: f64 = 0.0
+    let at: u64 = 0
+    while at < raw.len() {
+        let (code, used) = font.next(raw, at)
+        at += used
+        let width = if font.vertical { -1.0 } else { font.width(code) }
+        let ink = width * s.size * stretch
+        let from = pen.bytes.len()
+        let known = font.read(code, used, mut pen.bytes)
+        if visible {
+            let u = start + done * length * sign
+            let glyph = PdfRun { way, seq: 0, v, from_u: u, to_u: u + ink * length * sign, size, em, from, to: from, spaced: false }
+            if pen.actual_at > 0 { pdf_cover(mut pen, glyph) } else { pdf_put(mut pen, glyphs, known, glyph) }
+        } else {
+            pen.bytes.truncate(from)
+        }
+        let word = if used == 1 && code == 32 { s.word } else { 0.0 }
+        done += ink + (s.letter + word) * stretch
+    }
+    pdf_advance(mut pen, font.vertical, done)
+}
+
+fn pdf_way(mut pen: PdfPen, ux: f64, uy: f64) -> u32 {
+    if pen.runs.len() > 0 {
+        let recent = pen.runs[pen.runs.len() - 1].way
+        let w = pen.ways[recent.to_u64()]
+        if w.0 * ux + w.1 * uy > 0.9998 { return recent }
+    }
+    for i in 0..pen.ways.len() {
+        let w = pen.ways[i]
+        if w.0 * ux + w.1 * uy > 0.9998 { return i.to_u32() }
+    }
+    pen.ways.push((ux, uy))
+    (pen.ways.len() - 1).to_u32()
+}
+
+fn pdf_put(mut pen: PdfPen, glyphs: Map<str, str>, known: bool, drawn: PdfRun) {
+    let from = drawn.from
+    let glyph = drawn
+    pen.shown += 1
+    if !known {
+        pen.lost += 1
+        pen.bytes.truncate(from)
+        pen.bytes.push_str("\u{fffd}")
+    }
+    let to = pen.bytes.len()
+    if to == from { return }
+    if pen.bytes[from] == ' ' && to == from + 1 {
+        pen.bytes.truncate(from)
+        pen.space = true
+        return
+    }
+    let edge = std.f64.max(std.f64.abs(glyph.from_u), std.f64.abs(glyph.v))
+    if !(edge < 1000000000.0) || !(std.f64.abs(glyph.to_u) < 1000000000.0) {
+        pen.bytes.truncate(from)
+        return
+    }
+    if pen.runs.len() > 0 && known { glyph = pdf_marry(mut pen, glyphs, glyph) }
+    to = pen.bytes.len()
+    if pen.runs.len() > 0 && pdf_extend(mut pen, glyph) { return }
+    let seq = pen.runs.len().to_u32()
+    pen.runs.push(PdfRun { seq, to, spaced: pen.space, ..glyph })
+    pen.last = PdfLast { from: glyph.from, to, u: glyph.from_u, end: glyph.to_u, before: glyph.from_u, v: glyph.v }
+    pen.space = false
+}
+
+fn pdf_over(from: f64, to: f64, middle: f64, slack: f64) -> bool { middle > from - slack && middle < to + slack }
+
+fn pdf_marry(mut pen: PdfPen, glyphs: Map<str, str>, glyph: PdfRun) -> PdfRun {
+    let last = pen.last
+    let i = pen.runs.len() - 1
+    if pen.space || pen.runs[i].way != glyph.way || std.f64.abs(last.v - glyph.v) > 0.6 * glyph.size { return glyph }
+    let old = pen.bytes.view_of()[last.from..last.to].to_vec()
+    let new = pen.bytes.view_of()[glyph.from..].to_vec()
+    let slack = 0.05 * glyph.em
+    let from_u = glyph.from_u
+    let to_u = glyph.to_u
+    let whole: Vec<u8> = []
+    if pdf_over(glyph.from_u, glyph.to_u, (last.u + last.end) / 2.0, slack) { whole = pdf_compose(glyphs, old, new) }
+    if whole.len() == 0 && pdf_over(last.u, last.end, (glyph.from_u + glyph.to_u) / 2.0, slack) {
+        whole = pdf_compose(glyphs, new, old)
+        from_u = last.u
+        to_u = last.end
+    }
+    if whole.len() == 0 { return glyph }
+    pen.bytes.truncate(last.from)
+    pen.bytes.push_bytes(whole)
+    if last.from == pen.runs[i].from {
+        pen.space = pen.runs[i].spaced
+        pen.runs.truncate(i)
+    } else {
+        pen.runs[i].to = last.from
+        pen.runs[i].to_u = last.before
+    }
+    pen.last.to = last.from
+    PdfRun { from: last.from, from_u, to_u, ..glyph }
+}
+
+fn pdf_extend(mut pen: PdfPen, glyph: PdfRun) -> bool {
+    let from = glyph.from
+    let to = pen.bytes.len()
+    let i = pen.runs.len() - 1
+    let run = pen.runs[i].clone()
+    if run.way != glyph.way || std.f64.abs(run.v - glyph.v) > 0.25 * glyph.size { return false }
+    let twin = std.f64.abs(glyph.from_u - pen.last.u) < 0.05 * glyph.em
+    if twin && std.bytes.eq(pen.bytes.view_of()[pen.last.from..pen.last.to], pen.bytes.view_of()[from..to]) {
+        pen.bytes.truncate(from)
+        return true
+    }
+    let gap = glyph.from_u - run.to_u
+    let begin = from
+    if gap < PDF_BACK * glyph.em || gap > PDF_NEAR * glyph.em { return false }
+    let dots = pen.last.to == pen.last.from + 1 && to == from + 1 && pen.bytes[pen.last.from] == '.' && pen.bytes[from] == '.'
+    if pen.space || (!dots && gap > PDF_GAP * glyph.em) {
+        let letter = pen.bytes.view_of()[from..to].to_vec()
+        pen.bytes.truncate(from)
+        pen.bytes.push(' ')
+        pen.bytes.push_bytes(letter)
+        begin += 1
+    }
+    pen.runs[i].to = pen.bytes.len()
+    pen.runs[i].to_u = glyph.to_u
+    pen.last = PdfLast { from: begin, to: pen.bytes.len(), u: glyph.from_u, end: glyph.to_u, before: run.to_u, v: glyph.v }
+    pen.space = false
+    true
+}
+
+fn pdf_fine(x: f64) -> i64 { (x * 1000.0).to_i64() }
+
+fn pdf_rows(pen: PdfPen) -> Vec<str> {
+    let order = pen.runs.clone()
+    order.sort_by { a, b => a.way.cmp(b.way).then(pdf_fine(b.v).cmp(pdf_fine(a.v))).then(a.seq.cmp(b.seq)) }
+    let rows: Vec<PdfRow> = []
+    let columns = pen.ways.len() > 1
+    let from: u64 = 0
+    while from < order.len() {
+        let v = order[from].v
+        let size = order[from].size
+        let to = from + 1
+        while to < order.len() && order[to].way == order[from].way {
+            let next = order[to]
+            let big = std.f64.max(size, next.size)
+            let small = std.f64.min(size, next.size)
+            let reach = if big > 2.0 * small { small } else { big }
+            if v - next.v > 0.5 * reach { break }
+            if next.size > size {
+                v = next.v
+                size = next.size
+            }
+            to += 1
+        }
+        let before = rows.len()
+        pdf_join(pen, order.view_of()[from..to], mut rows)
+        if rows.len() > before + 1 { columns = true }
+        from = to
+    }
+    for i in 1..std.num.max<u64>(rows.len(), 1) {
+        if rows[i].from_u > rows[i - 1].to_u || rows[i].to_u < rows[i - 1].from_u { columns = true }
+    }
+    if columns { rows.sort_by { a, b => a.seq.cmp(b.seq) } }
+    let out: Vec<str> = []
+    for row in rows {
+        let text = pdf_tidy(row.text)
+        if text.len() > 0 { out.push(text) }
+    }
+    out
+}
+
+fn pdf_beside(a: PdfRun, b: PdfRun) -> bool { a.seq + 1 == b.seq || b.seq + 1 == a.seq }
+
+fn pdf_join(pen: PdfPen, runs: [PdfRun], mut rows: Vec<PdfRow>) {
+    let row = runs.to_vec()
+    row.sort_by { a, b => pdf_fine(a.from_u).cmp(pdf_fine(b.from_u)).then(a.seq.cmp(b.seq)) }
+    let start = rows.len()
+    for i in 0..row.len() {
+        let run = row[i]
+        let word = pen.bytes.view_of()[run.from..run.to]
+        if i > 0 && rows.len() > start {
+            let before = row[i - 1]
+            let same = std.bytes.eq(pen.bytes.view_of()[before.from..before.to], word)
+            if same && run.from_u - before.from_u < 0.1 * run.em && std.f64.abs(run.v - before.v) < 0.1 * run.size { continue }
+            let last = rows.len() - 1
+            let em = std.f64.min(run.em, before.em)
+            let gap = run.from_u - rows[last].to_u
+            let beside = pdf_beside(before, run)
+            if beside || (gap > PDF_BACK * em && gap < PDF_NEAR * em) {
+                let asked = beside && (if before.seq < run.seq { run.spaced } else { before.spaced })
+                if asked || gap > PDF_GAP * em || gap < 0.0 - em { rows[last].text.push(' ') }
+                rows[last].text.push_bytes(word)
+                rows[last].to_u = std.f64.max(rows[last].to_u, run.to_u)
+                rows[last].seq = std.num.min<u32>(rows[last].seq, run.seq)
+                continue
+            }
+        }
+        rows.push(PdfRow { way: run.way, seq: run.seq, v: run.v, size: run.size, from_u: run.from_u, to_u: run.to_u, text: word.to_vec() })
+    }
+}
+
+fn pdf_from_right(c: u32) -> bool {
+    (c >= 0x590 && c < 0x660) || (c >= 0x66e && c < 0x6f0) || (c >= 0x6fa && c < 0x900) || (c >= 0xfb1d && c < 0xfe00) || (c >= 0xfe70 && c < 0xff00)
+}
+
+fn pdf_neutral(c: u32) -> bool { c < 48 || (c > 57 && c < 65) || (c > 90 && c < 97) || (c > 122 && c < 127) }
+
+fn pdf_mirror(c: u32) -> u32 {
+    if c == 40 { return 41 }
+    if c == 41 { return 40 }
+    if c == 91 { return 93 }
+    if c == 93 { return 91 }
+    c
+}
+
+fn pdf_logical(text: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    let right: u64 = 0
+    let left: u64 = 0
+    for c in text.chars() {
+        if pdf_from_right(c) { right += 1 } else if !pdf_neutral(c) { left += 1 }
+        chars.push(c)
+    }
+    if right == 0 || right < left { return text.clone() }
+    chars.reverse()
+    let out = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        if pdf_from_right(chars[i]) || pdf_neutral(chars[i]) {
+            out.push_scalar(pdf_mirror(chars[i]))
+            i += 1
+            continue
+        }
+        let end = i
+        let j = i
+        while j < chars.len() && !pdf_from_right(chars[j]) {
+            if !pdf_neutral(chars[j]) { end = j + 1 }
+            j += 1
+        }
+        let k = end
+        while k > i {
+            k -= 1
+            out.push_scalar(chars[k])
+        }
+        i = end
+    }
+    out
+}
+
+fn pdf_tidy(raw: [u8]) -> str {
+    let text = collapse_space(raw, raw.len() + 1)
+    for c in text.chars() {
+        if c != 0xfffd && c != 32 { return pdf_logical(text) }
+    }
+    ""
+}

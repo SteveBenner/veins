@@ -1,0 +1,2214 @@
+namespace veins
+
+@derive(Copy, Eq)
+priv enum TsXTag {
+    Plain
+    Ident
+    PropIdent
+    TypeIdent
+    NestedType
+    ShortProp
+    ShortPat
+    ImportStmt
+    ImportWord
+    Export
+    FuncDecl
+    FuncSig
+    FuncExpr
+    Arrow
+    FuncType
+    ClassDecl
+    ClassExpr
+    Heritage
+    Implements
+    ExtendsType
+    Method
+    MethodSig
+    FieldDef
+    PropSig
+    Interface
+    TypeAlias
+    Enum
+    EnumBody
+    EnumAssign
+    Module
+    Ambient
+    Program
+    Block
+    LexDecl
+    Declarator
+    Assign
+    Amend
+    Call
+    New
+    Member
+    Subscript
+    Str
+    Template
+    Object
+    Pair
+    Return
+    Throw
+    Jsx
+    TypeParam
+    Param
+    OptParam
+    Params
+    ObjPat
+    ArrPat
+    RestPat
+    AssignPat
+    PairPat
+    ObjAssignPat
+    ForIn
+    Catch
+    Paren
+    As
+    NonNull
+    TypeAssert
+    Await
+    UnionType
+    GenericType
+    WrapType
+    PlainType
+    Annotation
+    TypeArgs
+    Arguments
+    Spread
+    Modifier
+    Comment
+    This
+    Super
+    ExportClause
+}
+
+@derive(Copy)
+priv struct TsXFields {
+    name: u16
+    value: u16
+    kind: u16
+    of_type: u16
+    function: u16
+    arguments: u16
+    constructor: u16
+    object: u16
+    property: u16
+    source: u16
+    body: u16
+    parameters: u16
+    parameter: u16
+    returns: u16
+    left: u16
+    right: u16
+    pattern: u16
+    key: u16
+    alias: u16
+    index: u16
+    readonly_word: u16
+    get_word: u16
+    set_word: u16
+    star: u16
+}
+
+@derive(Copy)
+priv struct TsXFrame {
+    end: u32
+    sym: u32
+    object: u32
+    every: bool
+}
+
+@derive(Copy)
+priv struct TsXScope {
+    end: u32
+    id: u32
+}
+
+@derive(Copy, Eq)
+priv enum TsXWhat {
+    Call
+    New
+    Jsx
+    TypeUse
+    Value
+    Inherit
+    SuperCall
+    Throw
+}
+
+@derive(Copy)
+priv struct TsXUse {
+    at: u32
+    owner: u32
+    scope: u32
+    what: TsXWhat
+}
+
+priv struct TsXBlank {
+    owner: u32
+    line: u32
+    sym: u32
+    name: str
+}
+
+@derive(Copy)
+priv struct TsXLate {
+    scope: u32
+    at: u32
+    value: u32
+    line: u32
+}
+
+priv struct TsXPick {
+    name: str
+    receiver: str
+}
+
+priv struct TsXWalk {
+    f: TsXFields
+    tags: Vec<TsXTag>
+    marked: Vec<bool>
+    renamed: Vec<u16>
+    out: Facts
+    frames: Vec<TsXFrame>
+    scopes: Vec<TsXScope>
+    parents: Vec<u32>
+    names: Map<u64, u64>
+    members: Map<u64, bool>
+    supers: Map<u32, u32>
+    bound: Map<u64, u32>
+    wrapped: Map<u32, u32>
+    homes: Map<u64, u32>
+    fixed: Set<u64>
+    claimed: Set<u32>
+    blanks: Vec<TsXBlank>
+    late: Vec<TsXLate>
+    wraps: Vec<u32>
+    mixed: Set<u64>
+    copies: Vec<(u64, u32)>
+    picks: Vec<TsXPick>
+    uses: Vec<TsXUse>
+    exports: Vec<(u32, u32)>
+    shared: Vec<u32>
+    taken: u32
+    skip: u32
+    budget: u64
+    modular: bool
+}
+
+priv const TS_X_LOCAL: u64 = 1
+priv const TS_X_IMPORT: u64 = 2
+priv const TS_X_PICK: u64 = 3
+priv const TS_X_SYMBOL: u64 = 4
+
+priv fn ts_x_tag_table(g: Grammar) -> Vec<TsXTag> {
+    let table: Vec<TsXTag> = Vec.filled<TsXTag>(2048, .Plain)
+    let rows: Vec<(str, TsXTag)> = [
+        ("identifier", .Ident)
+        ("property_identifier", .PropIdent)
+        ("private_property_identifier", .PropIdent)
+        ("type_identifier", .TypeIdent)
+        ("nested_type_identifier", .NestedType)
+        ("shorthand_property_identifier", .ShortProp)
+        ("shorthand_property_identifier_pattern", .ShortPat)
+        ("import_statement", .ImportStmt)
+        ("import", .ImportWord)
+        ("export_statement", .Export)
+        ("export_clause", .ExportClause)
+        ("function_declaration", .FuncDecl)
+        ("generator_function_declaration", .FuncDecl)
+        ("function_signature", .FuncSig)
+        ("function_expression", .FuncExpr)
+        ("generator_function", .FuncExpr)
+        ("arrow_function", .Arrow)
+        ("function_type", .FuncType)
+        ("constructor_type", .FuncType)
+        ("call_signature", .FuncType)
+        ("construct_signature", .FuncType)
+        ("class_declaration", .ClassDecl)
+        ("abstract_class_declaration", .ClassDecl)
+        ("class", .ClassExpr)
+        ("class_heritage", .Heritage)
+        ("extends_clause", .Heritage)
+        ("implements_clause", .Implements)
+        ("extends_type_clause", .ExtendsType)
+        ("method_definition", .Method)
+        ("method_signature", .MethodSig)
+        ("abstract_method_signature", .MethodSig)
+        ("public_field_definition", .FieldDef)
+        ("field_definition", .FieldDef)
+        ("property_signature", .PropSig)
+        ("interface_declaration", .Interface)
+        ("type_alias_declaration", .TypeAlias)
+        ("enum_declaration", .Enum)
+        ("enum_body", .EnumBody)
+        ("enum_assignment", .EnumAssign)
+        ("internal_module", .Module)
+        ("module", .Module)
+        ("ambient_declaration", .Ambient)
+        ("program", .Program)
+        ("statement_block", .Block)
+        ("lexical_declaration", .LexDecl)
+        ("variable_declaration", .LexDecl)
+        ("variable_declarator", .Declarator)
+        ("assignment_expression", .Assign)
+        ("augmented_assignment_expression", .Amend)
+        ("call_expression", .Call)
+        ("new_expression", .New)
+        ("member_expression", .Member)
+        ("subscript_expression", .Subscript)
+        ("string", .Str)
+        ("template_string", .Template)
+        ("object", .Object)
+        ("pair", .Pair)
+        ("return_statement", .Return)
+        ("throw_statement", .Throw)
+        ("jsx_opening_element", .Jsx)
+        ("jsx_self_closing_element", .Jsx)
+        ("type_parameter", .TypeParam)
+        ("required_parameter", .Param)
+        ("optional_parameter", .OptParam)
+        ("formal_parameters", .Params)
+        ("object_pattern", .ObjPat)
+        ("array_pattern", .ArrPat)
+        ("rest_pattern", .RestPat)
+        ("assignment_pattern", .AssignPat)
+        ("pair_pattern", .PairPat)
+        ("object_assignment_pattern", .ObjAssignPat)
+        ("for_in_statement", .ForIn)
+        ("catch_clause", .Catch)
+        ("parenthesized_expression", .Paren)
+        ("as_expression", .As)
+        ("satisfies_expression", .As)
+        ("non_null_expression", .NonNull)
+        ("type_assertion", .TypeAssert)
+        ("await_expression", .Await)
+        ("union_type", .UnionType)
+        ("generic_type", .GenericType)
+        ("array_type", .WrapType)
+        ("readonly_type", .WrapType)
+        ("parenthesized_type", .WrapType)
+        ("predefined_type", .PlainType)
+        ("literal_type", .PlainType)
+        ("type_annotation", .Annotation)
+        ("type_arguments", .TypeArgs)
+        ("arguments", .Arguments)
+        ("spread_element", .Spread)
+        ("accessibility_modifier", .Modifier)
+        ("override_modifier", .Modifier)
+        ("comment", .Comment)
+        ("html_comment", .Comment)
+        ("this", .This)
+        ("super", .Super)
+    ]
+    for (name, tag) in rows {
+        let id = kind_of(g, name).to_u64()
+        if id < table.len() { table[id] = tag }
+    }
+    table
+}
+
+priv fn ts_x_fields(g: Grammar) -> TsXFields {
+    TsXFields {
+        name: field_of(g, "name")
+        value: field_of(g, "value")
+        kind: field_of(g, "kind")
+        of_type: field_of(g, "type")
+        function: field_of(g, "function")
+        arguments: field_of(g, "arguments")
+        constructor: field_of(g, "constructor")
+        object: field_of(g, "object")
+        property: field_of(g, "property")
+        source: field_of(g, "source")
+        body: field_of(g, "body")
+        parameters: field_of(g, "parameters")
+        parameter: field_of(g, "parameter")
+        returns: field_of(g, "return_type")
+        left: field_of(g, "left")
+        right: field_of(g, "right")
+        pattern: field_of(g, "pattern")
+        key: field_of(g, "key")
+        alias: field_of(g, "alias")
+        index: field_of(g, "index")
+        readonly_word: token_of(g, "readonly")
+        get_word: token_of(g, "get")
+        set_word: token_of(g, "set")
+        star: token_of(g, "*")
+    }
+}
+
+priv fn ts_x_text(t: SyntaxTree, src: [u8], at: u32) -> [u8] { node_text(src, t.nodes[at.to_u64()]) }
+
+priv fn ts_x_str(t: SyntaxTree, src: [u8], at: u32) -> str { node_str(src, t.nodes[at.to_u64()]) }
+
+priv fn ts_x_tag(w: TsXWalk, at: u32) -> TsXTag {
+    if at == NONE { .Plain } else { w.tags[at.to_u64()] }
+}
+
+priv fn ts_x_parent(t: SyntaxTree, at: u32) -> u32 {
+    if at == NONE { NONE } else { t.nodes[at.to_u64()].parent }
+}
+
+priv fn ts_x_field(t: SyntaxTree, at: u32, field: u16) -> u32 {
+    if at == NONE || field == 65535 { NONE } else { field_child(t, at, field) }
+}
+
+priv fn ts_x_same(text: [u8], word: [u8]) -> bool { std.bytes.eq(text, word) }
+
+priv fn ts_x_one_of(text: [u8], words: [str]) -> bool {
+    for word in words { if std.bytes.eq(text, word) { return true } }
+    false
+}
+
+priv fn ts_x_first(w: TsXWalk, t: SyntaxTree, at: u32) -> u32 {
+    if at == NONE { return NONE }
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        if t.nodes[c.to_u64()].named && ts_x_tag(w, c) != .Comment { return c }
+        c = t.nodes[c.to_u64()].next
+    }
+    NONE
+}
+
+priv fn ts_x_last(w: TsXWalk, t: SyntaxTree, at: u32) -> u32 {
+    let found = NONE
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        if t.nodes[c.to_u64()].named && ts_x_tag(w, c) != .Comment { found = c }
+        c = t.nodes[c.to_u64()].next
+    }
+    found
+}
+
+priv fn ts_x_has(t: SyntaxTree, at: u32, kind: u16) -> bool { kind != 65535 && kind_child(t, at, kind) != NONE }
+
+priv fn ts_x_quoted(t: SyntaxTree, src: [u8], at: u32) -> [u8] {
+    let n = t.nodes[at.to_u64()]
+    if n.end >= n.start + 2 { src[n.start.to_u64() + 1..n.end.to_u64() - 1] } else { node_text(src, n) }
+}
+
+priv fn ts_x_core(w: TsXWalk, t: SyntaxTree, src: [u8], from: u32) -> u32 {
+    let at = from
+    for _ in 0..32 {
+        let next = match ts_x_tag(w, at) {
+            .Paren | .As | .NonNull | .Await => ts_x_first(w, t, at)
+            .TypeAssert => ts_x_last(w, t, at)
+            .Call => {
+                let callee = ts_x_field(t, at, w.f.function)
+                if callee != NONE && ts_x_one_of(ts_x_text(t, src, callee), ["$$state", "$$state.raw", "$$derived", "Object.freeze", "Object.seal"]) {
+                    ts_x_first(w, t, ts_x_field(t, at, w.f.arguments))
+                } else { NONE }
+            }
+            _ => NONE
+        }
+        if next == NONE { return at }
+        at = next
+    }
+    at
+}
+
+priv fn ts_x_is_function(tag: TsXTag) -> bool { tag == .Arrow || tag == .FuncExpr }
+
+priv fn ts_x_name_byte(b: u8) -> bool { is_word_byte(b) || b == '$' || b == '#' || b >= 128 }
+
+priv fn ts_x_path(text: [u8]) -> str {
+    if text.len() == 0 || text.len() > 200 { return "?" }
+    if text[0] >= '0' && text[0] <= '9' { return "?" }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in text {
+        if b != '#' && (ts_x_name_byte(b) || b == '.') {
+            out.push_byte(b)
+        } else if !(b == '#' || b == '?' || b == '!' || b == ' ' || b == '\n' || b == '\t' || b == '\r') {
+            return "?"
+        }
+    }
+    if out.len() == 0 || out.len() > 80 { "?" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn ts_x_receiver(w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) -> str {
+    match ts_x_tag(w, at) {
+        .Ident | .This | .Super | .Member | .NonNull => ts_x_path(ts_x_text(t, src, at))
+        _ => "?"
+    }
+}
+
+priv fn ts_x_type(w: TsXWalk, t: SyntaxTree, src: [u8], from: u32) -> str {
+    let at = from
+    for _ in 0..32 {
+        if at == NONE { return "" }
+        match ts_x_tag(w, at) {
+            .Annotation | .WrapType => { at = ts_x_first(w, t, at) }
+            .UnionType => {
+                let only = NONE
+                let c = t.nodes[at.to_u64()].child
+                while c != NONE {
+                    let n = t.nodes[c.to_u64()]
+                    if n.named && ts_x_tag(w, c) != .Comment && !ts_x_one_of(node_text(src, n), ["null", "undefined"]) {
+                        let deeper = ts_x_tag(w, c) == .UnionType && only == NONE
+                        if only != NONE && !deeper { return "" }
+                        only = c
+                    }
+                    c = n.next
+                }
+                at = only
+            }
+            .GenericType => {
+                let head = ts_x_first(w, t, at)
+                if head == NONE { return "" }
+                if ts_x_one_of(ts_x_text(t, src, head), ["Promise", "Array", "ReadonlyArray", "Readonly", "Awaited", "NonNullable"]) {
+                    at = ts_x_first(w, t, ts_x_last(w, t, at))
+                } else { at = head }
+            }
+            .TypeIdent | .Ident => { return ts_x_str(t, src, at) }
+            .NestedType => {
+                let name = ts_x_field(t, at, w.f.name)
+                return if name == NONE { "" } else { ts_x_str(t, src, name) }
+            }
+            _ => { return "" }
+        }
+    }
+    ""
+}
+
+priv fn ts_x_optional(w: TsXWalk, t: SyntaxTree, at: u32) -> bool {
+    match ts_x_tag(w, at) {
+        .OptParam | .AssignPat => true
+        .Param => ts_x_field(t, at, w.f.value) != NONE
+        _ => false
+    }
+}
+
+priv fn ts_x_rest(w: TsXWalk, t: SyntaxTree, at: u32) -> bool {
+    if ts_x_tag(w, at) == .RestPat { return true }
+    ts_x_tag(w, at) == .Param && ts_x_tag(w, ts_x_field(t, at, w.f.pattern)) == .RestPat
+}
+
+priv fn ts_x_arity(w: TsXWalk, t: SyntaxTree, at: u32) -> (u16, u16) {
+    if at == NONE { return (0, ANY_ARGS) }
+    if ts_x_field(t, at, w.f.parameter) != NONE { return (1, 1) }
+    let list = ts_x_field(t, at, w.f.parameters)
+    if list == NONE { return (0, ANY_ARGS) }
+    let least: u64 = 0
+    let most: u64 = 0
+    let open = false
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        let tag = ts_x_tag(w, c)
+        let receiver = tag == .Param && ts_x_tag(w, ts_x_field(t, c, w.f.pattern)) == .This
+        if n.named && tag != .Comment && !receiver {
+            if ts_x_rest(w, t, c) {
+                open = true
+            } else {
+                most += 1
+                if !ts_x_optional(w, t, c) { least = most }
+            }
+        }
+        c = n.next
+    }
+    let cap = ANY_ARGS.to_u64() - 1
+    (std.num.min(least, cap).to_u16(), if open || most > cap { ANY_ARGS } else { most.to_u16() })
+}
+
+priv fn ts_x_key(scope: u32, name: [u8]) -> u64 {
+    std.hash.fnv1a_from(std.hash.mix64(scope.to_u64() + 7), name)
+}
+
+priv fn ts_x_owner(w: TsXWalk) -> u32 { w.frames[w.frames.len() - 1].sym }
+
+priv fn ts_x_scope(w: TsXWalk) -> u32 { w.scopes[w.scopes.len() - 1].id }
+
+priv fn ts_x_enter(mut w: TsXWalk, end: u32) {
+    let id = w.parents.len().to_u32()
+    w.parents.push(ts_x_scope(w))
+    w.scopes.push(TsXScope { end: end, id: id })
+}
+
+priv fn ts_x_settle(mut w: TsXWalk, name: [u8], owner: u32) {
+    let key = ts_x_key(ts_x_scope(w), name)
+    if !w.homes.contains(key) { w.homes.insert(key, owner) }
+}
+
+priv fn ts_x_home(w: TsXWalk, from: u32, name: [u8]) -> u32 {
+    let scope = from
+    for _ in 0..256 {
+        let found = w.homes.get(ts_x_key(scope, name)) ?? NONE
+        if found != NONE || scope == 0 { return found }
+        scope = w.parents[scope.to_u64()]
+    }
+    NONE
+}
+
+priv fn ts_x_blank(mut w: TsXWalk, owner: u32, name: [u8], line: u32, sym: u32) {
+    if name.len() == 0 { return }
+    let _ = w.mixed.insert(ts_x_key(owner, name))
+    w.bound.insert(ts_x_key(owner, name), NONE)
+    w.blanks.push(TsXBlank { owner: owner, line: line, sym: sym, name: std.text.from_utf8_lossy(name) })
+}
+
+priv fn ts_x_local(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let n = t.nodes[at.to_u64()]
+    let owner = ts_x_owner(w)
+    ts_x_declare(mut w, node_text(src, n), TS_X_LOCAL, 0)
+    ts_x_blank(mut w, owner, node_text(src, n), n.line, NONE)
+}
+
+priv fn ts_x_void(w: TsXWalk, t: SyntaxTree, src: [u8], value: u32) -> bool {
+    if value == NONE { return true }
+    let core = ts_x_core(w, t, src, value)
+    if ts_x_tag(w, core) == .Call {
+        let callee = ts_x_field(t, core, w.f.function)
+        let state = callee != NONE && ts_x_one_of(ts_x_text(t, src, callee), ["$$state", "$$state.raw"])
+        return state && ts_x_first(w, t, ts_x_field(t, core, w.f.arguments)) == NONE
+    }
+    ts_x_one_of(ts_x_text(t, src, core), ["null", "undefined", "void 0"])
+}
+
+priv fn ts_x_change(mut w: TsXWalk, t: SyntaxTree, src: [u8], owner: u32, name: [u8], value: u32, line: u32) {
+    if w.fixed.contains(ts_x_key(owner, name)) || ts_x_void(w, t, src, value) { return }
+    if !ts_x_bind(mut w, t, src, owner, name, NONE, value) { ts_x_blank(mut w, owner, name, line, NONE) }
+}
+
+priv fn ts_x_reassign(mut w: TsXWalk, t: SyntaxTree, src: [u8], name: u32, value: u32, line: u32) {
+    let scope = ts_x_scope(w)
+    let text = ts_x_text(t, src, name)
+    let home = ts_x_home(w, scope, text)
+    if home == NONE {
+        w.late.push(TsXLate { scope: scope, at: name, value: value, line: line })
+    } else if value == NONE {
+        if !w.fixed.contains(ts_x_key(home, text)) { ts_x_blank(mut w, home, text, line, NONE) }
+    } else { ts_x_change(mut w, t, src, home, text, value, line) }
+}
+
+priv fn ts_x_finish(mut w: TsXWalk, t: SyntaxTree, src: [u8]) {
+    for i in 0..w.late.len() {
+        let row = w.late[i]
+        let text = ts_x_text(t, src, row.at)
+        let home = ts_x_home(w, row.scope, text)
+        if home == NONE { home = 0 }
+        if row.value == NONE {
+            if !w.fixed.contains(ts_x_key(home, text)) { ts_x_blank(mut w, home, text, row.line, NONE) }
+        } else { ts_x_change(mut w, t, src, home, text, row.value, row.line) }
+    }
+    for i in 0..w.copies.len() {
+        let (source, at) = w.copies[i]
+        if !w.mixed.contains(source) || at.to_u64() >= w.out.bindings.len() { continue }
+        let owner = w.out.bindings[at.to_u64()].owner
+        let name = w.out.bindings[at.to_u64()].name.clone()
+        ts_x_blank(mut w, owner, name, 0, NONE)
+    }
+    let kids: Set<u32> = Set.new()
+    for s in w.out.symbols { let _ = kids.insert(s.owner) }
+    for i in 0..w.blanks.len() {
+        let owner = w.blanks[i].owner
+        let line = w.blanks[i].line
+        let sym = w.blanks[i].sym
+        let name = w.blanks[i].name.clone()
+        if sym != NONE && kids.contains(sym) { continue }
+        w.out.bindings.push(BindingFact { owner: owner, name: name, type_name: "", from_call: "", from_receiver: "", line: line })
+    }
+}
+
+priv fn ts_x_declare(mut w: TsXWalk, name: [u8], rank: u64, index: u64) {
+    let key = ts_x_key(ts_x_scope(w), name)
+    let owner = ts_x_owner(w)
+    ts_x_settle(mut w, name, owner)
+    if (w.names.get(key) ?? 0) % 8 < rank { w.names.insert(key, index * 8 + rank) }
+}
+
+priv fn ts_x_find(w: TsXWalk, from: u32, name: [u8]) -> u64 {
+    let scope = from
+    for _ in 0..256 {
+        let found = w.names.get(ts_x_key(scope, name)) ?? 0
+        if found != 0 { return found }
+        if scope == 0 { return 0 }
+        scope = w.parents[scope.to_u64()]
+    }
+    0
+}
+
+priv fn ts_x_use(mut w: TsXWalk, at: u32, what: TsXWhat) {
+    let owner = ts_x_owner(w)
+    if what == .Call {
+        while owner != 0 && owner != NONE {
+            let symbol = w.out.symbols[owner.to_u64()]
+            if symbol.kind != .Constant && symbol.kind != .Variable && symbol.kind != .Module { break }
+            owner = symbol.owner
+        }
+    }
+    let scope = ts_x_scope(w)
+    w.uses.push(TsXUse { at: at, owner: owner, scope: scope, what: what })
+}
+
+priv fn ts_x_whole(w: TsXWalk, t: SyntaxTree, at: u32) -> u32 {
+    let up = ts_x_parent(t, at)
+    if ts_x_tag(w, up) == .Export || ts_x_tag(w, up) == .Ambient { up } else { at }
+}
+
+priv fn ts_x_symbol(mut w: TsXWalk, t: SyntaxTree, src: [u8], kind: SymbolKind, name: [u8], owner: u32, def: u32, last: u32, body: u32, callable: u32, exported: bool) -> u32 {
+    let from = t.nodes[def.to_u64()]
+    let to = t.nodes[last.to_u64()]
+    let stop = if body == NONE { to.end } else { t.nodes[body.to_u64()].start }
+    let head = src[from.start.to_u64()..std.num.max(stop, from.start).to_u64()]
+    let print: (u64, u32) = (0, 0)
+    if callable != NONE && body != NONE {
+        let b = t.nodes[body.to_u64()]
+        let cost = (b.end - b.start).to_u64()
+        if cost <= w.budget {
+            w.budget -= cost
+            print = body_fingerprint(t, src, body, w.renamed)
+        }
+    }
+    let arity = ts_x_arity(w, t, callable)
+    let returns = if callable == NONE { "" } else { ts_x_type(w, t, src, ts_x_field(t, callable, w.f.returns)) }
+    let id = w.out.symbols.len().to_u32()
+    let n = w.out.callbacks.len()
+    if owner == 0 && ts_x_scope(w) == 0 && (n == 0 || w.out.callbacks[n - 1] != id) { w.shared.push(id) }
+    w.out.symbols.push(SymbolFact {
+        kind: kind
+        name: std.text.from_utf8_lossy(name)
+        owner: owner
+        start_byte: from.start
+        end_byte: to.end
+        start_line: from.line
+        end_line: to.end_line
+        signature: collapse_space(head, 240)
+        returns: returns
+        min_args: arity.0
+        max_args: arity.1
+        exported: exported
+        body_hash: print.0
+        body_tokens: print.1
+    })
+    id
+}
+
+priv fn ts_x_push(mut w: TsXWalk, end: u32, sym: u32, object: u32, every: bool) {
+    w.frames.push(TsXFrame { end: end, sym: sym, object: object, every: every })
+}
+
+priv fn ts_x_bind(mut w: TsXWalk, t: SyntaxTree, src: [u8], owner: u32, name: [u8], typed: u32, value: u32) -> bool {
+    let line = if value != NONE { t.nodes[value.to_u64()].line } else if typed != NONE { t.nodes[typed.to_u64()].line } else { 0 }
+    let type_name = ts_x_type(w, t, src, typed)
+    if type_name.len() > 0 { let _ = w.fixed.insert(ts_x_key(owner, name)) }
+    let from_call: str = ""
+    let from_receiver: str = ""
+    if type_name.len() == 0 && value != NONE {
+        let shape = value
+        for _ in 0..8 {
+            if ts_x_tag(w, shape) == .Paren || ts_x_tag(w, shape) == .Await {
+                shape = ts_x_first(w, t, shape)
+            }
+        }
+        if ts_x_tag(w, shape) == .As || ts_x_tag(w, shape) == .TypeAssert {
+            let cast = if ts_x_tag(w, shape) == .As { ts_x_last(w, t, shape) } else { ts_x_first(w, t, ts_x_first(w, t, shape)) }
+            type_name = ts_x_type(w, t, src, cast)
+        }
+        let core = ts_x_core(w, t, src, value)
+        if type_name.len() == 0 && ts_x_tag(w, core) == .New {
+            let made = ts_x_field(t, core, w.f.constructor)
+            if ts_x_tag(w, made) == .Member { made = ts_x_field(t, made, w.f.property) }
+            if made != NONE { type_name = ts_x_str(t, src, made) }
+        } else if type_name.len() == 0 && ts_x_tag(w, core) == .Call {
+            let callee = ts_x_field(t, core, w.f.function)
+            if ts_x_tag(w, callee) == .Ident {
+                from_call = ts_x_str(t, src, callee)
+            } else if ts_x_tag(w, callee) == .Member {
+                let property = ts_x_field(t, callee, w.f.property)
+                if property != NONE { from_call = std.text.from_utf8_lossy(ts_x_member_name(t, src, property)) }
+                from_receiver = ts_x_receiver(w, t, src, ts_x_field(t, callee, w.f.object))
+            }
+        } else if type_name.len() == 0 && ts_x_tag(w, core) == .Ident {
+            let text = ts_x_text(t, src, core)
+            let home = ts_x_home(w, ts_x_scope(w), text)
+            let known = w.bound.get(ts_x_key(home, text)) ?? NONE
+            if known != NONE {
+                w.copies.push((ts_x_key(home, text), w.out.bindings.len().to_u32()))
+                let row = w.out.bindings[known.to_u64()]
+                type_name = row.type_name.clone()
+                from_call = row.from_call.clone()
+                from_receiver = row.from_receiver.clone()
+            }
+        }
+    }
+    if type_name.len() == 0 && from_call.len() == 0 { return false }
+    w.bound.insert(ts_x_key(owner, name), w.out.bindings.len().to_u32())
+    w.out.bindings.push(BindingFact {
+        owner: owner
+        name: std.text.from_utf8_lossy(if name.len() > 1 && name[0] == '#' { name[1..] } else { name })
+        type_name: type_name
+        from_call: from_call
+        from_receiver: from_receiver
+        line: line
+    })
+    true
+}
+
+priv fn ts_x_import(mut w: TsXWalk, path: [u8], name: [u8], alias: [u8], line: u32) {
+    w.modular = true
+    w.out.imports.push(ImportFact {
+        path: std.text.from_utf8_lossy(path)
+        name: std.text.from_utf8_lossy(name)
+        alias: std.text.from_utf8_lossy(alias)
+        line: line
+    })
+    if alias.len() > 0 || (name.len() > 0 && !ts_x_same(name, b"*")) {
+        let index = w.out.imports.len() - 1
+        ts_x_declare(mut w, if alias.len() > 0 { alias } else { name }, TS_X_IMPORT, index)
+    }
+}
+
+priv fn ts_x_plain_name(t: SyntaxTree, src: [u8], at: u32) -> [u8] {
+    let text = ts_x_text(t, src, at)
+    if text.len() > 1 && (text[0] == '"' || text[0] == '\'') { ts_x_quoted(t, src, at) } else { text }
+}
+
+priv fn ts_x_literal(w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) -> bool {
+    match ts_x_tag(w, at) {
+        .Str => true
+        .Template => std.bytes.find(ts_x_text(t, src, at), 0, ts_x_text(t, src, at).len(), b"${") == ts_x_text(t, src, at).len()
+        _ => false
+    }
+}
+
+priv fn ts_x_module_path(w: TsXWalk, t: SyntaxTree, src: [u8], call: u32) -> u32 {
+    if ts_x_tag(w, call) != .Call { return NONE }
+    let callee = ts_x_field(t, call, w.f.function)
+    let known = ts_x_tag(w, callee) == .ImportWord || (ts_x_tag(w, callee) == .Ident && ts_x_same(ts_x_text(t, src, callee), b"require"))
+    if !known { return NONE }
+    let first = ts_x_first(w, t, ts_x_field(t, call, w.f.arguments))
+    if first != NONE && ts_x_literal(w, t, src, first) { first } else { NONE }
+}
+
+priv fn ts_x_import_statement(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let line = t.nodes[at.to_u64()].line
+    let source = ts_x_field(t, at, w.f.source)
+    let clause = NONE
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && ts_x_tag(w, c) == .Plain && n.child != NONE { clause = c }
+        c = n.next
+    }
+    if source == NONE && clause != NONE {
+        source = ts_x_field(t, clause, w.f.source)
+        let name = ts_x_first(w, t, clause)
+        if source != NONE && name != NONE {
+            ts_x_import(mut w, ts_x_quoted(t, src, source), b"*", ts_x_text(t, src, name), line)
+        }
+        return
+    }
+    if source == NONE { return }
+    let path = ts_x_quoted(t, src, source)
+    let empty: [u8] = b""
+    if clause == NONE {
+        ts_x_import(mut w, path, empty, empty, line)
+        return
+    }
+    c = t.nodes[clause.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if ts_x_tag(w, c) == .Ident {
+            ts_x_import(mut w, path, b"default", node_text(src, n), n.line)
+        } else if n.named {
+            let star = ts_x_has(t, c, w.f.star)
+            let s = ts_x_first(w, t, c)
+            while s != NONE {
+                let item = t.nodes[s.to_u64()]
+                if star && ts_x_tag(w, s) == .Ident {
+                    ts_x_import(mut w, path, b"*", node_text(src, item), item.line)
+                } else if item.named && ts_x_tag(w, s) != .Comment {
+                    let name = ts_x_field(t, s, w.f.name)
+                    let alias = ts_x_field(t, s, w.f.alias)
+                    if name != NONE {
+                        ts_x_import(mut w, path, ts_x_plain_name(t, src, name), if alias == NONE { empty } else { ts_x_text(t, src, alias) }, item.line)
+                    }
+                }
+                s = item.next
+            }
+        }
+        c = n.next
+    }
+}
+
+priv fn ts_x_reexport(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32, source: u32) {
+    let path = std.text.from_utf8_lossy(ts_x_quoted(t, src, source))
+    w.modular = true
+    let clause = ts_x_first(w, t, at)
+    if clause == source || clause == NONE {
+        w.out.imports.push(ImportFact { path: path, name: "*", alias: "", line: t.nodes[at.to_u64()].line })
+        return
+    }
+    if ts_x_tag(w, clause) != .ExportClause {
+        let name = ts_x_first(w, t, clause)
+        let alias = if name == NONE { "" } else { std.text.from_utf8_lossy(ts_x_plain_name(t, src, name)) }
+        w.out.imports.push(ImportFact { path: path, name: "*", alias: alias, line: t.nodes[clause.to_u64()].line })
+        return
+    }
+    let c = ts_x_first(w, t, clause)
+    while c != NONE {
+        let name = ts_x_field(t, c, w.f.name)
+        let alias = ts_x_field(t, c, w.f.alias)
+        if name != NONE {
+            w.out.imports.push(ImportFact {
+                path: path.clone()
+                name: std.text.from_utf8_lossy(ts_x_plain_name(t, src, name))
+                alias: if alias == NONE { "" } else { std.text.from_utf8_lossy(ts_x_plain_name(t, src, alias)) }
+                line: t.nodes[c.to_u64()].line
+            })
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+}
+
+priv fn ts_x_value_symbol(mut w: TsXWalk, t: SyntaxTree, src: [u8], name: [u8], plain: SymbolKind, owner: u32, def: u32, core: u32, exported: bool) -> u32 {
+    let end = t.nodes[def.to_u64()].end
+    let tag = ts_x_tag(w, core)
+    if ts_x_is_function(tag) {
+        let _ = w.claimed.insert(core)
+        let kind: SymbolKind = if plain == .Field { .Method } else { .Function }
+        let id = ts_x_symbol(mut w, t, src, kind, name, owner, def, def, ts_x_field(t, core, w.f.body), core, exported)
+        ts_x_push(mut w, end, id, NONE, false)
+        return id
+    }
+    if tag == .ClassExpr {
+        let id = ts_x_symbol(mut w, t, src, .Class, name, owner, def, def, ts_x_field(t, core, w.f.body), NONE, exported)
+        ts_x_push(mut w, end, id, NONE, false)
+        ts_x_class(mut w, t, src, core, id)
+        return id
+    }
+    let object = if tag == .Object && w.marked[core.to_u64()] { core } else { NONE }
+    let id = ts_x_symbol(mut w, t, src, plain, name, owner, def, def, object, NONE, exported)
+    ts_x_push(mut w, end, id, object, true)
+    id
+}
+
+priv fn ts_x_member_name(t: SyntaxTree, src: [u8], at: u32) -> [u8] {
+    let text = ts_x_plain_name(t, src, at)
+    if text.len() == 0 || text[0] == '[' || (text[0] >= '0' && text[0] <= '9') { return src[0..0] }
+    if text.len() > 1 && text[0] == '#' { text[1..] } else { text }
+}
+
+priv fn ts_x_def_name(w: TsXWalk, t: SyntaxTree, at: u32) -> u32 {
+    let name = ts_x_field(t, at, w.f.name)
+    if name == NONE { ts_x_field(t, at, w.f.property) } else { name }
+}
+
+priv fn ts_x_class(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32, id: u32) {
+    let body = ts_x_field(t, at, w.f.body)
+    if body != NONE {
+        let c = t.nodes[body.to_u64()].child
+        while c != NONE {
+            match ts_x_tag(w, c) {
+                .Method | .FieldDef | .MethodSig => {
+                    let name = ts_x_def_name(w, t, c)
+                    if name != NONE {
+                        let key = ts_x_key(id, ts_x_member_name(t, src, name))
+                        w.members.insert(key, true)
+                        if ts_x_type(w, t, src, ts_x_field(t, c, w.f.of_type)).len() > 0 { let _ = w.fixed.insert(key) }
+                    }
+                }
+                _ => ()
+            }
+            c = t.nodes[c.to_u64()].next
+        }
+    }
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        if ts_x_tag(w, c) == .Heritage {
+            let base = ts_x_first(w, t, c)
+            if ts_x_tag(w, base) == .Heritage { base = ts_x_first(w, t, base) }
+            if ts_x_tag(w, base) == .Ident || ts_x_tag(w, base) == .Member {
+                w.supers.insert(id, base)
+                w.uses.push(TsXUse { at: base, owner: id, scope: ts_x_scope(w), what: .Inherit })
+            }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+}
+
+priv fn ts_x_top(w: TsXWalk, t: SyntaxTree, at: u32) -> bool {
+    let up = ts_x_parent(t, at)
+    if ts_x_tag(w, up) == .Export { up = ts_x_parent(t, up) }
+    if ts_x_tag(w, up) == .Ambient { up = ts_x_parent(t, up) }
+    if ts_x_tag(w, up) == .Program { return true }
+    if ts_x_tag(w, up) != .Block { return false }
+    let owner = ts_x_parent(t, up)
+    let holder = ts_x_tag(w, owner)
+    if holder == .Module || holder == .Ambient { return true }
+    ts_x_is_function(holder) && ts_x_wrapper(w, t, owner)
+}
+
+priv fn ts_x_wrapper(w: TsXWalk, t: SyntaxTree, function: u32) -> bool {
+    let at = ts_x_parent(t, function)
+    let called = false
+    for _ in 0..6 {
+        match ts_x_tag(w, at) {
+            .Paren => ()
+            .Call => { called = true }
+            .Member => ()
+            .Program => { return called }
+            _ => { if ts_x_tag(w, ts_x_parent(t, at)) != .Program { return false } }
+        }
+        at = ts_x_parent(t, at)
+    }
+    false
+}
+
+priv fn ts_x_declarator(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let name = ts_x_field(t, at, w.f.name)
+    if name == NONE { return }
+    let value = ts_x_field(t, at, w.f.value)
+    let core = ts_x_core(w, t, src, value)
+    let holder = ts_x_parent(t, at)
+    let line = t.nodes[at.to_u64()].line
+    let empty: [u8] = b""
+    let call = core
+    let picked: [u8] = empty
+    if ts_x_tag(w, core) == .Member {
+        call = ts_x_core(w, t, src, ts_x_field(t, core, w.f.object))
+        let property = ts_x_field(t, core, w.f.property)
+        if property != NONE { picked = ts_x_text(t, src, property) }
+    }
+    let module = ts_x_module_path(w, t, src, call)
+    if module != NONE {
+        let path = ts_x_quoted(t, src, module)
+        if ts_x_tag(w, name) == .Ident {
+            let star: [u8] = b"*"
+            ts_x_import(mut w, path, if picked.len() > 0 { picked } else { star }, ts_x_text(t, src, name), line)
+            w.taken = call
+            return
+        }
+        if ts_x_tag(w, name) == .ObjPat && picked.len() == 0 {
+            let c = ts_x_first(w, t, name)
+            while c != NONE {
+                match ts_x_tag(w, c) {
+                    .ShortPat => ts_x_import(mut w, path, ts_x_text(t, src, c), empty, line)
+                    .ObjAssignPat => {
+                        let left = ts_x_field(t, c, w.f.left)
+                        if left != NONE { ts_x_import(mut w, path, ts_x_text(t, src, left), empty, line) }
+                    }
+                    .PairPat => {
+                        let key = ts_x_field(t, c, w.f.key)
+                        let local = ts_x_field(t, c, w.f.value)
+                        if ts_x_tag(w, local) == .AssignPat { local = ts_x_field(t, local, w.f.left) }
+                        if key != NONE && ts_x_tag(w, local) == .Ident {
+                            ts_x_import(mut w, path, ts_x_member_name(t, src, key), ts_x_text(t, src, local), line)
+                        }
+                    }
+                    _ => ()
+                }
+                c = t.nodes[c.to_u64()].next
+            }
+            w.taken = call
+            return
+        }
+    }
+    if ts_x_tag(w, name) != .Ident { return }
+    let text = ts_x_text(t, src, name)
+    let owner = ts_x_owner(w)
+    ts_x_settle(mut w, text, owner)
+    let known = ts_x_bind(mut w, t, src, owner, text, ts_x_field(t, at, w.f.of_type), value) || ts_x_void(w, t, src, value)
+    let tag = ts_x_tag(w, core)
+    let top = ts_x_top(w, t, holder)
+    let object = tag == .Object && w.marked[core.to_u64()]
+    if !top && !object && !ts_x_is_function(tag) && tag != .ClassExpr {
+        ts_x_declare(mut w, text, TS_X_LOCAL, 0)
+        if !known { ts_x_blank(mut w, owner, text, line, NONE) }
+        return
+    }
+    let first = ts_x_first(w, t, holder)
+    let alone = first == at && t.nodes[at.to_u64()].next == NONE || first == at && ts_x_last(w, t, holder) == at
+    let def = if alone { ts_x_whole(w, t, holder) } else { at }
+    let keyword = ts_x_text(t, src, holder)
+    let plain: SymbolKind = if std.bytes.starts_with(keyword, b"const") { .Constant } else { .Variable }
+    let exported = ts_x_tag(w, ts_x_parent(t, holder)) == .Export
+    let id = ts_x_value_symbol(mut w, t, src, text, plain, owner, def, core, exported)
+    if tag != .ClassExpr && !ts_x_is_function(tag) {
+        let typed = ts_x_type(w, t, src, ts_x_field(t, at, w.f.of_type))
+        w.out.symbols[id.to_u64()].returns = typed
+        if !known { ts_x_blank(mut w, owner, text, line, id) }
+    }
+    ts_x_declare(mut w, text, TS_X_SYMBOL, id.to_u64())
+    if tag == .Call {
+        let callee = ts_x_field(t, core, w.f.function)
+        if callee != NONE && ts_x_one_of(ts_x_text(t, src, callee), ["promisify", "util.promisify"]) {
+            let inner = ts_x_first(w, t, ts_x_field(t, core, w.f.arguments))
+            if inner != NONE { w.wrapped.insert(id, inner) }
+        }
+    }
+}
+
+priv fn ts_x_share(mut w: TsXWalk, node: u32) {
+    let scope = ts_x_scope(w)
+    w.exports.push((node, scope))
+}
+
+priv fn ts_x_exported_object(mut w: TsXWalk, t: SyntaxTree, object: u32) {
+    let c = t.nodes[object.to_u64()].child
+    while c != NONE {
+        if ts_x_tag(w, c) == .ShortProp { ts_x_share(mut w, c) }
+        if ts_x_tag(w, c) == .Pair {
+            let value = ts_x_field(t, c, w.f.value)
+            if ts_x_tag(w, value) == .Ident { ts_x_share(mut w, value) }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+}
+
+priv fn ts_x_enclosing_class(w: TsXWalk) -> u32 {
+    let i = w.frames.len()
+    let steps: u32 = 0
+    while i > 0 && steps < 64 {
+        i -= 1
+        steps += 1
+        let sym = w.frames[i].sym
+        if w.out.symbols[sym.to_u64()].kind == .Class { return sym }
+        if w.frames[i].object != NONE { return NONE }
+    }
+    NONE
+}
+
+priv fn ts_x_assign(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let left = ts_x_field(t, at, w.f.left)
+    let value = ts_x_field(t, at, w.f.right)
+    if left == NONE || value == NONE { return }
+    let core = ts_x_core(w, t, src, value)
+    let tag = ts_x_tag(w, core)
+    let made = ts_x_is_function(tag) || tag == .ClassExpr
+    let owner = ts_x_owner(w)
+    if ts_x_tag(w, left) == .Ident {
+        let text = ts_x_text(t, src, left)
+        ts_x_reassign(mut w, t, src, left, value, t.nodes[at.to_u64()].line)
+        if made {
+            let id = ts_x_value_symbol(mut w, t, src, text, .Variable, owner, at, core, false)
+            ts_x_declare(mut w, text, TS_X_SYMBOL, id.to_u64())
+        }
+        return
+    }
+    if ts_x_tag(w, left) != .Member { return }
+    let object = ts_x_field(t, left, w.f.object)
+    let property = ts_x_field(t, left, w.f.property)
+    if object == NONE || property == NONE { return }
+    let name = ts_x_member_name(t, src, property)
+    let holder = ts_x_text(t, src, object)
+    if ts_x_same(holder, b"module") && ts_x_same(name, b"exports") {
+        w.modular = true
+        if tag == .Ident {
+            ts_x_share(mut w, core)
+        } else if tag == .Object {
+            ts_x_exported_object(mut w, t, core)
+            if w.marked[core.to_u64()] { ts_x_push(mut w, t.nodes[at.to_u64()].end, 0, core, false) }
+        } else {
+            let inner = ts_x_field(t, core, w.f.name)
+            let label: [u8] = if made && inner != NONE { ts_x_text(t, src, inner) } else { b"default" }
+            let id = ts_x_value_symbol(mut w, t, src, label, .Constant, 0, at, core, true)
+            if made && inner != NONE { ts_x_declare(mut w, label, TS_X_SYMBOL, id.to_u64()) }
+        }
+        return
+    }
+    if ts_x_same(holder, b"exports") || ts_x_same(holder, b"module.exports") {
+        w.modular = true
+        if tag == .Ident {
+            ts_x_share(mut w, core)
+        } else {
+            let id = ts_x_value_symbol(mut w, t, src, name, .Constant, 0, at, core, true)
+            ts_x_declare(mut w, name, TS_X_SYMBOL, id.to_u64())
+        }
+        return
+    }
+    if ts_x_tag(w, object) == .This && ts_x_enclosing_class(w) != NONE {
+        let class = ts_x_enclosing_class(w)
+        ts_x_change(mut w, t, src, class, name, value, t.nodes[at.to_u64()].line)
+        let key = ts_x_key(class, name)
+        if w.members.contains(key) {
+            if made { let _ = ts_x_value_symbol(mut w, t, src, name, .Field, class, at, core, true) }
+            return
+        }
+        w.members.insert(key, true)
+        if made {
+            ts_x_value_symbol(mut w, t, src, name, .Field, class, at, core, true)
+        } else {
+            ts_x_symbol(mut w, t, src, .Field, name, class, left, left, NONE, NONE, true)
+        }
+        return
+    }
+    let first = holder[..std.bytes.find_byte(holder, 0, holder.len(), '.')]
+    let global = ts_x_one_of(first, ["window", "globalThis", "self", "global"]) && ts_x_find(w, ts_x_scope(w), first) == 0
+    if global && tag == .Object { ts_x_exported_object(mut w, t, core) }
+    if global && tag == .Ident { ts_x_share(mut w, core) }
+    if !made && !(tag == .Object && w.marked[core.to_u64()]) { return }
+    if global {
+        let id = ts_x_value_symbol(mut w, t, src, name, .Variable, 0, at, core, true)
+        ts_x_declare(mut w, name, TS_X_SYMBOL, id.to_u64())
+        return
+    }
+    let base = object
+    if ts_x_tag(w, object) == .Member {
+        let last = ts_x_field(t, object, w.f.property)
+        if last != NONE && ts_x_same(ts_x_text(t, src, last), b"prototype") { base = ts_x_field(t, object, w.f.object) }
+    }
+    let found = if ts_x_tag(w, base) == .Ident { ts_x_find(w, ts_x_scope(w), ts_x_text(t, src, base)) } else { 0 }
+    if found % 8 == TS_X_SYMBOL {
+        let _ = ts_x_value_symbol(mut w, t, src, name, .Field, (found / 8).to_u32(), at, core, true)
+    } else if ts_x_is_function(tag) && name.len() > 0 {
+        w.out.callbacks.push(w.out.symbols.len().to_u32())
+        let _ = ts_x_value_symbol(mut w, t, src, name, .Field, owner, at, core, false)
+    }
+}
+
+priv fn ts_x_amend(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let left = ts_x_field(t, at, w.f.left)
+    let value = ts_x_field(t, at, w.f.right)
+    if value == NONE { return }
+    let line = t.nodes[at.to_u64()].line
+    if ts_x_tag(w, left) == .Ident {
+        ts_x_reassign(mut w, t, src, left, value, line)
+        return
+    }
+    if ts_x_tag(w, left) != .Member || ts_x_tag(w, ts_x_field(t, left, w.f.object)) != .This { return }
+    let class = ts_x_enclosing_class(w)
+    let property = ts_x_field(t, left, w.f.property)
+    if class != NONE && property != NONE { ts_x_change(mut w, t, src, class, ts_x_member_name(t, src, property), value, line) }
+}
+
+priv fn ts_x_export(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let n = t.nodes[at.to_u64()]
+    w.modular = true
+    let source = ts_x_field(t, at, w.f.source)
+    if source != NONE {
+        ts_x_reexport(mut w, t, src, at, source)
+        w.skip = n.end
+        return
+    }
+    let clause = ts_x_first(w, t, at)
+    if ts_x_tag(w, clause) == .ExportClause {
+        let c = ts_x_first(w, t, clause)
+        while c != NONE {
+            let name = ts_x_field(t, c, w.f.name)
+            if name != NONE { ts_x_share(mut w, name) }
+            c = t.nodes[c.to_u64()].next
+        }
+        w.skip = n.end
+        return
+    }
+    let value = ts_x_field(t, at, w.f.value)
+    if value == NONE {
+        if ts_x_tag(w, clause) == .Ident { ts_x_share(mut w, clause) }
+        return
+    }
+    let core = ts_x_core(w, t, src, value)
+    if ts_x_tag(w, core) == .Ident {
+        ts_x_share(mut w, core)
+        return
+    }
+    let inner = ts_x_field(t, core, w.f.name)
+    let made = ts_x_is_function(ts_x_tag(w, core)) || ts_x_tag(w, core) == .ClassExpr
+    let label: [u8] = if made && inner != NONE { ts_x_text(t, src, inner) } else { b"default" }
+    let id = ts_x_value_symbol(mut w, t, src, label, .Constant, ts_x_owner(w), at, core, true)
+    if made && inner != NONE { ts_x_declare(mut w, label, TS_X_SYMBOL, id.to_u64()) }
+}
+
+priv fn ts_x_overloaded(w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) -> bool {
+    let name = ts_x_field(t, at, w.f.name)
+    if name == NONE { return false }
+    let place = ts_x_whole(w, t, at)
+    let next = t.nodes[place.to_u64()].next
+    while next != NONE && (!t.nodes[next.to_u64()].named || ts_x_tag(w, next) == .Comment) { next = t.nodes[next.to_u64()].next }
+    if ts_x_tag(w, next) == .Export { next = ts_x_first(w, t, next) }
+    match ts_x_tag(w, next) {
+        .FuncDecl | .FuncSig | .Method | .MethodSig => {
+            let other = ts_x_field(t, next, w.f.name)
+            other != NONE && std.bytes.eq(ts_x_text(t, src, name), ts_x_text(t, src, other))
+        }
+        _ => false
+    }
+}
+
+priv fn ts_x_hidden(w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) -> bool {
+    let c = t.nodes[at.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if ts_x_tag(w, c) == .Modifier && ts_x_same(node_text(src, n), b"private") { return true }
+        if ts_x_tag(w, c) == .PropIdent { return n.end > n.start && src[n.start.to_u64()] == '#' }
+        c = n.next
+    }
+    false
+}
+
+priv fn ts_x_method(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let n = t.nodes[at.to_u64()]
+    let name = ts_x_field(t, at, w.f.name)
+    if name == NONE { return }
+    let text = ts_x_member_name(t, src, name)
+    let frame = w.frames[w.frames.len() - 1]
+    let in_object = ts_x_tag(w, n.parent) == .Object
+    let named = text.len() > 0
+    if named && !(ts_x_tag(w, at) == .MethodSig && ts_x_overloaded(w, t, src, at)) {
+        let tracked = !in_object || frame.object == n.parent
+        let kind: SymbolKind = if in_object && frame.sym == 0 && tracked { .Function } else { .Method }
+        if !tracked { w.out.callbacks.push(w.out.symbols.len().to_u32()) }
+        let id = ts_x_symbol(mut w, t, src, kind, text, frame.sym, at, at, ts_x_field(t, at, w.f.body), at, tracked && !ts_x_hidden(w, t, src, at))
+        if ts_x_has(t, at, w.f.get_word) || ts_x_has(t, at, w.f.set_word) {
+            w.out.symbols[id.to_u64()].min_args = 0
+            w.out.symbols[id.to_u64()].max_args = ANY_ARGS
+        }
+        ts_x_push(mut w, n.end, id, NONE, false)
+    }
+    ts_x_enter(mut w, n.end)
+}
+
+priv fn ts_x_pair(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let n = t.nodes[at.to_u64()]
+    let frame = w.frames[w.frames.len() - 1]
+    let tracked = frame.object != NONE && frame.object == n.parent
+    let key = ts_x_field(t, at, w.f.key)
+    if key == NONE { return }
+    let text = ts_x_member_name(t, src, key)
+    let core = ts_x_core(w, t, src, ts_x_field(t, at, w.f.value))
+    let tag = ts_x_tag(w, core)
+    if !tracked && !ts_x_is_function(tag) { return }
+    if text.len() == 0 {
+        let name = ts_x_field(t, core, w.f.name)
+        if tag == .FuncExpr && name != NONE && std.bytes.starts_with(ts_x_text(t, src, key), b"[") {
+            let label = ts_x_text(t, src, name)
+            w.out.callbacks.push(w.out.symbols.len().to_u32())
+            let _ = ts_x_value_symbol(mut w, t, src, label, .Field, frame.sym, core, core, false)
+        }
+        return
+    }
+    let rich = ts_x_is_function(tag) || tag == .ClassExpr || (tag == .Object && w.marked[core.to_u64()])
+    if rich {
+        let plain: SymbolKind = if frame.sym == 0 && tracked { .Constant } else { .Field }
+        if !tracked { w.out.callbacks.push(w.out.symbols.len().to_u32()) }
+        let id = ts_x_value_symbol(mut w, t, src, text, plain, frame.sym, at, core, tracked)
+        if tag == .Arrow { w.out.property_arrows.push(id) }
+    } else if tracked && frame.every {
+        let _ = ts_x_symbol(mut w, t, src, .Field, text, frame.sym, at, at, NONE, NONE, true)
+    }
+}
+
+priv fn ts_x_field_def(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let name = ts_x_def_name(w, t, at)
+    if name == NONE { return }
+    let text = ts_x_member_name(t, src, name)
+    if text.len() == 0 { return }
+    let owner = ts_x_owner(w)
+    let typed = ts_x_field(t, at, w.f.of_type)
+    let value = ts_x_field(t, at, w.f.value)
+    let core = ts_x_core(w, t, src, value)
+    let known = ts_x_bind(mut w, t, src, owner, text, typed, value) || ts_x_void(w, t, src, value)
+    let id = ts_x_value_symbol(mut w, t, src, text, .Field, owner, at, core, !ts_x_hidden(w, t, src, at))
+    if w.out.symbols[id.to_u64()].kind == .Field {
+        if !known { ts_x_blank(mut w, owner, text, t.nodes[at.to_u64()].line, id) }
+        let kept = ts_x_type(w, t, src, typed)
+        w.out.symbols[id.to_u64()].returns = kept
+    }
+}
+
+priv fn ts_x_typed_member(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let frame = w.frames[w.frames.len() - 1]
+    if frame.object == NONE || frame.object != t.nodes[at.to_u64()].parent { return }
+    if ts_x_tag(w, at) == .MethodSig {
+        ts_x_method(mut w, t, src, at)
+        return
+    }
+    let name = ts_x_field(t, at, w.f.name)
+    if name == NONE { return }
+    let text = ts_x_member_name(t, src, name)
+    if text.len() == 0 { return }
+    let typed = ts_x_field(t, at, w.f.of_type)
+    let _ = ts_x_bind(mut w, t, src, frame.sym, text, typed, NONE)
+    let id = ts_x_symbol(mut w, t, src, .Field, text, frame.sym, at, at, NONE, NONE, true)
+    let kept = ts_x_type(w, t, src, typed)
+    w.out.symbols[id.to_u64()].returns = kept
+}
+
+priv fn ts_x_param(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let pattern = ts_x_field(t, at, w.f.pattern)
+    if ts_x_tag(w, pattern) != .Ident || ts_x_tag(w, ts_x_parent(t, ts_x_parent(t, at))) == .FuncType { return }
+    let text = ts_x_text(t, src, pattern)
+    let line = t.nodes[at.to_u64()].line
+    let typed = ts_x_field(t, at, w.f.of_type)
+    let value = ts_x_field(t, at, w.f.value)
+    let owner = ts_x_owner(w)
+    if !ts_x_bind(mut w, t, src, owner, text, typed, value) { ts_x_blank(mut w, owner, text, line, NONE) }
+    let first = ts_x_first(w, t, at)
+    if ts_x_tag(w, first) != .Modifier && !ts_x_has(t, at, w.f.readonly_word) { return }
+    let class = w.out.symbols[owner.to_u64()].owner
+    if class == NONE || w.out.symbols[class.to_u64()].kind != .Class { return }
+    if !ts_x_bind(mut w, t, src, class, text, typed, value) { ts_x_blank(mut w, class, text, line, NONE) }
+    w.members.insert(ts_x_key(class, text), true)
+    let id = ts_x_symbol(mut w, t, src, .Field, text, class, at, at, NONE, NONE, !ts_x_hidden(w, t, src, at))
+    let kept = ts_x_type(w, t, src, typed)
+    w.out.symbols[id.to_u64()].returns = kept
+}
+
+priv fn ts_x_pattern_name(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let n = t.nodes[at.to_u64()]
+    let text = node_text(src, n)
+    let root = n.parent
+    let key = at
+    let levels: u32 = 0
+    for _ in 0..64 {
+        match ts_x_tag(w, root) {
+            .ObjPat | .ArrPat => { levels += 1 }
+            .PairPat => { if levels == 0 { key = ts_x_field(t, root, w.f.key) } }
+            .ObjAssignPat | .AssignPat | .RestPat => ()
+            _ => { break }
+        }
+        root = ts_x_parent(t, root)
+    }
+    if ts_x_tag(w, root) == .Assign || (ts_x_tag(w, root) == .ForIn && ts_x_field(t, root, w.f.kind) == NONE) {
+        ts_x_reassign(mut w, t, src, at, NONE, n.line)
+        return
+    }
+    if ts_x_tag(w, n.parent) == .AssignPat && ts_x_tag(w, ts_x_parent(t, n.parent)) == .Params {
+        ts_x_declare(mut w, text, TS_X_LOCAL, 0)
+        return
+    }
+    if ts_x_tag(w, root) != .Declarator {
+        ts_x_local(mut w, t, src, at)
+        return
+    }
+    if (w.names.get(ts_x_key(ts_x_scope(w), text)) ?? 0) % 8 == TS_X_IMPORT { return }
+    let holder = ts_x_parent(t, root)
+    let owner = ts_x_owner(w)
+    ts_x_blank(mut w, owner, text, n.line, NONE)
+    if ts_x_top(w, t, holder) {
+        let keyword = ts_x_text(t, src, holder)
+        let kind: SymbolKind = if std.bytes.starts_with(keyword, b"const") { .Constant } else { .Variable }
+        let exported = ts_x_tag(w, ts_x_parent(t, holder)) == .Export
+        let id = ts_x_symbol(mut w, t, src, kind, text, ts_x_owner(w), at, at, NONE, NONE, exported)
+        ts_x_declare(mut w, text, TS_X_SYMBOL, id.to_u64())
+        return
+    }
+    let direct = ts_x_tag(w, ts_x_field(t, root, w.f.name)) == .ObjPat && levels == 1
+    let source = ts_x_core(w, t, src, ts_x_field(t, root, w.f.value))
+    let receiver = if direct && source != NONE { ts_x_receiver(w, t, src, source) } else { "?" }
+    let label = if key == NONE { src[0..0] } else { ts_x_member_name(t, src, key) }
+    if ts_x_tag(w, key) == .ShortPat { label = text }
+    if label.len() == 0 {
+        ts_x_declare(mut w, text, TS_X_LOCAL, 0)
+        return
+    }
+    w.picks.push(TsXPick { name: std.text.from_utf8_lossy(label), receiver: receiver })
+    let index = w.picks.len() - 1
+    ts_x_declare(mut w, text, TS_X_PICK, index)
+}
+
+priv fn ts_x_invoked(w: TsXWalk, t: SyntaxTree, function: u32) -> u32 {
+    let at = function
+    for _ in 0..8 {
+        let up = ts_x_parent(t, at)
+        match ts_x_tag(w, up) {
+            .Paren => { at = up }
+            .Call => { return if t.nodes[at.to_u64()].field == w.f.function { up } else { NONE } }
+            _ => { return NONE }
+        }
+    }
+    NONE
+}
+
+priv fn ts_x_passed(w: TsXWalk, t: SyntaxTree, function: u32) -> bool {
+    let at = ts_x_parent(t, function)
+    if ts_x_tag(w, at) != .Arguments { return false }
+    for _ in 0..8 {
+        let up = ts_x_parent(t, at)
+        if ts_x_tag(w, up) == .Program { return true }
+        match ts_x_tag(w, at) {
+            .Arguments | .Call | .Paren | .Member => ()
+            _ => { return false }
+        }
+        at = up
+    }
+    false
+}
+
+priv fn ts_x_wraps(w: TsXWalk, t: SyntaxTree, at: u32) -> bool {
+    let owner = ts_x_owner(w).to_u64()
+    let kind = w.out.symbols[owner].kind
+    let open = kind == .File || (kind == .Module && w.out.symbols[owner].name.ends_with(")"))
+    if !open && ts_x_field(t, at, w.f.name) == NONE { return false }
+    if ts_x_invoked(w, t, at) == NONE && !(open && ts_x_passed(w, t, at)) { return false }
+    let c = ts_x_first(w, t, ts_x_field(t, at, w.f.body))
+    while c != NONE {
+        match ts_x_tag(w, c) {
+            .FuncDecl | .ClassDecl | .LexDecl => { return true }
+            _ => ()
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    false
+}
+
+priv fn ts_x_wrap_name(w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) -> str {
+    if ts_x_tag(w, ts_x_parent(t, at)) != .Arguments { return "(function)" }
+    let callee = ts_x_field(t, ts_x_parent(t, ts_x_parent(t, at)), w.f.function)
+    let path = if callee == NONE { "?" } else { ts_x_receiver(w, t, src, callee) }
+    if path == "?" { "(function)" } else { "${path}()" }
+}
+
+priv fn ts_x_wrap(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let name = ts_x_field(t, at, w.f.name)
+    let label = if name == NONE { ts_x_wrap_name(w, t, src, at) } else { ts_x_str(t, src, name) }
+    let owner = ts_x_owner(w)
+    let id = ts_x_symbol(mut w, t, src, .Module, label, owner, at, at, ts_x_field(t, at, w.f.body), NONE, true)
+    w.wraps.push(id)
+    ts_x_push(mut w, t.nodes[at.to_u64()].end, id, NONE, false)
+}
+
+priv fn ts_x_given(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let list = ts_x_parent(t, at)
+    let call = ts_x_invoked(w, t, ts_x_parent(t, list))
+    if call == NONE {
+        ts_x_local(mut w, t, src, at)
+        return
+    }
+    let n = t.nodes[at.to_u64()]
+    let text = node_text(src, n)
+    ts_x_declare(mut w, text, TS_X_LOCAL, 0)
+    let c = ts_x_first(w, t, list)
+    let position: u32 = 0
+    while c != NONE && c != at && position < 32 {
+        c = t.nodes[c.to_u64()].next
+        if c != NONE && t.nodes[c.to_u64()].named && ts_x_tag(w, c) != .Comment { position += 1 }
+    }
+    let value = ts_x_argument(w, t, call, position)
+    if value != NONE && ts_x_same(ts_x_text(t, src, value), text) { return }
+    let owner = ts_x_owner(w)
+    ts_x_change(mut w, t, src, owner, text, value, n.line)
+}
+
+priv fn ts_x_identifier(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let n = t.nodes[at.to_u64()]
+    let up = n.parent
+    let f = w.f
+    match ts_x_tag(w, up) {
+        .Param | .OptParam => {
+            if n.field == f.pattern { ts_x_declare(mut w, node_text(src, n), TS_X_LOCAL, 0) } else { ts_x_use(mut w, at, .Value) }
+        }
+        .Params => ts_x_given(mut w, t, src, at)
+        .Arrow => {
+            if n.field == f.parameter { ts_x_local(mut w, t, src, at) } else { ts_x_use(mut w, at, .Value) }
+        }
+        .ArrPat | .RestPat => ts_x_pattern_name(mut w, t, src, at)
+        .PairPat => { if n.field == f.value { ts_x_pattern_name(mut w, t, src, at) } }
+        .AssignPat | .ObjAssignPat => {
+            if n.field == f.left { ts_x_pattern_name(mut w, t, src, at) } else { ts_x_use(mut w, at, .Value) }
+        }
+        .Catch => ts_x_local(mut w, t, src, at)
+        .ForIn => {
+            if n.field == f.left && ts_x_field(t, up, f.kind) != NONE {
+                ts_x_local(mut w, t, src, at)
+            } else if n.field == f.left {
+                ts_x_reassign(mut w, t, src, at, NONE, n.line)
+            } else { ts_x_use(mut w, at, .Value) }
+        }
+        .Call => { if n.field != f.function { ts_x_use(mut w, at, .Value) } }
+        .New => { if n.field != f.constructor { ts_x_use(mut w, at, .Value) } }
+        .Declarator => { if n.field == f.value { ts_x_use(mut w, at, .Value) } }
+        .FuncExpr | .ClassExpr => {
+            if n.field == f.name { ts_x_declare(mut w, node_text(src, n), TS_X_LOCAL, 0) }
+        }
+        .FuncDecl | .FuncSig | .ClassDecl | .Enum | .Module | .Jsx | .Heritage | .MethodSig | .Interface => ()
+        _ => { if n.field != f.name { ts_x_use(mut w, at, .Value) } }
+    }
+}
+
+priv fn ts_x_named_block(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32, kind: SymbolKind) -> u32 {
+    let name = ts_x_field(t, at, w.f.name)
+    let owner = ts_x_owner(w)
+    let def = ts_x_whole(w, t, at)
+    let exported = ts_x_tag(w, ts_x_parent(t, at)) == .Export
+    let body = ts_x_field(t, at, w.f.body)
+    let end = t.nodes[at.to_u64()].end
+    let label: [u8] = if name == NONE { b"default" } else { ts_x_plain_name(t, src, name) }
+    let callable = if kind == .Function { at } else { NONE }
+    let id = ts_x_symbol(mut w, t, src, kind, label, owner, def, def, body, callable, exported)
+    ts_x_declare(mut w, label, TS_X_SYMBOL, id.to_u64())
+    let members = if kind == .Interface { body } else { NONE }
+    ts_x_push(mut w, end, id, members, true)
+    id
+}
+
+priv fn ts_x_enum(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let id = ts_x_named_block(mut w, t, src, at, .Enum)
+    let c = ts_x_first(w, t, ts_x_field(t, at, w.f.body))
+    while c != NONE {
+        let name = if ts_x_tag(w, c) == .EnumAssign { ts_x_field(t, c, w.f.name) } else { c }
+        let text = if name == NONE || !t.nodes[c.to_u64()].named || ts_x_tag(w, c) == .Comment { src[0..0] } else { ts_x_member_name(t, src, name) }
+        if text.len() > 0 { ts_x_symbol(mut w, t, src, .Field, text, id, c, c, NONE, NONE, true) }
+        c = t.nodes[c.to_u64()].next
+    }
+}
+
+priv fn ts_x_visit(mut w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) {
+    let n = t.nodes[at.to_u64()]
+    match ts_x_tag(w, at) {
+        .Ident => ts_x_identifier(mut w, t, src, at)
+        .ShortProp => {
+            let frame = w.frames[w.frames.len() - 1]
+            if frame.object == n.parent && frame.every {
+                ts_x_symbol(mut w, t, src, .Field, node_text(src, n), frame.sym, at, at, NONE, NONE, true)
+            }
+            ts_x_use(mut w, at, .Value)
+        }
+        .ShortPat => ts_x_pattern_name(mut w, t, src, at)
+        .TypeIdent => {
+            match ts_x_tag(w, n.parent) {
+                .ClassDecl | .ClassExpr | .Interface | .TypeAlias | .NestedType => ()
+                .TypeParam => {
+                    if n.field == w.f.name { ts_x_declare(mut w, node_text(src, n), TS_X_LOCAL, 0) } else { ts_x_use(mut w, at, .TypeUse) }
+                }
+                .Implements | .ExtendsType => ts_x_use(mut w, at, .Inherit)
+                .GenericType => {
+                    let holder = ts_x_tag(w, ts_x_parent(t, n.parent))
+                    let base = n.field == w.f.name && (holder == .Implements || holder == .ExtendsType)
+                    ts_x_use(mut w, at, if base { .Inherit } else { .TypeUse })
+                }
+                _ => ts_x_use(mut w, at, .TypeUse)
+            }
+        }
+        .NestedType => {
+            let holder = ts_x_tag(w, n.parent)
+            if holder == .GenericType && n.field == w.f.name { holder = ts_x_tag(w, ts_x_parent(t, n.parent)) }
+            ts_x_use(mut w, at, if holder == .Implements || holder == .ExtendsType { .Inherit } else { .TypeUse })
+            w.skip = n.end
+        }
+        .ImportStmt => {
+            ts_x_import_statement(mut w, t, src, at)
+            w.skip = n.end
+        }
+        .Export => ts_x_export(mut w, t, src, at)
+        .FuncDecl => {
+            ts_x_named_block(mut w, t, src, at, .Function)
+            ts_x_enter(mut w, n.end)
+        }
+        .FuncSig => {
+            if !ts_x_overloaded(w, t, src, at) { ts_x_named_block(mut w, t, src, at, .Function) }
+            ts_x_enter(mut w, n.end)
+        }
+        .FuncExpr | .Arrow => {
+            if ts_x_wraps(w, t, at) { ts_x_wrap(mut w, t, src, at) }
+            else if ts_x_tag(w, at) == .FuncExpr && !w.claimed.contains(at) {
+                let name = ts_x_field(t, at, w.f.name)
+                if name != NONE {
+                    let owner = ts_x_owner(w)
+                    w.out.callbacks.push(w.out.symbols.len().to_u32())
+                    let _ = ts_x_value_symbol(mut w, t, src, ts_x_text(t, src, name), .Variable, owner, at, at, false)
+                }
+            }
+            ts_x_enter(mut w, n.end)
+            let name = ts_x_field(t, at, w.f.name)
+            if ts_x_tag(w, at) == .FuncExpr && name != NONE && w.claimed.contains(at) && ts_x_str(t, src, name) == w.out.symbols[ts_x_owner(w).to_u64()].name {
+                ts_x_declare(mut w, ts_x_text(t, src, name), TS_X_SYMBOL, ts_x_owner(w).to_u64())
+            }
+            let body = ts_x_core(w, t, src, ts_x_field(t, at, w.f.body))
+            if ts_x_tag(w, body) == .Object && w.marked[body.to_u64()] {
+                let owner = ts_x_owner(w)
+                ts_x_push(mut w, n.end, owner, body, false)
+            }
+        }
+        .FuncType => ts_x_enter(mut w, n.end)
+        .ClassDecl => {
+            let id = ts_x_named_block(mut w, t, src, at, .Class)
+            ts_x_class(mut w, t, src, at, id)
+            ts_x_enter(mut w, n.end)
+        }
+        .ClassExpr => ts_x_enter(mut w, n.end)
+        .Method => ts_x_method(mut w, t, src, at)
+        .MethodSig => {
+            if ts_x_tag(w, ts_x_parent(t, n.parent)) == .ClassDecl || ts_x_tag(w, ts_x_parent(t, n.parent)) == .ClassExpr {
+                ts_x_method(mut w, t, src, at)
+            } else { ts_x_typed_member(mut w, t, src, at) }
+        }
+        .PropSig => ts_x_typed_member(mut w, t, src, at)
+        .FieldDef => ts_x_field_def(mut w, t, src, at)
+        .Interface => {
+            ts_x_named_block(mut w, t, src, at, .Interface)
+            ts_x_enter(mut w, n.end)
+        }
+        .TypeAlias => {
+            let id = ts_x_named_block(mut w, t, src, at, .Alias)
+            let value = ts_x_field(t, at, w.f.value)
+            let last = w.frames.len() - 1
+            w.frames[last].object = value
+            let kept = ts_x_type(w, t, src, value)
+            w.out.symbols[id.to_u64()].returns = kept
+            ts_x_enter(mut w, n.end)
+        }
+        .Enum => ts_x_enum(mut w, t, src, at)
+        .Module => {
+            if ts_x_field(t, at, w.f.name) != NONE {
+                ts_x_named_block(mut w, t, src, at, .Module)
+                ts_x_enter(mut w, n.end)
+            }
+        }
+        .Declarator => ts_x_declarator(mut w, t, src, at)
+        .Assign => ts_x_assign(mut w, t, src, at)
+        .Amend => ts_x_amend(mut w, t, src, at)
+        .Pair => ts_x_pair(mut w, t, src, at)
+        .Param | .OptParam => ts_x_param(mut w, t, src, at)
+        .AssignPat => {
+            let left = ts_x_field(t, at, w.f.left)
+            if ts_x_tag(w, n.parent) == .Params && ts_x_tag(w, left) == .Ident {
+                let owner = ts_x_owner(w)
+                let text = ts_x_text(t, src, left)
+                w.out.bindings.push(BindingFact { owner: owner, name: std.text.from_utf8_lossy(text), type_name: "", from_call: "", from_receiver: "", line: n.line })
+                let _ = ts_x_bind(mut w, t, src, owner, text, NONE, ts_x_field(t, at, w.f.right))
+                w.bound.insert(ts_x_key(owner, text), NONE)
+            }
+        }
+        .Return => {
+            let value = ts_x_core(w, t, src, ts_x_first(w, t, at))
+            if ts_x_tag(w, value) == .Object && w.marked[value.to_u64()] {
+                let owner = ts_x_owner(w)
+                ts_x_push(mut w, n.end, owner, value, false)
+            }
+        }
+        .Throw => ts_x_use(mut w, at, .Throw)
+        .Call => {
+            let module = ts_x_module_path(w, t, src, at)
+            if module != NONE {
+                if w.taken != at {
+                    let empty: [u8] = b""
+                    ts_x_import(mut w, ts_x_quoted(t, src, module), empty, empty, n.line)
+                }
+            } else if ts_x_tag(w, ts_x_field(t, at, w.f.function)) == .Super {
+                ts_x_use(mut w, at, .SuperCall)
+            } else { ts_x_use(mut w, at, .Call) }
+        }
+        .New => ts_x_use(mut w, at, .New)
+        .Jsx => ts_x_use(mut w, at, .Jsx)
+        _ => ()
+    }
+}
+
+priv fn ts_x_mark(mut w: TsXWalk, t: SyntaxTree, src: [u8]) {
+    for i in 0..t.nodes.len() {
+        let at = i.to_u32()
+        let holder = NONE
+        match w.tags[i] {
+            .Method => { holder = t.nodes[i].parent }
+            .Pair => {
+                let value = ts_x_core(w, t, src, ts_x_field(t, at, w.f.value))
+                if ts_x_is_function(ts_x_tag(w, value)) || ts_x_tag(w, value) == .ClassExpr { holder = t.nodes[i].parent }
+            }
+            _ => ()
+        }
+        while ts_x_tag(w, holder) == .Object && !w.marked[holder.to_u64()] {
+            w.marked[holder.to_u64()] = true
+            let up = ts_x_parent(t, holder)
+            holder = if ts_x_tag(w, up) == .Pair { ts_x_parent(t, up) } else { NONE }
+        }
+    }
+}
+
+priv fn ts_x_args(w: TsXWalk, t: SyntaxTree, call: u32) -> u16 {
+    let list = ts_x_field(t, call, w.f.arguments)
+    if list == NONE { return 0 }
+    if ts_x_tag(w, list) != .Arguments { return ANY_ARGS }
+    let count: u64 = 0
+    let c = t.nodes[list.to_u64()].child
+    while c != NONE {
+        let n = t.nodes[c.to_u64()]
+        if n.named && ts_x_tag(w, c) != .Comment {
+            if ts_x_tag(w, c) == .Spread { return ANY_ARGS }
+            count += 1
+        }
+        c = n.next
+    }
+    std.num.min(count, ANY_ARGS.to_u64() - 1).to_u16()
+}
+
+priv fn ts_x_operand(w: TsXWalk, t: SyntaxTree, src: [u8], at: u32) -> str {
+    match ts_x_tag(w, at) {
+        .Str | .Template => collapse_space(ts_x_quoted(t, src, at), 240)
+        _ => if at == NONE { "" } else { collapse_space(ts_x_text(t, src, at), 80) }
+    }
+}
+
+priv fn ts_x_argument(w: TsXWalk, t: SyntaxTree, call: u32, position: u32) -> u32 {
+    let list = ts_x_field(t, call, w.f.arguments)
+    if ts_x_tag(w, list) == .Template { return list }
+    let c = ts_x_first(w, t, list)
+    let i: u32 = 0
+    while c != NONE && i < position {
+        c = t.nodes[c.to_u64()].next
+        if c != NONE && t.nodes[c.to_u64()].named && ts_x_tag(w, c) != .Comment { i += 1 }
+    }
+    c
+}
+
+priv fn ts_x_file_action(w: TsXWalk, t: SyntaxTree, src: [u8], call: u32, name: [u8]) -> Action {
+    let base = if name.len() > 4 && ts_x_same(name[name.len() - 4..], b"Sync") { name[..name.len() - 4] } else { name }
+    if ts_x_same(base, b"open") {
+        let mode = ts_x_argument(w, t, call, 1)
+        if ts_x_tag(w, mode) == .Str {
+            for b in ts_x_quoted(t, src, mode) { if b == 'w' || b == 'a' || b == '+' { return .Writes } }
+        }
+        return .Reads
+    }
+    if ts_x_one_of(base, ["readFile", "createReadStream", "readdir", "opendir", "stat", "lstat", "access", "exists", "readlink", "realpath", "watch", "watchFile", "openAsBlob", "read", "readv", "glob"]) { return .Reads }
+    if ts_x_one_of(base, ["writeFile", "appendFile", "createWriteStream", "mkdir", "mkdtemp", "copyFile", "cp", "rename", "symlink", "link", "chmod", "chown", "utimes", "truncate", "write", "writev"]) { return .Writes }
+    if ts_x_one_of(base, ["unlink", "rm", "rmdir"]) { return .Deletes }
+    .Nothing
+}
+
+priv fn ts_x_sql(w: TsXWalk, t: SyntaxTree, src: [u8], call: u32, name: [u8]) -> (Action, str) {
+    if !ts_x_one_of(name, ["query", "execute", "exec", "prepare", "run", "all", "get", "first", "raw", "unsafe", "sql", "each", "one", "many"]) { return (.Nothing, "") }
+    let first = ts_x_argument(w, t, call, 0)
+    if ts_x_tag(w, first) != .Str && ts_x_tag(w, first) != .Template { return (.Nothing, "") }
+    sql_action(ts_x_quoted(t, src, first))
+}
+
+priv fn ts_x_import_path(w: TsXWalk, found: u64) -> [u8] {
+    if found % 8 != TS_X_IMPORT { return b"" }
+    let path: [u8] = w.out.imports[found / 8].path
+    if std.bytes.starts_with(path, b"node:") { path[5..] } else { path }
+}
+
+priv fn ts_x_call_action(w: TsXWalk, t: SyntaxTree, src: [u8], use: TsXUse, name: str, receiver: str, found: u64) -> (Action, str) {
+    let first = ts_x_argument(w, t, use.at, 0)
+    let bare = receiver.len() == 0
+    let module = ts_x_import_path(w, found)
+    let known = found % 8
+    if bare && known != 0 && module.len() == 0 { return (.Nothing, "") }
+    let outer: [u8] = receiver
+    for lead in ["window.", "globalThis.", "self."] { if std.bytes.starts_with(outer, lead) { outer = outer[lead.len()..] } }
+    let global = bare || ts_x_one_of(outer, ["window", "globalThis", "self"])
+    let files = ts_x_one_of(module, ["fs", "fs/promises", "fs-extra"]) || (known == 0 && ts_x_one_of(outer, ["fs", "fsp", "fsPromises", "fs.promises"]))
+    let action: Action = .Nothing
+    if files {
+        action = ts_x_file_action(w, t, src, use.at, name)
+    } else if ts_x_same(module, b"child_process") || (known == 0 && ts_x_same(outer, b"child_process")) {
+        if ts_x_one_of(name, ["exec", "execSync", "execFile", "execFileSync", "spawn", "spawnSync", "fork"]) { action = .Spawns }
+    } else if ts_x_same(outer, b"Bun") {
+        if name == "spawn" || name == "spawnSync" { action = .Spawns }
+    } else if global && known == 0 && name == "fetch" {
+        action = .Sends
+    } else if (bare && name == "axios") || (ts_x_same(outer, b"axios") &&ts_x_one_of(name, ["get", "post", "put", "patch", "delete", "head", "options", "request"])) {
+        action = .Sends
+    } else if name == "sendBeacon" && ts_x_same(outer, b"navigator") {
+        action = .Sends
+    } else if ts_x_one_of(outer, ["localStorage", "sessionStorage"]) {
+        action = if name == "getItem" { .Reads } else if name == "setItem" { .Writes } else if name == "removeItem" || name == "clear" { .Deletes } else { .Nothing }
+    }
+    if action == .Nothing { return ts_x_sql(w, t, src, use.at, name) }
+    (action, ts_x_operand(w, t, src, first))
+}
+
+priv fn ts_x_root(receiver: str) -> [u8] {
+    let text: [u8] = receiver
+    text[..std.bytes.find_byte(text, 0, text.len(), '.')]
+}
+
+priv fn ts_x_thrown(w: TsXWalk, t: SyntaxTree, at: u32) -> bool {
+    let up = ts_x_parent(t, at)
+    for _ in 0..8 { if ts_x_tag(w, up) == .Paren { up = ts_x_parent(t, up) } }
+    ts_x_tag(w, up) == .Throw
+}
+
+priv fn ts_x_add(mut out: Vec<RefFact>, kind: RefKind, move name: str, move receiver: str, use: TsXUse, line: u32, args: u16, action: Action, move operand: str) {
+    if name.len() == 0 { return }
+    out.push(RefFact { kind: kind, name: name, receiver: receiver, owner: use.owner, line: line, args: args, action: action, operand: operand })
+}
+
+priv fn ts_x_emit_call(w: TsXWalk, t: SyntaxTree, src: [u8], use: TsXUse, mut out: Vec<RefFact>) {
+    let callee = ts_x_field(t, use.at, w.f.function)
+    for _ in 0..8 { if ts_x_tag(w, callee) == .NonNull { callee = ts_x_first(w, t, callee) } }
+    if callee == NONE { return }
+    let line = t.nodes[use.at.to_u64()].line
+    let args = ts_x_args(w, t, use.at)
+    match ts_x_tag(w, callee) {
+        .Ident => {
+            let text = ts_x_text(t, src, callee)
+            let found = ts_x_find(w, use.scope, text)
+            if found % 8 == TS_X_LOCAL { return }
+            if found % 8 == TS_X_PICK {
+                let pick = w.picks[found / 8]
+                ts_x_add(mut out, .Call, pick.name.clone(), pick.receiver.clone(), use, line, args, .Nothing, "")
+                return
+            }
+            let name = std.text.from_utf8_lossy(text)
+            let inner = if found % 8 == TS_X_SYMBOL { w.wrapped.get((found / 8).to_u32()) ?? NONE } else { NONE }
+            let act = if inner == NONE {
+                ts_x_call_action(w, t, src, use, name, "", found)
+            } else {
+                let path = ts_x_path(ts_x_text(t, src, inner))
+                let property = ts_x_field(t, inner, w.f.property)
+                let real = if property == NONE { path } else { ts_x_str(t, src, property) }
+                let lead = if property == NONE { "" } else { std.text.from_utf8_lossy(ts_x_root(path)) }
+                ts_x_call_action(w, t, src, use, real, lead, ts_x_find(w, 0, ts_x_root(path)))
+            }
+            ts_x_add(mut out, .Call, name, "", use, line, args, act.0, act.1)
+        }
+        .Member => {
+            let property = ts_x_field(t, callee, w.f.property)
+            let object = ts_x_field(t, callee, w.f.object)
+            if property == NONE || object == NONE { return }
+            let name = std.text.from_utf8_lossy(ts_x_member_name(t, src, property))
+            let receiver = ts_x_receiver(w, t, src, object)
+            let found = ts_x_find(w, use.scope, ts_x_root(receiver))
+            let act = ts_x_call_action(w, t, src, use, name, receiver, found)
+            ts_x_add(mut out, .Call, name, receiver, use, t.nodes[property.to_u64()].line, args, act.0, act.1)
+        }
+        .Subscript => {
+            let index = ts_x_field(t, callee, w.f.index)
+            if ts_x_tag(w, index) != .Str { return }
+            let receiver = ts_x_receiver(w, t, src, ts_x_field(t, callee, w.f.object))
+            ts_x_add(mut out, .Call, std.text.from_utf8_lossy(ts_x_quoted(t, src, index)), receiver, use, line, args, .Nothing, "")
+        }
+        _ => ()
+    }
+}
+
+priv fn ts_x_emit_new(w: TsXWalk, t: SyntaxTree, src: [u8], use: TsXUse, made: u32, args: u16, mut out: Vec<RefFact>) {
+    let line = t.nodes[use.at.to_u64()].line
+    let name: str = ""
+    let receiver: str = ""
+    if ts_x_tag(w, made) == .Ident {
+        let text = ts_x_text(t, src, made)
+        if ts_x_find(w, use.scope, text) % 8 == TS_X_LOCAL { return }
+        name = std.text.from_utf8_lossy(text)
+    } else if ts_x_tag(w, made) == .Member {
+        let property = ts_x_field(t, made, w.f.property)
+        if property == NONE { return }
+        name = ts_x_str(t, src, property)
+        receiver = ts_x_receiver(w, t, src, ts_x_field(t, made, w.f.object))
+    } else { return }
+    if use.what == .Jsx && receiver.len() == 0 && !(name.byte(0) >= 'A' && name.byte(0) <= 'Z') { return }
+    if use.what == .New && ts_x_thrown(w, t, use.at) {
+        let operand = name.clone()
+        ts_x_add(mut out, .Construct, name, receiver, use, line, args, .Raises, operand)
+        return
+    }
+    if use.what == .New && (name == "WebSocket" || name == "EventSource") {
+        ts_x_add(mut out, .Construct, name, receiver, use, line, args, .Sends, ts_x_operand(w, t, src, ts_x_argument(w, t, use.at, 0)))
+        return
+    }
+    ts_x_add(mut out, .Construct, name, receiver, use, line, args, .Nothing, "")
+}
+
+priv fn ts_x_loud(text: [u8]) -> bool {
+    let capitals: u32 = 0
+    for b in text {
+        if b >= 'A' && b <= 'Z' { capitals += 1 } else if !(b == '_' || (b >= '0' && b <= '9')) { return false }
+    }
+    capitals > 2
+}
+
+priv fn ts_x_ambient_name(text: [u8]) -> bool {
+    ts_x_one_of(text, ["window", "document", "globalThis", "self", "console", "undefined", "Math", "JSON", "Object", "Array", "String", "Number", "Boolean", "Date", "Promise", "Map", "Set", "Symbol", "Error", "RegExp", "NaN", "Infinity", "navigator", "location", "localStorage", "sessionStorage", "arguments", "event", "module", "exports", "require", "process", "Buffer", "Element", "HTMLElement", "Node", "Intl", "URL", "performance", "crypto", "CSS", "history", "screen"])
+}
+
+priv fn ts_x_emit_value(mut w: TsXWalk, t: SyntaxTree, src: [u8], use: TsXUse, mut out: Vec<RefFact>, mut seen: Map<u64, bool>) {
+    let n = t.nodes[use.at.to_u64()]
+    let text = node_text(src, n)
+    if ts_x_same(text, b"arguments") {
+        if w.out.symbols[use.owner.to_u64()].kind == .Function || w.out.symbols[use.owner.to_u64()].kind == .Method {
+            w.out.symbols[use.owner.to_u64()].max_args = ANY_ARGS
+        }
+        return
+    }
+    let found = ts_x_find(w, use.scope, text)
+    if found == 0 && text.len() > 1 && text[0] == '$' {
+        text = text[1..]
+        found = ts_x_find(w, use.scope, text)
+        if found == 0 { return }
+    }
+    let rank = found % 8
+    if rank == TS_X_LOCAL || rank == TS_X_PICK { return }
+    if rank == 0 && (ts_x_ambient_name(text) || (w.modular && !ts_x_loud(text))) { return }
+    let outer = if ts_x_tag(w, n.parent) == .Member { t.nodes[n.parent.to_u64()] } else { n }
+    if outer.parent != NONE && n.field == w.f.object {
+        let holder = ts_x_tag(w, outer.parent)
+        if holder == .Heritage || holder == .Jsx { return }
+        let applied = (holder == .Call && outer.field == w.f.function) || (holder == .New && outer.field == w.f.constructor)
+        if applied && rank == TS_X_IMPORT && w.out.imports[found / 8].name == "*" { return }
+    }
+    let key = std.hash.fnv1a_from(std.hash.mix64(use.owner.to_u64() * 4294967296 + n.line.to_u64()), text)
+    if !seen.contains(key) {
+        seen.insert(key, true)
+        ts_x_add(mut out, .ValueUse, std.text.from_utf8_lossy(text), "", use, n.line, ANY_ARGS, .Nothing, "")
+    }
+    let up = n.parent
+    if rank == 0 || ts_x_tag(w, up) != .Member || n.field != w.f.object { return }
+    let holder = t.nodes[up.to_u64()]
+    if holder.field == w.f.function && ts_x_tag(w, holder.parent) == .Call { return }
+    if holder.field == w.f.constructor && ts_x_tag(w, holder.parent) == .New { return }
+    let typed = if rank == TS_X_IMPORT {
+        w.out.imports[found / 8].name == "*" || (text[0] >= 'A' && text[0] <= 'Z')
+    } else {
+        let kind = w.out.symbols[found / 8].kind
+        kind == .Enum || kind == .Class || kind == .Module
+    }
+    let property = ts_x_field(t, up, w.f.property)
+    if typed && property != NONE && !ts_x_same(ts_x_text(t, src, property), b"prototype") {
+        ts_x_add(mut out, .ValueUse, std.text.from_utf8_lossy(ts_x_member_name(t, src, property)), std.text.from_utf8_lossy(text), use, n.line, ANY_ARGS, .Nothing, "")
+    }
+}
+
+priv fn ts_x_emit_type(w: TsXWalk, t: SyntaxTree, src: [u8], use: TsXUse, mut out: Vec<RefFact>) {
+    let n = t.nodes[use.at.to_u64()]
+    let kind: RefKind = if use.what == .Inherit { .Inherit } else { .TypeUse }
+    match ts_x_tag(w, use.at) {
+        .NestedType | .Member => {
+            let member = ts_x_tag(w, use.at) == .Member
+            let name = ts_x_field(t, use.at, if member { w.f.property } else { w.f.name })
+            if name == NONE { return }
+            let from = n.start.to_u64()
+            let to = t.nodes[name.to_u64()].start.to_u64()
+            let lead = src[from..to]
+            while lead.len() > 0 && !ts_x_name_byte(lead[lead.len() - 1]) { lead = lead[..lead.len() - 1] }
+            ts_x_add(mut out, kind, ts_x_str(t, src, name), ts_x_path(lead), use, n.line, ANY_ARGS, .Nothing, "")
+        }
+        _ => {
+            let text = node_text(src, n)
+            if kind == .TypeUse && ts_x_one_of(text, ["Promise", "Array", "ReadonlyArray", "Readonly", "const"]) { return }
+            if ts_x_find(w, use.scope, text) % 8 == TS_X_LOCAL { return }
+            ts_x_add(mut out, kind, std.text.from_utf8_lossy(text), "", use, n.line, ANY_ARGS, .Nothing, "")
+        }
+    }
+}
+
+priv fn ts_x_emit(mut w: TsXWalk, t: SyntaxTree, src: [u8]) -> Vec<RefFact> {
+    let out: Vec<RefFact> = []
+    let seen: Map<u64, bool> = Map.new()
+    for i in 0..w.uses.len() {
+        let use = w.uses[i]
+        match use.what {
+            .Call => ts_x_emit_call(w, t, src, use, mut out)
+            .New => ts_x_emit_new(w, t, src, use, ts_x_field(t, use.at, w.f.constructor), ts_x_args(w, t, use.at), mut out)
+            .Jsx => ts_x_emit_new(w, t, src, use, ts_x_field(t, use.at, w.f.name), ANY_ARGS, mut out)
+            .SuperCall => {
+                let class = w.out.symbols[use.owner.to_u64()].owner
+                let base = w.supers.get(class) ?? NONE
+                if base != NONE { ts_x_emit_new(w, t, src, use, base, ts_x_args(w, t, use.at), mut out) }
+            }
+            .TypeUse | .Inherit => ts_x_emit_type(w, t, src, use, mut out)
+            .Value => ts_x_emit_value(mut w, t, src, use, mut out, mut seen)
+            .Throw => {
+                let value = ts_x_core(w, t, src, ts_x_first(w, t, use.at))
+                if ts_x_tag(w, value) != .New {
+                    ts_x_add(mut out, .Call, "throw", "", use, t.nodes[use.at.to_u64()].line, 1, .Raises, ts_x_operand(w, t, src, value))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ts_x_publish(mut w: TsXWalk, t: SyntaxTree, src: [u8]) {
+    for i in 0..w.exports.len() {
+        let row = w.exports[i]
+        let found = ts_x_find(w, row.1, ts_x_text(t, src, row.0))
+        if found % 8 == TS_X_SYMBOL { w.out.symbols[found / 8].exported = true }
+    }
+    if !w.modular {
+        for i in 0..w.shared.len() { w.out.symbols[w.shared[i].to_u64()].exported = true }
+    }
+    for i in 1..w.out.symbols.len() {
+        let owner = w.out.symbols[i].owner
+        if owner == 0 || owner == NONE { continue }
+        let open = w.out.symbols[owner.to_u64()].exported
+        if !open { w.out.symbols[i].exported = false }
+    }
+}
+
+priv fn ts_x_used_name(w: TsXWalk, t: SyntaxTree, use: TsXUse) -> u32 {
+    let at = match use.what {
+        .Value => use.at
+        .Call => ts_x_field(t, use.at, w.f.function)
+        .New => ts_x_field(t, use.at, w.f.constructor)
+        _ => NONE
+    }
+    if ts_x_tag(w, at) == .Ident || ts_x_tag(w, at) == .ShortProp { at } else { NONE }
+}
+
+priv fn ts_x_meet(mut first: Map<u64, u32>, mut clash: Set<u64>, base: u32, holder: u32, name: str) {
+    let key = ts_x_key(base, name)
+    let known = first.get(key) ?? NONE
+    if known == NONE {
+        first.insert(key, holder)
+    } else if known != holder { let _ = clash.insert(key) }
+}
+
+priv fn ts_x_users(w: TsXWalk, t: SyntaxTree, src: [u8], inside: [bool]) -> Map<u64, Vec<u32>> {
+    let users: Map<u64, Vec<u32>> = Map.new()
+    for i in 0..w.uses.len() {
+        let use = w.uses[i]
+        let name = ts_x_used_name(w, t, use)
+        if name == NONE { continue }
+        let text = ts_x_text(t, src, name)
+        let home = ts_x_home(w, use.scope, text)
+        if home == NONE || !inside[home.to_u64()] { continue }
+        let def = use.owner
+        for _ in 0..64 {
+            if def == 0 || def == home || w.out.symbols[def.to_u64()].owner == home { break }
+            def = w.out.symbols[def.to_u64()].owner
+        }
+        if def == 0 || def == home || w.out.symbols[def.to_u64()].owner != home { continue }
+        let key = ts_x_key(home, text)
+        let list = users.remove(key) ?? []
+        list.push(def)
+        users.insert(key, list)
+    }
+    users
+}
+
+priv fn ts_x_unwrap(mut w: TsXWalk, t: SyntaxTree, src: [u8]) {
+    if w.wraps.len() == 0 { return }
+    let count = w.out.symbols.len()
+    let inside: Vec<bool> = Vec.filled<bool>(count, false)
+    let around: Vec<bool> = Vec.filled<bool>(count, false)
+    for i in 0..w.wraps.len() {
+        let id = w.wraps[i].to_u64()
+        inside[id] = true
+        around[w.out.symbols[id].owner.to_u64()] = true
+    }
+    let first: Map<u64, u32> = Map.new()
+    let clash: Set<u64> = Set.new()
+    for i in 1..count {
+        let owner = w.out.symbols[i].owner
+        if inside[i] { continue }
+        if inside[owner.to_u64()] { ts_x_meet(mut first, mut clash, w.out.symbols[owner.to_u64()].owner, owner, w.out.symbols[i].name) }
+        if around[owner.to_u64()] { ts_x_meet(mut first, mut clash, owner, owner, w.out.symbols[i].name) }
+    }
+    for i in 0..w.out.bindings.len() {
+        let owner = w.out.bindings[i].owner
+        if inside[owner.to_u64()] { ts_x_meet(mut first, mut clash, w.out.symbols[owner.to_u64()].owner, owner, w.out.bindings[i].name) }
+        if around[owner.to_u64()] { ts_x_meet(mut first, mut clash, owner, owner, w.out.bindings[i].name) }
+    }
+    let users = ts_x_users(w, t, src, inside)
+    let kept: Set<u64> = Set.new()
+    let queue: Vec<u64> = []
+    for i in 1..count {
+        let owner = w.out.symbols[i].owner
+        if inside[i] || !inside[owner.to_u64()] { continue }
+        let name = w.out.symbols[i].name.clone()
+        if clash.contains(ts_x_key(w.out.symbols[owner.to_u64()].owner, name)) && kept.insert(ts_x_key(owner, name)) { queue.push(ts_x_key(owner, name)) }
+    }
+    for i in 0..w.out.bindings.len() {
+        let owner = w.out.bindings[i].owner
+        if !inside[owner.to_u64()] { continue }
+        let name = w.out.bindings[i].name.clone()
+        if clash.contains(ts_x_key(w.out.symbols[owner.to_u64()].owner, name)) && kept.insert(ts_x_key(owner, name)) { queue.push(ts_x_key(owner, name)) }
+    }
+    let next: u64 = 0
+    while next < queue.len() {
+        for def in users.get_cloned(queue[next]) ?? [] {
+            let s = def.to_u64()
+            let key = ts_x_key(w.out.symbols[s].owner, w.out.symbols[s].name)
+            if !inside[s] && kept.insert(key) { queue.push(key) }
+        }
+        next += 1
+    }
+    let holds: Vec<bool> = Vec.filled<bool>(count, false)
+    for i in 1..count {
+        let owner = w.out.symbols[i].owner
+        if inside[owner.to_u64()] && kept.contains(ts_x_key(owner, w.out.symbols[i].name)) { holds[owner.to_u64()] = true }
+    }
+    for b in w.out.bindings { if inside[b.owner.to_u64()] && kept.contains(ts_x_key(b.owner, b.name)) { holds[b.owner.to_u64()] = true } }
+    let above: Vec<u32> = Vec.with_capacity<u32>(count)
+    let moved: Vec<u32> = Vec.with_capacity<u32>(count)
+    let left: Vec<SymbolFact> = Vec.with_capacity<SymbolFact>(count)
+    for i in 0..count {
+        let s = w.out.symbols[i].clone()
+        let gone = inside[i] && !holds[i]
+        let up = if i == 0 { NONE } else { s.owner }
+        let stays = i == 0 || !inside[up.to_u64()] || (holds[up.to_u64()] && (inside[i] || kept.contains(ts_x_key(up, s.name))))
+        let home = if i == 0 { NONE } else if stays { moved[up.to_u64()] } else { above[up.to_u64()] }
+        above.push(home)
+        moved.push(if gone { home } else { left.len().to_u32() })
+        if gone { continue }
+        s.owner = home
+        left.push(s)
+    }
+    for i in 0..w.out.bindings.len() {
+        let owner = w.out.bindings[i].owner.to_u64()
+        let stays = !inside[owner] || kept.contains(ts_x_key(owner.to_u32(), w.out.bindings[i].name))
+        w.out.bindings[i].owner = if stays { moved[owner] } else { above[owner] }
+    }
+    for i in 0..w.out.refs.len() { w.out.refs[i].owner = moved[w.out.refs[i].owner.to_u64()] }
+    for i in 0..w.out.callbacks.len() { w.out.callbacks[i] = moved[w.out.callbacks[i].to_u64()] }
+    for i in 0..w.out.property_arrows.len() { w.out.property_arrows[i] = moved[w.out.property_arrows[i].to_u64()] }
+    w.out.symbols = left
+}
+
+priv fn web_x_start(language: Language, t: SyntaxTree, src: [u8]) -> Facts {
+    let out = facts_new(language)
+    out.lines = line_count(src)
+    out.parse_errors = t.errors
+    out.symbols[0].end_byte = src.len().to_u32()
+    out.symbols[0].end_line = std.num.max(out.lines, 1)
+    out
+}
+
+priv struct TsXGrammar {
+    language: Language
+    table: Vec<TsXTag>
+    fields: TsXFields
+    renamed: Vec<u16>
+}
+
+priv fn ts_x_grammar(g: Grammar) -> TsXGrammar {
+    let renamed = [
+        kind_of(g, name)
+        for name in ["identifier", "property_identifier", "private_property_identifier", "type_identifier", "statement_identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"]
+    ]
+    TsXGrammar { language: g.language, table: ts_x_tag_table(g), fields: ts_x_fields(g), renamed: move renamed }
+}
+
+priv fn extract_typescript(g: TsXGrammar, t: SyntaxTree, src: [u8]) -> Facts {
+    let tags: Vec<TsXTag> = Vec.with_capacity<TsXTag>(t.nodes.len())
+    for n in t.nodes {
+        tags.push(if n.named && n.kind.to_u64() < g.table.len() { g.table[n.kind.to_u64()] } else { .Plain })
+    }
+    let w = TsXWalk {
+        f: g.fields
+        tags: move tags
+        marked: Vec.filled<bool>(t.nodes.len(), false)
+        renamed: g.renamed.clone()
+        out: web_x_start(g.language, t, src)
+        frames: [TsXFrame { end: 4294967295, sym: 0, object: NONE, every: false }]
+        scopes: [TsXScope { end: 4294967295, id: 0 }]
+        parents: [0]
+        names: Map.new()
+        members: Map.new()
+        supers: Map.new()
+        bound: Map.new()
+        wrapped: Map.new()
+        homes: Map.new()
+        fixed: Set.new()
+        claimed: Set.new()
+        blanks: []
+        late: []
+        wraps: []
+        mixed: Set.new()
+        copies: []
+        picks: []
+        uses: []
+        exports: []
+        shared: []
+        taken: NONE
+        skip: 0
+        budget: src.len() * 16
+        modular: false
+    }
+    ts_x_mark(mut w, t, src)
+    for i in 0..t.nodes.len() {
+        let start = t.nodes[i].start
+        if start < w.skip { continue }
+        while w.frames.len() > 1 && start >= w.frames[w.frames.len() - 1].end { w.frames.truncate(w.frames.len() - 1) }
+        while w.scopes.len() > 1 && start >= w.scopes[w.scopes.len() - 1].end { w.scopes.truncate(w.scopes.len() - 1) }
+        if w.tags[i] != .Plain { ts_x_visit(mut w, t, src, i.to_u32()) }
+    }
+    ts_x_finish(mut w, t, src)
+    ts_x_publish(mut w, t, src)
+    let refs = ts_x_emit(mut w, t, src)
+    w.out.refs = refs
+    ts_x_unwrap(mut w, t, src)
+    w.out
+}

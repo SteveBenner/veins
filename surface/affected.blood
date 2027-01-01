@@ -1,0 +1,181 @@
+namespace veins
+
+const TE_USAGE: str = "tests [FILE or NAME] [--limit N]"
+
+struct TeStart {
+    about: str
+    symbols: Vec<u32>
+    files: Vec<u32>
+    notes: Vec<str>
+    whole: bool
+}
+
+@derive(Copy)
+struct TeHit {
+    file: u32
+    steps: u32
+}
+
+fn te_is_helper(name: str) -> bool {
+    match name {
+        "fixtures" | "fixture" | "support" | "helpers" | "__mocks__" | "__snapshots__" | "testdata" => true
+        _ => name.starts_with("conftest.") || name.contains("test_helper.") || name.contains("spec_helper.")
+    }
+}
+
+fn te_is_test(path: str) -> bool {
+    let folder = false
+    let inside = false
+    let name = ""
+    for part in path.split("/") {
+        if te_is_helper(part) { return false }
+        name = part.clone()
+        if inside { folder = true }
+        inside = part is "test" | "spec" | "specs" | "__tests__" | "e2e" | "features" || part.ends_with("tests")
+    }
+    if folder { return true }
+    let stem = name.split(".")[0].clone()
+    if name.contains(".test.") || name.contains(".spec.") || stem.starts_with("test_") { return true }
+    for tail in ["_test", "_tests", "_spec", "Test", "Tests", "Spec"] { if stem.ends_with(tail) { return true } }
+    false
+}
+
+fn te_in_module(name: str) -> bool {
+    name.starts_with("tests::") || name.starts_with("test::") || name.contains("::tests::") || name.contains("::test::")
+}
+
+fn te_note(mut into: Map<u32, u32>, file: u32, steps: u32) {
+    if !into.contains(file) { into.insert(file, steps) }
+}
+
+fn te_by_calls(g: Graph, starts: [u32]) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    let seen: Vec<bool> = Vec.filled(symbol_count(g).to_u64(), false)
+    let level: Vec<u32> = []
+    for id in starts {
+        if seen[id.to_u64()] { continue }
+        seen[id.to_u64()] = true
+        level.push(id)
+    }
+    let steps: u32 = 0
+    while level.len() > 0 {
+        let next: Vec<u32> = []
+        for id in level {
+            let file = symbol_file(g, id)
+            let f = file_row(g, file)
+            if pa_is_code(f.language) && (te_is_test(f.path) || (f.language == .Rust && te_in_module(shown_name(symbol_row(g, id))))) { te_note(mut out, file, steps) }
+            for e in edges_into(g, id) {
+                if e.certainty == .Ambiguous || !(re_reaches(e.kind) || e.kind is .ValueUse) || seen[e.source.to_u64()] { continue }
+                seen[e.source.to_u64()] = true
+                next.push(e.source)
+            }
+        }
+        level = move next
+        steps += 1
+    }
+    out
+}
+
+fn te_by_files(s: Session, starts: [u32], root: str) -> Map<u32, u32> needs { std.sys.Stdio, std.sys.Fs } {
+    let g = s.graph
+    let into: Map<u32, Vec<u32>> = Map.new()
+    for l in li_find_cached(s, "", root).links {
+        let list = into.remove(l.to) ?? []
+        list.push(l.from)
+        into.insert(l.to, move list)
+    }
+    let out: Map<u32, u32> = Map.new()
+    let seen: Set<u32> = Set.new()
+    let level: Vec<u32> = []
+    for f in starts { if seen.insert(f) { level.push(f) } }
+    let steps: u32 = 0
+    while level.len() > 0 {
+        let next: Vec<u32> = []
+        for file in level {
+            let f = file_row(g, file)
+            if pa_is_code(f.language) && te_is_test(f.path) { te_note(mut out, file, steps) }
+            for from in into.get_cloned(file) ?? [] { if seen.insert(from) { next.push(from) } }
+        }
+        level = move next
+        steps += 1
+    }
+    out
+}
+
+fn te_changes(s: Session) -> TeStart needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let g = s.graph
+    let found = re_changes(s)?
+    let out = TeStart { about: "the changes since HEAD", symbols: [], files: [], notes: [], whole: true }
+    for d in found.deltas {
+        let id = re_delta_id(g, d)
+        if id != NONE { out.symbols.push(id) }
+    }
+    for f in found.files { if pa_is_code(file_row(g, f).language) { out.files.push(f) } }
+    if found.gone.len() > 0 { out.notes.push("${lk_count(found.gone.len(), "removed file")} cannot be followed; veins impact names what still uses them") }
+    for b in found.broken { out.notes.push(b.clone()) }
+    out
+}
+
+fn te_named(s: Session, text: str, start: str) -> TeStart needs { std.sys.Fs } {
+    let g = s.graph
+    let ids = re_named(g, text, "")
+    let out = TeStart { about: text.clone(), symbols: [], files: [], notes: [], whole: ids.len() == 0 }
+    if ids.len() == 0 {
+        out.files = lk_files(s, text, start)
+        for file in out.files {
+            let f = file_row(g, file)
+            for id in f.first_symbol..f.first_symbol + f.symbol_count { out.symbols.push(id) }
+        }
+        if out.files.len() == 1 { out.about = file_row(g, out.files[0]).path }
+        return out
+    }
+    for id in ids {
+        for m in re_with_members(g, id) { out.symbols.push(m) }
+        out.files.push(symbol_file(g, id))
+    }
+    if ids.len() > 1 { out.notes.push("${ids.len()} symbols are named $text, all are followed") }
+    out
+}
+
+fn te_lines(g: Graph, hits: Map<u32, u32>) -> Vec<str> {
+    let rows: Vec<TeHit> = []
+    for file in hits.keys_view() { rows.push(TeHit { file: file, steps: hits.get_cloned(file) ?? 0 }) }
+    rows.sort_by { x, y => if x.steps != y.steps { x.steps.cmp(y.steps) } else { x.file.cmp(y.file) } }
+    [if r.steps == 0 { "  ${file_row(g, r.file).path} holds it" } else { "  ${file_row(g, r.file).path} ${lk_count(r.steps.to_u64(), "step")}" } for r in rows]
+}
+
+fn te_answer(s: Session, from: TeStart, limit: u64, root: str) -> Answer needs { std.sys.Stdio, std.sys.Fs } {
+    let g = s.graph
+    let near = te_by_calls(g, from.symbols)
+    let far = te_by_files(s, from.files, root)
+    for file in near.keys_view() { let _ = far.remove(file) }
+    let a = answer_new()
+    a.lines.push("${lk_count(near.len(), "test file")} that reach ${from.about} through calls")
+    put_cut(mut a, te_lines(g, near), limit)
+    if far.len() > 0 {
+        a.lines.push("${lk_count(far.len(), "more test file")} only linked to its file, nearest first")
+        put_cut(mut a, te_lines(g, far), if near.len() > 0 && !from.whole { std.num.min(limit, 5) } else { limit })
+    }
+    if near.len() + far.len() == 0 { a.status = 1 }
+    for n in from.notes { a.lines.push(n.clone()) }
+    a.lines.push("calls that are ambiguous or made by name at run time are not followed")
+    a
+}
+
+pub fn cmd_tests(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let given = read_args(args, [], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() > 1 { return usage(TE_USAGE) }
+    let c = find_checkout(start)?
+    if given.words.len() == 0 && c.head.len() == 0 { return nothing("${c.name} has no commit to compare with; name a file or a symbol: veins tests NAME") }
+    let root = store_root() ?? ""
+    let s = open_session(c)?
+    defer close_session(move s)
+    let from = if given.words.len() == 0 { te_changes(s)? } else { te_named(s, given.words[0], start) }
+    if from.symbols.len() + from.files.len() == 0 {
+        if given.words.len() == 0 { return nothing("no code changed against HEAD in ${s.checkout.name}") }
+        return nothing("no symbol or file is named ${given.words[0]} in ${s.checkout.name}")
+    }
+    let a = te_answer(s, from, list_limit(given), root)
+    a.next = if given.words.len() == 0 { "veins impact" } else { "veins impact ${shell_word(given.words[0])}" }
+    a
+}

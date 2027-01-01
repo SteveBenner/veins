@@ -1,0 +1,139 @@
+namespace veins
+
+const PA_HISTORY: u64 = 1000
+const PA_TOGETHER: u32 = 4
+const PA_MOST_FILES: u64 = 20
+
+struct PaPartner {
+    path: str
+    partner: str
+    together: u32
+    commits: u32
+    others: u64
+}
+
+fn pa_disk_oid(c: Checkout, f: SourceFile) -> str needs { std.sys.Fs } {
+    if f.oid.len() >= 40 { return f.oid.clone() }
+    let bytes = read_file(c, f.path) catch {
+        Refusal.NotFound | Refusal.Corrupt | Refusal.WrongVersion | Refusal.NotReadable | Refusal.NotWritable
+            | Refusal.BadGit | Refusal.TooLarge => return ""
+    }
+    blob_id(bytes)
+}
+
+fn pa_uncommitted(s: Session) -> Set<str> needs { std.sys.Fs } fails { Refusal } {
+    let head = head_blobs(s.checkout)?
+    let out: Set<str> = Set.new()
+    for i in 0..file_count(s.graph) {
+        let f = file_row(s.graph, i)
+        let same = if head.get_view(f.path) is .Some(oid) { oid == pa_disk_oid(s.checkout, f) } else { false }
+        if !same { let _ = out.insert(f.path.clone()) }
+    }
+    for p in head.keys_view() {
+        if file_named(s.graph, p) == NONE { let _ = out.insert(p.clone()) }
+    }
+    out
+}
+
+fn pa_committed(c: Checkout, mut into: Set<str>) -> bool needs { std.sys.Fs } fails { Refusal } {
+    let changes = changes_since_main(c) catch {
+        Refusal.NotFound => return false
+        e => fail e
+    }
+    for x in changes { let _ = into.insert(x.path.clone()) }
+    true
+}
+
+fn pa_partners(changed: Set<str>, commits: [Commit]) -> Vec<PaPartner> {
+    let totals: Map<str, u32> = Map.new()
+    let pairs: Map<str, Map<str, u32>> = Map.new()
+    for c in commits {
+        if c.paths.len() > PA_MOST_FILES { continue }
+        for p in c.paths {
+            if !changed.contains(p) { continue }
+            totals.insert(p.clone(), (totals.get(p) ?? 0) + 1)
+            let mine = pairs.remove(p) ?? Map.new()
+            for q in c.paths {
+                if !changed.contains(q) { mine.insert(q.clone(), (mine.get(q) ?? 0) + 1) }
+            }
+            pairs.insert(p.clone(), mine)
+        }
+    }
+    let out: Vec<PaPartner> = []
+    for p in totals.keys_view() {
+        let commits_of = totals.get(p) ?? 0
+        let .Some(mine) = pairs.get_view(p) else { continue }
+        for q in mine.keys_view() {
+            let n = mine.get(q) ?? 0
+            if n < PA_TOGETHER || n * 2 < commits_of { continue }
+            out.push(PaPartner { path: p.clone(), partner: q.clone(), together: n, commits: commits_of, others: 0 })
+        }
+    }
+    out
+}
+
+fn pa_stronger(a: PaPartner, b: PaPartner) -> std.Ordering {
+    let x = a.together.to_u64() * b.commits.to_u64()
+    let y = b.together.to_u64() * a.commits.to_u64()
+    if x != y { return y.cmp(x) }
+    if a.together != b.together { return b.together.cmp(a.together) }
+    let by_path = a.path.cmp(b.path)
+    if by_path != .Equal { by_path } else { a.partner.cmp(b.partner) }
+}
+
+fn pa_strongest(move found: Vec<PaPartner>) -> Vec<PaPartner> {
+    found.sort_by { a, b => pa_stronger(a, b) }
+    let slots: Map<str, u64> = Map.new()
+    let out: Vec<PaPartner> = []
+    for f in move found {
+        if slots.get_cloned(f.partner) is .Some(slot) {
+            out[slot].others += 1
+        } else {
+            slots.insert(f.partner.clone(), out.len())
+            out.push(f)
+        }
+    }
+    out
+}
+
+fn pa_partner_line(f: PaPartner) -> str {
+    let more = if f.others == 0 { "" } else { ", and so for ${pa_counted(f.others, "other changed file", "other changed files")}" }
+    "${f.path} changed without ${f.partner}, together in ${f.together} of ${f.commits} commits$more"
+}
+
+fn pa_code_first(g: Graph, move found: Vec<PaPartner>) -> Vec<PaPartner> {
+    let code: Vec<PaPartner> = []
+    let rest: Vec<PaPartner> = []
+    for f in move found {
+        let id = file_named(g, f.partner)
+        if id == NONE { continue }
+        let language = file_row(g, id).language
+        if pa_is_code(language) || language is .Css | .Html { code.push(f) } else { rest.push(f) }
+    }
+    code.append_move(move rest)
+    code
+}
+
+pub fn cmd_forgot(args: [str], start: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let given = read_args(args, [], ["limit"])
+    if given.wrong.len() > 0 || given.words.len() > 0 { return usage("forgot [--limit N]") }
+    let c = find_checkout(start)?
+    let s = open_session(c)?
+    defer close_session(move s)
+    let changed = pa_uncommitted(s)?
+    let related = pa_committed(c, mut changed)?
+    if changed.len() == 0 { return nothing("no changed files against HEAD or main") }
+    let commits = history(c, PA_HISTORY)?
+    let found = pa_code_first(s.graph, pa_strongest(pa_partners(changed, commits)))
+    let looked = "${pa_counted(changed.len(), "changed file", "changed files")} against ${pa_counted(commits.len(), "commit", "commits")}"
+    let a = answer_new()
+    if found.len() == 0 {
+        a = nothing("no partner is missing: compared $looked")
+    } else {
+        put_cut(mut a, [pa_partner_line(f) for f in found], list_limit(given))
+        a.lines.push("counted: commits of at most $PA_MOST_FILES files among the last ${commits.len()}")
+        a.next = "veins outline ${shell_word(found[0].partner)}"
+    }
+    if !related { a.lines.push("commits since main are not counted: this branch and main have no common commit") }
+    a
+}

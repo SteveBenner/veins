@@ -1,0 +1,408 @@
+namespace veins
+
+pub linear struct Session {
+    checkout: Checkout
+    graph: Graph
+    unread: Vec<str>
+    kept: bool
+}
+
+struct Known {
+    oid: str
+    facts: Facts
+}
+
+pub fn graph_path(root: str, c: Checkout) -> str {
+    let name = std.bytes.Bytes.with_capacity(20)
+    name.push_hex(std.hash.xxh64(c.root, 0), 16, .Lower)
+    let slug = std.text.from_utf8_lossy(name.view_of())
+    "$root/graphs/$slug"
+}
+
+pub fn facts_path(root: str, oid: str, language: Language) -> str {
+    let parser = language_word(language)
+    let shard = oid[0..2]
+    let filename = "$oid-$parser-$FACTS_VERSION"
+    "$root/facts/$shard/$filename"
+}
+
+fn stale_facts(e: Refusal) -> Option<Facts> {
+    match e {
+        .NotFound | .Corrupt | .WrongVersion | .NotReadable | .NotWritable | .BadGit | .TooLarge => .None
+    }
+}
+
+fn cached_facts(root: str, oid: str, language: Language) -> Option<Facts> needs { std.sys.Fs } {
+    if oid.len() < 40 { return .None }
+    let bytes = std.sys.Fs.read(facts_path(root, oid, language)) catch { std.sys.IoError { .. } => return .None }
+    let f = decode_facts(bytes) catch { e => return stale_facts(e) }
+    .Some(f)
+}
+
+priv fn stored(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let done = try write_atomic(path, bytes)
+    done is .Ok(_)
+}
+
+fn learn(root: str, gs: Grammars, language: Language, oid: str, src: [u8]) -> Facts needs { std.sys.Fs, TreeSitter } {
+    let f = extract_facts(gs, language, src)
+    let _ = stored(facts_path(root, oid, language), encode_facts(f))
+    f
+}
+
+const JUST_NOW_NS: i64 = 1000000000
+
+fn emptied(f: SourceFile, now: i64) -> bool { f.size == 0 && f.mtime_ns > now - JUST_NOW_NS }
+
+fn read_settled(c: Checkout, f: SourceFile) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let src = read_file(c, f.path)?
+    for _ in 0..20 {
+        if src.len() > 0 && src.len() >= f.size { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+        src = read_file(c, f.path)?
+    }
+    src
+}
+
+fn known_facts(root: str, gs: Grammars, c: Checkout, f: SourceFile, now: i64, mut parsers: Vec<SyntaxParserSlot>) -> Result<Known, Refusal> needs { std.sys.Fs, std.sys.Clock, TreeSitter } {
+    if f.language == .Unknown {
+        return .Ok(Known { oid: if f.oid.len() > 0 { f.oid.clone() } else { "-" }, facts: facts_new(.Unknown) })
+    }
+    if !emptied(f, now) && cached_facts(root, f.oid, f.language) is .Some(facts) {
+        return .Ok(Known { oid: f.oid.clone(), facts: move facts })
+    }
+    try {
+        let src = read_settled(c, f)?
+        let oid = blob_id(src)
+        if cached_facts(root, oid, f.language) is .Some(facts) {
+            return .Ok(Known { oid: oid, facts: move facts })
+        }
+        let facts = extract_facts_reusing(gs, f.language, src, mut parsers)
+        let _ = stored(facts_path(root, oid, f.language), encode_facts(facts))
+        .Ok(Known { oid: oid, facts: move facts })
+    } catch { e => .Err(e) }
+}
+
+pub fn known_many(root: str, gs: Grammars, c: Checkout, files: [SourceFile], gone: [u8], now: i64) -> Vec<Result<Known, Refusal>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } {
+    let groups = (files.len() + 3) / 4
+    let batches = std.tasks.par_map_dynamic([i for i in 0..groups], 1, { group =>
+        let first = group * 4
+        let end = std.num.min(first + 4, files.len())
+        let parsers: Vec<SyntaxParserSlot> = []
+        let out: Vec<Result<Known, Refusal>> = Vec.with_capacity(end - first)
+        for i in first..end {
+            if gone.len() > 0 && gone[i] != 0 { out.push(.Err(.NotFound)) }
+            else { out.push(known_facts(root, gs, c, files[i], now, mut parsers)) }
+        }
+        dispose_syntax_parsers(move parsers)
+        out
+    })
+    let out: Vec<Result<Known, Refusal>> = Vec.with_capacity(files.len())
+    for batch in move batches { for item in move batch { out.push(move item) } }
+    out
+}
+
+fn just_published(path: str, now: i64) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.modified.ns > now - JUST_NOW_NS
+}
+
+@derive(Copy)
+enum Kept {
+    Written
+    Skipped
+    Refused
+}
+
+fn publish_graph(path: str, bytes: [u8], now: i64) -> Kept needs { std.sys.Fs } {
+    if just_published(path, now) { return .Skipped }
+    let gone = try std.sys.Fs.remove(path)
+    if gone is .Err(e) && !(e.kind is .NotFound) { return .Refused }
+    if stored(path, bytes) { .Written } else { .Refused }
+}
+
+fn open_kept(root: str, c: Checkout, m: Manifest) -> Graph needs { std.sys.Stdio, std.sys.Fs } fails { Refusal } {
+    let path = graph_path(root, c)
+    let wanted = manifest_overlay_id(m)
+    let g = if wanted == 0 { open_graph(path)? } else { open_layers(path, overlay_path(root, c))? }
+    if graph_id(g) != manifest_base_id(m) || overlay_id(g) != wanted {
+        close_graph(move g)
+        fail Refusal.NotFound
+    }
+    g
+}
+
+fn answer_from(root: str, c: Checkout, m: Manifest, unread: [str]) -> Session needs { std.sys.Stdio, std.sys.Fs } fails { Refusal } {
+    let g = open_kept(root, c, m)?
+    Session { checkout: c.clone(), graph: move g, unread: unread.to_vec(), kept: true }
+}
+
+fn link_whole(root: str, c: Checkout, found: Sweep, now: i64) -> Session needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let path = graph_path(root, c)
+    let total = found.rows.len()
+    let gs = load_grammars()
+    let input: Vec<SourceFile> = Vec.with_capacity(total)
+    for row in found.rows { input.push(row.file.clone()) }
+    let learned = known_many(root, gs, c, input, [], now)
+    let files: Vec<SourceFile> = Vec.with_capacity(total)
+    let facts: Vec<Facts> = Vec.with_capacity(total)
+    let unread = found.unread.clone()
+    let told: Set<str> = Set.new()
+    for u in unread { let _ = told.insert(u.clone()) }
+    for r in move learned {
+        let row = found.rows[files.len()].file.clone()
+        match r {
+            .Ok(k) => {
+                row.oid = k.oid
+                row.lines = k.facts.lines
+                if k.facts.unreadable.len() > 0 { row.unreadable = k.facts.unreadable.clone() }
+                facts.push(k.facts)
+            }
+            .Err(e) => {
+                row.unreadable = refusal_word(e)
+                if told.insert(row.path.clone()) { unread.push(row.path.clone()) }
+                facts.push(facts_new(.Unknown))
+            }
+        }
+        files.push(move row)
+    }
+    let bytes = encode_linked(files, facts, c.root, now)
+    let kept = publish_graph(path, bytes, now)
+    let graph = graph_from_bytes(move bytes)?
+    let whole = !(kept is .Refused)
+    if kept is .Written {
+        let cleared = try std.sys.Fs.remove(overlay_path(root, c))
+        if cleared is .Err(e) && !(e.kind is .NotFound) { whole = false }
+        let grams = grams_path(root, c)
+        let old = if (try std.sys.Fs.stat(grams)) is .Ok(_) { grams.clone() } else { "" }
+        let packed = build_grams(c, files, graph_id(graph), old)
+        if packed.len() > 0 && !stored(grams, packed) { whole = false }
+        let tree = found.clone()
+        for i in 0..total { tree.rows[i].file = files[i].clone() }
+        for r in mut tree.rows { tr_mark_unread(mut r, told) }
+        if !stored(tree_path(root, c), encode_manifest(c, tree, unread, graph_id(graph), 0)) { whole = false }
+    }
+    Session { checkout: c.clone(), graph: move graph, unread: unread, kept: whole }
+}
+
+fn open_tree(root: str, c: Checkout) -> Manifest needs { std.sys.Stdio, std.sys.Fs } fails { Refusal } {
+    let m = open_manifest(tree_path(root, c))?
+    if !manifest_is_for(m, c) {
+        close_manifest(move m)
+        fail Refusal.NotFound
+    }
+    m
+}
+
+fn since_base(base: Graph, old: [TreeChange], new: [TreeChange]) -> Vec<TreeChange> {
+    let at: Map<str, u64> = Map.new()
+    let paths: Vec<str> = []
+    let rows: Vec<SourceFile> = []
+    let gone: Vec<bool> = []
+    for group in [old, new] {
+        for ch in group {
+            let lost = ch.fate is .Gone
+            if at.lookup(ch.path) is .Some(i) {
+                rows[i] = ch.file.clone()
+                gone[i] = lost
+            } else {
+                at.insert(ch.path.clone(), paths.len())
+                paths.push(ch.path.clone())
+                rows.push(ch.file.clone())
+                gone.push(lost)
+            }
+        }
+    }
+    let out: Vec<TreeChange> = []
+    for i in 0..paths.len() {
+        let id = file_named(base, paths[i])
+        if gone[i] {
+            if id != NONE { out.push(TreeChange { path: paths[i].clone(), fate: .Gone, file: rows[i].clone() }) }
+            continue
+        }
+        if id == NONE {
+            out.push(TreeChange { path: paths[i].clone(), fate: .Added, file: rows[i].clone() })
+            continue
+        }
+        let was = file_row(base, id)
+        if rows[i].oid.len() >= 40 && was.oid == rows[i].oid && was.language == rows[i].language { continue }
+        out.push(TreeChange { path: paths[i].clone(), fate: .Changed, file: rows[i].clone() })
+    }
+    out
+}
+
+fn rows_after(g: Graph, changes: [TreeChange]) -> Vec<SourceFile> {
+    let out: Vec<SourceFile> = []
+    for ch in changes {
+        if ch.fate is .Gone { continue }
+        let id = file_named(g, ch.path)
+        if id != NONE { out.push(file_row(g, id)) }
+    }
+    out
+}
+
+fn changed_grammars(changes: [TreeChange]) -> Grammars needs { TreeSitter } {
+    let languages: Vec<Language> = []
+    for change in changes {
+        if change.fate == .Gone { continue }
+        let language = change.file.language
+        if language == .Notebook { return load_grammars() }
+        if language == .Svelte {
+            languages.push(.JavaScript)
+            languages.push(.TypeScript)
+        }
+        languages.push(language)
+    }
+    grammars_for(languages)
+}
+
+
+fn same_layer_content(c: Checkout, g: Graph, changes: [TreeChange]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if changes.len() == 0 { return false }
+    for ch in changes {
+        if ch.fate is .Gone { return false }
+        let id = file_named(g, ch.path)
+        if id == NONE { return false }
+        let was = file_row(g, id)
+        if was.language != ch.file.language || was.unreadable.len() > 0 || was.oid.len() < 40 { return false }
+        let read = try read_settled(c, ch.file)
+        let .Ok(src) = move read else { return false }
+        if blob_id(src) != was.oid { return false }
+    }
+    true
+}
+
+fn answer_scoped(root: str, c: Checkout, m: Manifest, k: TreeCheck, now: i64, profile: bool) -> Option<Session> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let old: Vec<TreeChange> = []
+    let prior_scope: Vec<str> = []
+    if manifest_overlay_id(m) != 0 {
+        let layered = open_kept(root, c, m)?
+        if graph_root(layered) == c.root && same_layer_content(c, layered, k.changes) {
+            let wrote = stored(tree_path(root, c), patch_manifest(c, m, k, rows_after(layered, k.changes), k.unread, graph_id(layered), overlay_id(layered)))
+            return .Some(Session { checkout: c.clone(), graph: move layered, unread: k.unread.clone(), kept: wrote })
+        }
+        old = overlay_changes(layered)
+        for i in 0..store_rows(layered, 1, STORE_FILES) {
+            prior_scope.push(store_str(layered, 1, STORE_FILES, i, 0))
+        }
+        close_graph(move layered)
+    }
+    let base = open_graph(graph_path(root, c))?
+    if graph_id(base) != manifest_base_id(m) || graph_root(base) != c.root {
+        close_graph(move base)
+        return .None
+    }
+    let changes = since_base(base, old, k.changes)
+    let over_path = overlay_path(root, c)
+    if changes.len() == 0 {
+        let cleared = try std.sys.Fs.remove(over_path)
+        let wrote = !(cleared is .Err(e) && !(e.kind is .NotFound))
+        if wrote { wrote = stored(tree_path(root, c), patch_manifest(c, m, k, rows_after(base, k.changes), k.unread, graph_id(base), 0)) }
+        return .Some(Session { checkout: c.clone(), graph: move base, unread: k.unread.clone(), kept: wrote })
+    }
+    let made = rl_report(root, changed_grammars(changes), c, base, changes, now, prior_scope)
+    if profile { std.sys.Stdio.eprintln("veins profile: scoped files=${made.files} rounds=${made.rounds} reason=${made.reason}") }
+    if made.overlay.len() == 0 {
+        close_graph(move base)
+        return .None
+    }
+    let bytes = move made.overlay
+    let over = std.bytes.load_u64_le(bytes, 16)
+    let wrote = stored(over_path, bytes)
+    let g = layers_from(move base, move bytes)?
+    if wrote { wrote = stored(tree_path(root, c), patch_manifest(c, m, k, rows_after(g, k.changes), k.unread, graph_id(g), over)) }
+    .Some(Session { checkout: c.clone(), graph: move g, unread: k.unread.clone(), kept: wrote })
+}
+
+@derive(Copy)
+enum Freshness {
+    Full
+    Watch
+    Within
+}
+
+fn answer_checked(root: str, c: Checkout, m: Manifest, mode: Freshness, now: i64, profile: bool) -> Session needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    if mode is .Within { return answer_from(root, c, m, manifest_unread(m))? }
+    let scope: Option<Vec<u32>> = if mode is .Watch { watch_scope(root, c, m) } else { .None }
+    let k = check_tree(c, m, now, scope)?
+    if !k.same {
+        let scoped = try answer_scoped(root, c, m, k, now, profile)
+        match move scoped {
+            .Ok(.Some(s)) => return s
+            .Ok(.None) => {}
+            .Err(_) => {}
+        }
+        if profile { std.sys.Stdio.eprintln("veins profile: full files=${tree_after(m, k).rows.len()}") }
+        return link_whole(root, c, tree_after(m, k), now)?
+    }
+    let s = answer_from(root, c, m, k.unread)?
+    if k.stale {
+        let _ = stored(tree_path(root, c), patch_manifest(c, m, k, [], k.unread, manifest_base_id(m), manifest_overlay_id(m)))
+    } else {
+        mark_checked(tree_path(root, c), now)
+    }
+    s
+}
+
+pub fn open_session(c: Checkout) -> Session needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    let root = store_root()?
+    let trusted = trusted_within(tree_path(root, c), std.sys.Clock.wall().ns)
+    let mode: Freshness = if trusted { .Within } else if watch_enabled() { .Watch } else { .Full }
+    let detailed = (std.sys.Env.var("VEINS_PROFILE") ?? "") == "1"
+    open_session_trusting(root, c, mode, detailed)?
+}
+
+pub fn open_session_at(root: str, c: Checkout) -> Session needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    open_session_trusting(root, c, .Full, false)?
+}
+
+fn open_session_trusting(root: str, c: Checkout, mode: Freshness, profile: bool) -> Session needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, TreeSitter } fails { Refusal } {
+    for _ in 0..3 {
+        let now = std.sys.Clock.wall().ns
+        let opened = try open_tree(root, c)
+        let .Ok(m) = move opened else { break }
+        let answered = try answer_checked(root, c, m, mode, now, profile)
+        close_manifest(move m)
+        match move answered {
+            .Ok(s) => return s
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    let now = std.sys.Clock.wall().ns
+    let found = sweep(c, [], now)?
+    if profile { std.sys.Stdio.eprintln("veins profile: full files=${found.rows.len()}") }
+    link_whole(root, c, found, now)?
+}
+
+pub fn close_session(move s: Session) needs { std.sys.Stdio } {
+    let Session { graph, .. } = move s
+    close_graph(move graph)
+}
+
+pub fn facts_of(c: Checkout, gs: Grammars, path: str, oid: str) -> Facts needs { std.sys.Fs, std.sys.Env, TreeSitter } fails { Refusal } {
+    let root = store_root()?
+    let guess = language_of(path, "")
+    if cached_facts(root, oid, guess) is .Some(f) { return f }
+    let src = read_blob(c, oid)?
+    let language = language_of(path, src)
+    if language == .Unknown { return facts_new(.Unknown) }
+    if cached_facts(root, oid, language) is .Some(f) { return f }
+    learn(root, gs, language, oid, src)
+}
+
+pub fn source_lines(s: Session, file: u32, from: u32, to: u32) -> str needs { std.sys.Fs } fails { Refusal } {
+    let src = read_file(s.checkout, file_row(s.graph, file).path)?
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let at: u64 = 0
+    let line: u32 = 1
+    while at < src.len() && line <= to {
+        let start = at
+        let row = src[start..std.bytes.next_line(src, mut at)]
+        if line >= from {
+            out.push_bytes(row)
+            out.push_byte('\n')
+        }
+        line += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

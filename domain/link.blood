@@ -1,0 +1,2131 @@
+namespace veins
+
+const LN_RUBY_COMMON: str = "each each_with_index each_with_object each_slice each_cons each_key each_value each_pair each_char each_line each_byte map flat_map collect select filter filter_map reject find detect find_index inject reduce sum count size length empty? any? all? none? one? include? member? first last push pop shift unshift append prepend insert concat join split strip lstrip rstrip chomp chop gsub sub gsub! sub! tr delete delete_if keep_if compact compact! flatten flatten! uniq uniq! sort sort! sort_by sort_by! min max min_by max_by minmax group_by partition zip take drop take_while drop_while reverse reverse! rotate sample shuffle slice slice! values_at fetch dig key? has_key? value? has_value? keys values merge merge! update store transform_values transform_keys to_h to_a to_s to_str to_i to_f to_sym to_proc to_json to_yaml to_r to_c to_set to_ary to_hash as_json inspect hash eql? equal? == != < > <= >= <=> === =~ ! [] []= + - * / % ** << >> & | ^ ~ +@ -@ call curry arity parameters owner receiver source_location new allocate superclass name instance_methods instance_method method_defined? public_method_defined? private_method_defined? const_get const_set const_defined? constants class_variable_get class_variable_set class_variables ancestors included_modules class_eval class_exec module_eval module_exec instance_eval instance_exec define_method define_singleton_method alias_method remove_method undef_method attr attr_reader attr_writer attr_accessor private public protected module_function private_constant public_constant private_class_method public_class_method include extend prepend refine using class singleton_class singleton_method singleton_methods method methods public_method public_methods private_methods protected_methods public_send send __send__ __id__ __method__ __dir__ object_id respond_to? respond_to_missing? method_missing is_a? kind_of? instance_of? nil? frozen? freeze dup clone itself then yield_self tap display instance_variable_get instance_variable_set instance_variable_defined? instance_variables remove_instance_variable enum_for to_enum lazy puts print p pp printf putc sprintf format gets readline readlines open select system exec spawn fork exit exit! abort at_exit sleep rand srand raise fail throw catch loop lambda proc block_given? binding caller caller_locations require require_relative load autoload trap test warn eval local_variables global_variables set_trace_func trace_var Integer Float String Array Hash Rational Complex read write close closed? puts flush sync rewind eof? readpartial getc each_entry entries cycle chunk chunk_while step upto downto times succ next pred ord chr upcase downcase capitalize swapcase start_with? end_with? match match? scan index rindex ljust rjust center encode encoding force_encoding valid_encoding? unpack unpack1 pack bytes bytesize chars lines hex oct crypt sum unicode_normalize squeeze delete_prefix delete_suffix between? clamp abs ceil floor round truncate zero? positive? negative? even? odd? divmod fdiv modulo digits bit_length nobits? anybits? allbits? coerce integer? finite? infinite? nan? now at year month day hour min sec usec nsec strftime iso8601 utc localtime parse blank? present? presence presence_in try try! in? deep_dup with_options instance_values acts_like? duplicable? html_safe? to_param to_query pretty_print pretty_inspect must_equal must_be must_be_nil must_include must_raise wont_be wont_equal wont_be_nil stub stubs stub_any_instance expects should should_not should_receive must_match message backtrace full_message cause set_backtrace exception backtrace_locations detailed_message to_tempfile path rewind id save save! find_by where create create! update! destroy destroy! errors valid? reload attributes synchronize lock unlock signal wait broadcast alive? join value kill status run wakeup key close_write close_read members each_entry add add? start request code body status? success? exitstatus pid subset? superset? disjoint? intersect? to_time to_date to_datetime wday yday mon parent basename dirname extname expand_path exist? exists? file? directory? size? mkpath rmtree unlink rename stat lstat mtime atime ctime chmod children each_child relative_path_from absolute? relative? cleanpath sub_ext glob readlink symlink? realpath binread binwrite read_nonblock write_nonblock accept listen connect getaddrinfo host port scheme query fragment hostname userinfo request_uri content_type content_length set_form_data post_form use_ssl= open_timeout= read_timeout= finish started? pread fileno tty? isatty winsize sync= binmode string hexdigest digest base64digest urlsafe_encode64 generate generate_key public_key private_key verify sign compare_by_identity default default= default_proc assoc rassoc tally chunk_by bsearch combination permutation product transpose fill cover? begin end excluding including union intersection difference captures named_captures pre_match post_match names report async execute shutdown wait_for_termination headers post params redirect halt session response patch head options cookies to_tty? errno signo reason exit_value"
+const LN_RUBY_GLOBAL: str = "String Symbol Integer Float Numeric Rational Complex Array Hash Set Range Regexp MatchData Proc Method UnboundMethod Module Class Object BasicObject Kernel Comparable Enumerable Enumerator NilClass TrueClass FalseClass Time Date DateTime File Dir IO Pathname FileUtils Tempfile StringIO Process Signal Thread Mutex Monitor Queue SizedQueue ConditionVariable Fiber Ractor GC ObjectSpace Marshal Struct Data OpenStruct Random SecureRandom Digest OpenSSL Base64 JSON YAML Psych CSV ERB CGI URI Net Socket TCPSocket TCPServer UNIXSocket UNIXServer UDPSocket Addrinfo Etc Math Benchmark Logger Timeout Shellwords Open3 OptionParser Singleton Forwardable Observable Delegator SimpleDelegator Bundler Gem RbConfig Rake RSpec Minitest Zlib Exception StandardError RuntimeError ArgumentError TypeError NameError NoMethodError KeyError IndexError RangeError IOError EOFError SystemCallError Errno Interrupt SystemExit NotImplementedError ScriptError LoadError SyntaxError SecurityError FrozenError StopIteration FiberError ThreadError ZeroDivisionError FloatDomainError RegexpError EncodingError Encoding ENV ARGV ARGF STDIN STDOUT STDERR TOPLEVEL_BINDING RUBY_VERSION RUBY_PLATFORM RUBY_ENGINE Rails ActiveRecord ActiveSupport Sinatra Rack Puma Faraday HTTPX Nokogiri Sequel SQLite3 PG Redis Zeitwerk Capybara WEBrick Warning Readline Reline IRB PTY Ripper Coverage TracePoint WeakRef Resolv IPAddr Find Abbrev PStore Tsort TSort Prime Matrix BigDecimal Racc StringScanner Fiddle Win32 Kconv NKF DRb"
+const LN_RUBY_SHAPES: str = "define_method define_singleton_method method_missing respond_to_missing? class_eval module_eval class_exec module_exec instance_eval instance_exec eval const_missing singleton_class instance_variable_set def_delegator def_delegators def_instance_delegator def_instance_delegators delegate delegate_missing_to alias_attribute attribute attributes undef_method remove_method send __send__ public_send refine included extended inherited prepended method_added binding extend"
+const LN_RUBY_SAFE: str = "attr attr_reader attr_writer attr_accessor private public protected module_function private_constant public_constant private_class_method public_class_method include extend prepend require require_relative load autoload alias_method freeze raise fail new puts warn lambda proc map each to_h to_a to_set join strip lines split freeze [] fetch dup merge keys values expand_path dirname basename read exist? each_with_object each_with_index zip sort sort_by select reject filter_map flat_map first last nil? to_s to_sym to_i size length union escape max min sum index_by define ruby2_keywords deprecate using"
+const LN_RUST_COMMON: str = "new default clone clone_from eq ne cmp partial_cmp lt le gt ge hash fmt to_string to_owned into try_into from try_from from_str borrow borrow_mut as_ref as_mut deref deref_mut drop type_id serialize deserialize len is_empty get get_mut push pop insert remove contains contains_key iter iter_mut into_iter next collect map filter for_each fold any all find position count min max sum rev zip chain enumerate skip take step_by peekable extend append clear drain retain sort sort_by sort_by_key dedup split join trim lines chars bytes parse replace starts_with ends_with find rfind to_vec to_lowercase to_uppercase first last keys values entry or_insert or_insert_with or_default unwrap expect read write flush lock try_lock send recv try_recv spawn await poll wait notify_one notify_waiters abort elapsed now as_secs as_millis as_str as_bytes as_slice as_path as_ptr path display exists is_file is_dir metadata open create builder build with_context context await_ready min_by max_by cloned copied flat_map filter_map flatten sum product write_all write_str write_fmt read_to_string read_to_end read_exact status arg args env output kill id close load store swap fetch_add fetch_sub fetch_and fetch_or fetch_xor fetch_nand fetch_max fetch_min fetch_update compare_exchange compare_exchange_weak compare_and_swap into_inner ok err is_ok is_err is_some is_none unwrap_or unwrap_or_else unwrap_or_default and_then or_else map_err map_or map_or_else ok_or ok_or_else transpose is_some_and is_none_or is_ok_and is_err_and inspect inspect_err unzip then then_some as_deref as_deref_mut get_or_insert_with get_or_init get_unchecked split_at split_first split_last splitn rsplit split_whitespace split_once rsplit_once trim_start trim_end trim_matches strip_prefix strip_suffix char_indices as_mut_slice chunks windows concat repeat binary_search to_string_lossy to_str to_path_buf file_name file_stem extension parent components canonicalize into_string into_os_string into_boxed_slice into_bytes from_utf8 from_utf8_lossy as_secs_f64 as_secs_f32 as_micros as_nanos subsec_nanos duration_since checked_duration_since saturating_duration_since from_secs from_millis sleep checked_add checked_sub checked_mul saturating_add saturating_sub saturating_mul wrapping_add wrapping_sub wrapping_mul abs pow min_by_key max_by_key clamp finish finish_non_exhaustive finalize update digest field entries success code signal kind raw_os_error source read_line read_to read_dir seek set_len sync_all recv_timeout send_timeout blocking_send try_send try_wait wait_timeout join_all unlock into_guard is_finished thread park unpark partition last_mut first_mut retain_mut truncate resize extend_from_slice swap_remove split_off append_mut pop_front pop_back push_front push_back front back range or_insert_with_key and_modify remove_entry call call_mut call_once size_hint nth rposition cycle fuse scan try_fold reduce partition_point is_ascii eq_ignore_ascii_case to_ascii_lowercase to_ascii_uppercase to_bits from_bits leading_zeros trailing_zeros count_ones upgrade downgrade strong_count weak_count to_le_bytes to_be_bytes from_le_bytes from_be_bytes description cause provide report"
+const LN_RUST_GLOBAL: str = "std core alloc tokio serde serde_json serde_yaml toml tracing log anyhow thiserror libc regex chrono time uuid reqwest rand futures hyper axum tower sqlx rusqlite clap bytes http url base64 sha2 hex nix rustls parking_lot once_cell lazy_static crossbeam rayon itertools indexmap tempfile semver String Vec Option Result Box Rc Arc Cell RefCell Mutex RwLock Cow HashMap HashSet BTreeMap BTreeSet VecDeque BinaryHeap PathBuf Path OsString OsStr CString CStr File Duration Instant SystemTime Ordering Iterator IntoIterator Display Debug Clone Copy Default PartialEq Eq Hash PartialOrd Ord Send Sync Drop Deref DerefMut From Into TryFrom TryInto FromStr AsRef AsMut Fn FnMut FnOnce Future Pin Some None Ok Err Read Write BufRead Seek BufReader BufWriter Error ToString ToOwned Borrow Extend FromIterator Add Sub Mul Div Neg Not Index IndexMut Sized Unpin Any TypeId PhantomData NonNull str bool char u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 println print eprintln eprint format write writeln panic assert assert_eq assert_ne debug_assert debug_assert_eq vec todo unimplemented unreachable matches include_str include_bytes include concat env option_env stringify line column file module_path cfg dbg thread_local bail ensure anyhow info warn error debug trace select join json Serialize Deserialize"
+const LN_BLOOD_COMMON: str = "new len push pop get get_view get_cloned insert remove contains is_empty clear clone to_owned to_str to_vec view_of view_of_mut iter next map filter find find_from split trim lines replace starts_with ends_with join show eq cmp hash default sort sort_by reverse truncate reserve extend append keys values entries lookup for_each fold any all min max clamp to_u8 to_u16 to_u32 to_u64 to_i8 to_i16 to_i32 to_i64 to_f32 to_f64 wrapping_add wrapping_mul wrapping_sub checked_add checked_sub checked_mul push_byte push_bytes push_str push_u64 push_i64 byte chars open close read write take put with_capacity slice slice_mut unwrap_or ok err is_some is_none is_ok is_err encode decode parse pack unpack spec release share view set swap_remove keys_view values_view items items_view find_byte first last concat repeat fill resize drain retain dedup chunks windows is_ascii trim_start trim_end unwrap unwrap_or_else map_err and_then or_else expect cast load store swap fetch_add fetch_sub compare_exchange lock unlock wait notify spawn cancel"
+const LN_BLOOD_GLOBAL: str = "std Vec Map Set Option Result Box Ordering NotFound Eq Ord Hash Show Copy Clone Default Discard Storable Shared Mutex Atomic str bool u8 u16 u32 u64 i8 i16 i32 i64 f16 f32 f64 buf Some None Ok Err Self dbg assert Fd Malformed Overflow cli git walk regex http json"
+const LN_C_COMMON: str = "malloc calloc realloc free memcpy memmove memset memcmp strlen strcmp strncmp strcpy strncpy strcat strncat strchr strrchr strstr strdup strtol strtoul strtod atoi atof printf fprintf sprintf snprintf vprintf vsnprintf puts putchar fputs fputc fgets fgetc fopen fclose fread fwrite fseek ftell fflush feof ferror perror exit abort assert open close read write lseek stat fstat unlink rename mkdir rmdir getenv setenv system exec execv execve execvp fork wait waitpid pipe dup dup2 kill signal sigaction sleep usleep time clock gettimeofday socket bind listen accept connect send recv sendto recvfrom select poll errno isalpha isdigit isspace isalnum toupper tolower abs min max init main sizeof offsetof static_assert qsort bsearch"
+const LN_C_GLOBAL: str = "int char void long short float double unsigned signed size_t ssize_t bool FILE NULL uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t uintptr_t intptr_t ptrdiff_t wchar_t va_list true false sizeof offsetof"
+const LN_WEB_COMMON: str = "toString valueOf toJSON toLocaleString hasOwnProperty isPrototypeOf propertyIsEnumerable constructor prototype length name call apply bind get set has add delete clear size keys values entries forEach map filter reduce find push pop shift join split slice splice concat includes indexOf then catch finally resolve reject all race on off once emit addEventListener removeEventListener dispatchEvent subscribe unsubscribe update next return throw value render mount destroy init start stop open close read write send log error warn info debug trace assert json text blob arrayBuffer formData ok status headers query querySelector querySelectorAll getElementById closest append appendChild remove removeChild insertBefore setAttribute getAttribute removeAttribute focus blur click submit reset preventDefault stopPropagation getContext getBoundingClientRect observe unobserve disconnect postMessage create equals test exec match replace replaceAll trim parse stringify assign freeze format describe it expect toBe toEqual beforeEach afterEach sort reverse fill flat flatMap some every findIndex findLast at padStart padEnd charAt charCodeAt localeCompare substring substr normalize startsWith endsWith toFixed toUpperCase toLowerCase getTime toISOString now max min floor ceil round abs animate cancel finish play pause load select scrollIntoView scrollTo scrollBy getAnimations matches contains replaceWith replaceChildren before after prepend showModal setPointerCapture releasePointerCapture getReader getWriter pipeTo pipeThrough abort throwIfAborted request invoke setItem getItem removeItem setTimeout key go back forward pushState replaceState register unregister getRandomValues randomUUID digest encode decode transaction objectStore put openCursor commit cut copy toggle item namedItem"
+const LN_WEB_GLOBAL: str = "console Math JSON Object Array String Number Boolean Symbol BigInt Function Date RegExp Map Set WeakMap WeakSet WeakRef Promise Proxy Reflect Intl Error TypeError RangeError SyntaxError ReferenceError EvalError URIError AggregateError ArrayBuffer SharedArrayBuffer DataView Atomics Uint8Array Uint8ClampedArray Uint16Array Uint32Array Int8Array Int16Array Int32Array Float32Array Float64Array BigInt64Array BigUint64Array globalThis window document self navigator location history screen localStorage sessionStorage indexedDB caches crypto performance fetch Request Response Headers URL URLSearchParams FormData Blob File FileReader FileList AbortController AbortSignal WebSocket EventSource Worker SharedWorker ServiceWorker MessageChannel MessagePort MessageEvent BroadcastChannel XMLHttpRequest Event CustomEvent EventTarget KeyboardEvent MouseEvent PointerEvent TouchEvent WheelEvent InputEvent FocusEvent DragEvent ClipboardEvent SubmitEvent ProgressEvent ErrorEvent CloseEvent StorageEvent PopStateEvent Node NodeList Element HTMLElement SVGElement Document DocumentFragment ShadowRoot Text Comment Attr Range Selection DOMRect DOMParser XMLSerializer MutationObserver ResizeObserver IntersectionObserver PerformanceObserver Image Audio Option Notification TextEncoder TextDecoder ReadableStream WritableStream TransformStream CompressionStream DecompressionStream requestAnimationFrame cancelAnimationFrame requestIdleCallback setTimeout clearTimeout setInterval clearInterval setImmediate clearImmediate queueMicrotask structuredClone alert confirm prompt atob btoa parseInt parseFloat isNaN isFinite encodeURIComponent decodeURIComponent encodeURI decodeURI getComputedStyle matchMedia getSelection scrollTo process Buffer require module exports __dirname __filename global Bun Deno import eval escape unescape customElements CSS Record Partial Required Readonly Pick Omit Exclude Extract NonNullable ReturnType Parameters Awaited InstanceType ConstructorParameters Iterable Iterator AsyncIterable AsyncIterator IterableIterator Generator AsyncGenerator ArrayLike PromiseLike PropertyKey Uppercase Lowercase Capitalize any unknown never void string number boolean object symbol bigint undefined null NaN Infinity addEventListener removeEventListener dispatchEvent postMessage close open print focus blur stop reportError $$state $$derived $$effect $$props $$bindable $$inspect $$host"
+const LN_PYTHON_COMMON: str = "append extend insert remove pop clear index count sort reverse copy get items keys values update setdefault popitem add discard union intersection difference join split rsplit splitlines strip lstrip rstrip replace find rfind startswith endswith lower upper title capitalize format encode decode zfill isdigit isalpha read readline readlines write writelines close flush seek tell open exists mkdir unlink rename resolve parent name stem suffix run start stop wait kill poll terminate communicate acquire release put send recv connect commit rollback execute fetchone fetchall fetchmany cursor group groups match search sub findall finditer compile now today strftime isoformat total_seconds main info debug warning error exception critical log dumps loads dump load mro end span groupdict submit result done cancelled set_result set_exception add_done_callback shutdown map filter sample choice shuffle seed randint random uniform reshape astype tolist mean std argsort dot fit predict rglob glob iterdir is_file is_dir read_text write_text read_bytes write_bytes relative_to with_suffix with_name as_posix touch stat isfile isdir add_argument parse_args format_exc getvalue most_common popleft appendleft rotate extendleft assertEqual assertTrue assertFalse fetch quit args with_traceback add_note errno strerror filename filename2 register"
+const LN_PYTHON_GLOBAL: str = "print len range enumerate zip map filter sorted reversed sum min max abs round any all isinstance issubclass hasattr getattr setattr delattr callable type id hash repr str int float bool complex bytes bytearray memoryview list tuple dict set frozenset object open input iter next super property classmethod staticmethod vars dir globals locals eval exec compile format ord chr hex oct bin divmod pow slice __import__ breakpoint exit quit help Exception BaseException ValueError TypeError KeyError IndexError AttributeError RuntimeError NotImplementedError StopIteration StopAsyncIteration GeneratorExit KeyboardInterrupt SystemExit OSError IOError FileNotFoundError FileExistsError PermissionError TimeoutError ConnectionError ImportError ModuleNotFoundError NameError SyntaxError UnicodeDecodeError UnicodeEncodeError ArithmeticError ZeroDivisionError OverflowError AssertionError LookupError EOFError MemoryError RecursionError Warning DeprecationWarning UserWarning NotImplemented Ellipsis None True False Any Optional Union List Dict Set Tuple Callable Iterable Iterator Sequence Mapping"
+const LN_BASH_COMMON: str = "echo printf cd ls cat grep sed awk cut sort uniq head tail tr wc find xargs test read exit return export local set unset shift source eval exec trap wait kill sleep date mkdir rm cp mv ln chmod chown touch curl wget git jq python3 python ruby node bash sh sudo command type which dirname basename realpath tee diff tar gzip ssh scp rsync true false declare readonly let getopts pushd popd id env docker systemctl main usage"
+const LN_WRAPPERS: str = "at concat copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf length map pop push reduce reduceRight reverse shift slice some sort splice toReversed toSorted toSpliced unshift values with then catch finally charAt charCodeAt codePointAt endsWith localeCompare match matchAll normalize padEnd padStart repeat replace replaceAll search split startsWith substring substr toLowerCase toUpperCase trim trimEnd trimStart get set has add delete clear size call apply bind toString valueOf hasOwnProperty is_some is_none is_some_and is_none_or is_ok is_err is_ok_and is_err_and expect expect_err unwrap unwrap_err unwrap_or unwrap_or_else unwrap_or_default unwrap_unchecked map_or map_or_else map_err inspect inspect_err ok err ok_or ok_or_else and and_then or or_else xor insert get_or_insert get_or_insert_with take take_if replace zip unzip copied cloned transpose flatten as_ref as_mut as_deref as_deref_mut as_slice as_pin_ref iter iter_mut into_iter into_ok into_err filter as_ptr downgrade upgrade strong_count weak_count try_unwrap make_mut get_mut ptr_eq leak into_raw from_raw pin new_uninit downcast lock clone to_string into try_into borrow borrow_mut each map select reject first last size length empty? any? all? count append extend items update"
+const LN_QUIET_TRAITS: str = " Debug Clone Copy PartialEq Eq PartialOrd Ord Hash Default Display Drop From Into TryFrom TryInto FromStr AsRef AsMut Borrow BorrowMut Send Sync Unpin Sized Serialize Deserialize DeserializeOwned Error Add Sub Mul Div Rem Neg Not AddAssign SubAssign MulAssign DivAssign Index IndexMut ToString Any Termination "
+const LN_QUIET_RUBY: str = " Object BasicObject Comparable Exception StandardError ArgumentError RuntimeError KeyError IOError EOFError TypeError NameError NoMethodError IndexError RangeError FrozenError NotImplementedError SecurityError ScriptError LoadError StopIteration ZeroDivisionError "
+const LN_QUIET_PYTHON: str = " object ABC Protocol Generic Exception BaseException ValueError TypeError RuntimeError KeyError IndexError AttributeError LookupError OSError IOError ConnectionError TimeoutError PermissionError FileNotFoundError ArithmeticError AssertionError NotImplementedError StopIteration "
+const LN_QUIET_MARKS: str = " dataclass dataclasses total_ordering final unique runtime_checkable property classmethod staticmethod cached_property cache lru_cache abstractmethod override wraps contextmanager fixture "
+const LN_LOUD_PYTHON: str = " locals vars exec eval globals setattr __import__ "
+const LN_PLAIN_CRATES: str = " std core alloc serde serde_json serde_yaml anyhow thiserror tokio hyper reqwest rusqlite chrono uuid regex log libc toml sha2 hex url digest hmac md5 sha1 base64 bytes http http_body http_body_util hyper_util tokio_util tokio_stream futures futures_util futures_core rand parking_lot rustix nix clap axum tower_http rsa pkcs8 zip webpki_roots rustls ureq once_cell indexmap time tempfile "
+
+struct LnTally {
+    ka: Vec<u64>
+    kb: Vec<u64>
+    at: Vec<u32>
+    epoch: Vec<u32>
+    now: u32
+    used: u64
+}
+
+struct LnRefs {
+    name: Vec<u32>
+    receiver: Vec<u32>
+    from: Vec<u64>
+}
+
+@derive(Copy)
+struct LnKinRow {
+    type: u32
+    up: u32
+    file: u32
+    guess: bool
+    plain: bool
+}
+
+fn ln_tally_new() -> LnTally {
+    LnTally { ka: Vec.filled(1024, 0), kb: Vec.filled(1024, 0), at: Vec.filled(1024, NONE), epoch: Vec.filled(1024, 0), now: 1, used: 0 }
+}
+
+fn ln_slot(t: LnTally, ka: u64, kb: u64) -> u64 {
+    let mask = t.ka.len() - 1
+    let h = ka.wrapping_mul(11400714819323198485) ^ kb.wrapping_mul(14029467366897019727)
+    let i = (h ^ (h >> 29)) & mask
+    while t.epoch[i] == t.now && !(t.ka[i] == ka && t.kb[i] == kb) { i = (i + 1) & mask }
+    i
+}
+
+fn ln_seen(mut t: LnTally, ka: u64, kb: u64, at: u32) -> u32 {
+    if (t.used + 1) * 2 > t.ka.len() {
+        let size = t.ka.len() * 2
+        let old = std.mem.replace(mut t, LnTally { ka: Vec.filled(size, 0), kb: Vec.filled(size, 0), at: Vec.filled(size, NONE), epoch: Vec.filled(size, 0), now: 1, used: 0 })
+        for i in 0..old.ka.len() {
+            if old.epoch[i] != old.now { continue }
+            let j = ln_slot(t, old.ka[i], old.kb[i])
+            t.ka[j] = old.ka[i]
+            t.kb[j] = old.kb[i]
+            t.at[j] = old.at[i]
+            t.epoch[j] = 1
+            t.used += 1
+        }
+    }
+    let i = ln_slot(t, ka, kb)
+    if t.epoch[i] == t.now { return t.at[i] }
+    t.ka[i] = ka
+    t.kb[i] = kb
+    t.at[i] = at
+    t.epoch[i] = t.now
+    t.used += 1
+    NONE
+}
+
+fn ln_family(language: Language) -> u8 {
+    match language {
+        .Ruby => LN_RUBY
+        .Rust => LN_RUST
+        .Blood => LN_BLOOD
+        .C | .Cpp => LN_C
+        .Go => LN_GO
+        .Java => LN_JAVA
+        .TypeScript | .Tsx | .JavaScript | .Svelte => LN_WEB
+        .Python | .Notebook => LN_PYTHON
+        .Starlark => LN_STARLARK
+        .Lua => LN_LUA
+        .CSharp => LN_CSHARP
+        .Php => LN_PHP
+        .Kotlin => LN_KOTLIN
+        .Swift => LN_SWIFT
+        .Bash => LN_BASH
+        _ => LN_OTHER
+    }
+}
+
+fn ln_intern(mut names: Map<str, u8>, text: str) -> u32 { names.ensure_str(text, 0).to_u32() }
+
+fn ln_last_part(family: u8, text: str) -> view str {
+    let b: [u8] = text
+    if family == LN_RUBY {
+        if std.bytes.rfind(b, b"::") is .Some(at) { return text[at + 2..] }
+    }
+    if (family == LN_BLOOD || family == LN_GO) && b.len() > 0 && b[0] != '"' && !text.contains(" ") {
+        if std.bytes.rfind_byte(b, '.') is .Some(at) { return text[at + 1..] }
+    }
+    text[0..]
+}
+
+fn ln_tag_words(mut w: LnWorld, words: str, bit: u32) {
+    for word in std.text.split_views(words, " ") {
+        if w.sparse {
+            let i = w.names.ensure_str(word, 0)
+            if w.tags.len() <= i { w.tags.push(0) }
+            w.tags[i] = w.tags[i] | bit
+        } else if w.names.index_of_str_opt(word) is .Some(i) { w.tags[i] = w.tags[i] | bit }
+    }
+}
+
+fn ln_tag_all(mut w: LnWorld) {
+    w.tags = Vec.filled(w.names.len(), 0)
+    if w.sparse { w.names.reserve(4096) }
+    ln_tag_words(mut w, LN_RUBY_COMMON, 1u32 << 1)
+    ln_tag_words(mut w, LN_RUST_COMMON, 1u32 << 2)
+    ln_tag_words(mut w, LN_BLOOD_COMMON, 1u32 << 3)
+    ln_tag_words(mut w, LN_C_COMMON, 1u32 << 4)
+    ln_tag_words(mut w, LN_WEB_COMMON, 1u32 << 5)
+    ln_tag_words(mut w, LN_PYTHON_COMMON, 1u32 << 6)
+    ln_tag_words(mut w, LN_BASH_COMMON, 1u32 << 7)
+    ln_tag_words(mut w, LN_RUBY_GLOBAL, 256u32 << 1)
+    ln_tag_words(mut w, LN_RUST_GLOBAL, 256u32 << 2)
+    ln_tag_words(mut w, LN_BLOOD_GLOBAL, 256u32 << 3)
+    ln_tag_words(mut w, LN_C_GLOBAL, 256u32 << 4)
+    ln_tag_words(mut w, LN_WEB_GLOBAL, 256u32 << 5)
+    ln_tag_words(mut w, LN_PYTHON_GLOBAL, 256u32 << 6)
+    ln_tag_words(mut w, LN_RUBY_SHAPES, LN_TAG_SHAPES)
+    ln_tag_words(mut w, LN_RUBY_SAFE, LN_TAG_SAFE)
+    ln_tag_words(mut w, LN_WRAPPERS, LN_TAG_WRAPS)
+}
+
+fn ln_params_at(sig: [u8], rust: bool) -> u64 {
+    let at: u64 = 0
+    if rust {
+        while at + 3 <= sig.len() && !(std.bytes.starts_with(sig[at..], b"fn ") && (at == 0 || sig[at - 1] == ' ')) { at += 1 }
+        if at + 3 > sig.len() { return sig.len() }
+    }
+    let depth: u64 = 0
+    while at < sig.len() {
+        let c = sig[at]
+        if c == '(' && depth == 0 { return at }
+        if c == '<' { depth += 1 }
+        if c == '>' && depth > 0 && sig[at - 1] != '-' { depth -= 1 }
+        at += 1
+    }
+    at
+}
+
+fn ln_symbol_flags(family: u8, s: SymbolFact) -> u8 {
+    let b: [u8] = s.name
+    let flags: u8 = match s.kind {
+        .File => LN_SPACE
+        .Class | .Struct | .Enum | .Interface | .Trait => LN_TYPE
+        .Module => if family == LN_RUBY || family == LN_SWIFT || ((family == LN_RUST || family == LN_BLOOD) && b.len() > 0 && b[0] >= 'A' && b[0] <= 'Z') { LN_TYPE } else { LN_SPACE }
+        .Function | .Method => LN_CALLS
+        .Alias => if family == LN_RUBY { LN_CALLS } else { 0u8 }
+        _ => 0u8
+    }
+    if flags & LN_CALLS == 0 { return flags }
+    let sig: [u8] = s.signature
+    if family == LN_RUBY && s.signature.starts_with("def ") {
+        for i in 4..sig.len() {
+            if sig[i] == '.' { return flags | LN_SINGLE }
+            if sig[i] == '(' || sig[i] == ' ' { break }
+        }
+    }
+    if family == LN_RUST || family == LN_PYTHON {
+        let from = ln_params_at(sig, family == LN_RUST)
+        let to = std.bytes.find_byte3(sig, from, sig.len(), ',', ')', ':')
+        for i in from..to {
+            if std.bytes.starts_with(sig[i..to], b"self") && !is_word_byte(sig[i - 1]) && (i + 4 == to || !is_word_byte(sig[i + 4])) {
+                return flags | LN_TAKES_SELF
+            }
+        }
+    }
+    flags
+}
+
+fn ln_owner(first: u32, owner: u32, index: u64) -> u32 {
+    if index == 0 { NONE } else if owner < index { first + owner } else { first }
+}
+
+fn ln_near() -> LnNear {
+    LnNear {
+        ids: Map.new()
+        texts: Map.new()
+        tags: Map.new()
+        words: []
+        linked: Set.new()
+        headed: Set.new()
+        scoped: []
+        deep: []
+        bound: Set.new()
+        paths: Map.new()
+        slots: Map.new()
+        shelf_ids: []
+        wholes: Map.new()
+        blank: ""
+        shelf: []
+    }
+}
+
+fn ln_blank_world(move paths: LnPaths, move crates: LnCrates, move family: Vec<u8>, move first: Vec<u32>, total: u64) -> LnWorld {
+    let n = family.len()
+    LnWorld {
+        paths: move paths
+        unit: crates.unit.clone()
+        crates: move crates
+        packaged: []
+        reach: Set.new()
+        reaching: []
+        names: Map.new()
+        tags: []
+        total: total.to_u32()
+        family: move family
+        first: move first
+        has_imports: Vec.filled(n, false)
+        checked: Vec.filled(n, false)
+        foreign: Vec.filled(n, false)
+        loose_args: Vec.filled(n, false)
+        file_of: Vec.filled(total, 0)
+        name: Vec.filled(total, 0)
+        owner: Vec.filled(total, NONE)
+        canon: Vec.filled(total, NONE)
+        holder: Vec.filled(total, NONE)
+        within: Vec.filled(total, NONE)
+        returns: Vec.filled(total, 0)
+        args: Vec.filled(total, 0)
+        start_line: Vec.filled(total, 0)
+        kind: Vec.filled(total, .File)
+        flags: Vec.filled(total, 0)
+        property_arrows: Set.new()
+        callbacks: Set.new()
+        makers: Map.new()
+        members: Map.new()
+        next_member: Vec.filled(total, NONE)
+        tops: Map.new()
+        next_top: Vec.filled(total, NONE)
+        all: Map.new()
+        next_all: Vec.filled(total, NONE)
+        subs: Map.new()
+        component: Vec.filled(n, NONE)
+        home: Vec.filled(n, NONE)
+        ruby: Map.new()
+        spaces: Map.new()
+        shared: Map.new()
+        imports: []
+        own_imports: 0
+        round: 0
+        rounds: []
+        wound: false
+        scope: Map.new()
+        stars: []
+        star_at: Vec.filled(n, 0)
+        star_end: Vec.filled(n, 0)
+        bind_owner: []
+        bind_name: []
+        bind_type: []
+        bind_call: []
+        bind_receiver: []
+        bind_line: []
+        bound: Map.new()
+        next_bound: []
+        line_at: Vec.filled(total, 0)
+        line_len: Vec.filled(total, 0)
+        line_of: []
+        line_guess: []
+        endless: false
+        hosts: Map.new()
+        host_of: []
+        next_host: []
+        script: Vec.filled(n, false)
+        vendored: Vec.filled(n, false)
+        loads: Set.new()
+        open: Vec.filled(total, false)
+        opened: []
+        heirs: Vec.filled(total, false)
+        away: Set.new()
+        refined: []
+        work: []
+        mark: []
+        hash: []
+        unit_mark: []
+        sparse: false
+        near: ln_near()
+    }
+}
+
+fn ln_world(files: [SourceFile], facts: [Facts], mut refs: LnRefs) -> LnWorld {
+    let n = std.num.min(files.len(), facts.len())
+    let first: Vec<u32> = Vec.with_capacity(n + 1)
+    let family: Vec<u8> = Vec.with_capacity(n)
+    let total: u64 = 0
+    let uses: u64 = 0
+    for i in 0..n {
+        first.push(total.to_u32())
+        let own = ln_family(facts[i].language)
+        family.push(if own == LN_OTHER { ln_family(files[i].language) } else { own })
+        total += facts[i].symbols.len()
+        uses += facts[i].refs.len()
+    }
+    first.push(total.to_u32())
+    let crates = ln_crates(files[0..n], family, first)
+    let w = ln_blank_world(ln_paths(files[0..n]), move crates, move family, move first, total)
+    w.names.reserve(total + total / 2 + 64)
+    w.members.reserve(total)
+    w.all.reserve(total)
+    for word in LN_FIXED { let _ = ln_intern(mut w.names, word) }
+    refs.name.reserve(uses)
+    refs.receiver.reserve(uses)
+    for f in 0..n {
+        w.work.push(f.to_u32())
+        ln_take_file(mut w, files[f], facts[f], f)
+        ln_take_refs(mut w, mut refs, facts[f])
+        ln_take_bindings(mut w, facts[f], f)
+        ln_take_imports(mut w, facts[f], f)
+    }
+    refs.from.push(refs.name.len())
+    w.own_imports = w.imports.len()
+    ln_name_modules(mut w)
+    ln_blood_units(mut w, files)
+    ln_tag_all(mut w)
+    w
+}
+
+fn ln_word(mut w: LnWorld, text: str) -> u32 {
+    if !w.sparse { return ln_intern(mut w.names, text) }
+    if w.near.ids.get_view_str(text) is .Some(id) { return id }
+    LN_EMPTY
+}
+
+fn ln_take_file(mut w: LnWorld, file: SourceFile, facts: Facts, f: u64) {
+    let fam = w.family[f]
+    let start = w.first[f]
+    for id in facts.property_arrows { let _ = w.property_arrows.insert(start + id) }
+    for id in facts.callbacks { let _ = w.callbacks.insert(start + id) }
+    let language = file.language
+    w.script[f] = fam == LN_RUBY && ln_is_script(file.path)
+    w.vendored[f] = ln_is_vendored(file.path)
+    w.has_imports[f] = facts.imports.len() > 0
+    w.loose_args[f] = loose_arity(language)
+    let judged = language == .Rust || language == .TypeScript || language == .Tsx || language == .Ruby || language == .Blood || language == .Python || language == .Starlark || language == .Lua
+    w.checked[f] = judged && facts.parse_errors == 0 && facts.unreadable.len() == 0
+    for i in 0..facts.symbols.len() {
+        let s = facts.symbols[i]
+        let id = start + i.to_u32()
+        let at = id.to_u64()
+        let kind = if i == 0 { SymbolKind.File } else if s.kind == .File { SymbolKind.Section } else { s.kind }
+        let owner = ln_owner(start, s.owner, i)
+        let nameless = i > 0 && language == .Svelte && s.kind == .Class && s.name.len() == 0
+        let name = if nameless { ln_word(mut w, ln_base(ln_stem(file.path))) } else { ln_word(mut w, ln_last_part(fam, s.name)) }
+        if nameless && w.component[f] == NONE { w.component[f] = id }
+        w.file_of[at] = f.to_u32()
+        w.name[at] = name
+        w.owner[at] = owner
+        w.canon[at] = id
+        w.start_line[at] = s.start_line
+        w.kind[at] = kind
+        w.args[at] = s.min_args.to_u32() | (s.max_args.to_u32() << 16)
+        w.flags[at] = if i == 0 { LN_SPACE } else { ln_symbol_flags(fam, s) | ln_shown_flags(s) }
+        w.returns[at] = if s.returns.len() == 0 { LN_EMPTY } else { ln_word(mut w, s.returns) }
+        if owner != NONE && owner != start { w.flags[owner.to_u64()] = w.flags[owner.to_u64()] | LN_KIDS }
+        if fam == LN_WEB && name == LN_CONSTRUCTOR && owner != NONE { w.makers.insert(owner, s.signature.clone()) }
+        if fam == LN_BLOOD && kind == .Module && owner == start && w.home[f] == NONE { w.home[f] = id }
+    }
+}
+
+fn ln_shown_flags(s: SymbolFact) -> u8 {
+    if s.owner != 0 { return 0 }
+    let shown: u8 = if s.exported { LN_EXPORTED } else { 0 }
+    if s.signature.starts_with("export default") { shown | LN_DEFAULTED } else { shown }
+}
+
+fn ln_take_refs(mut w: LnWorld, mut refs: LnRefs, facts: Facts) {
+    refs.from.push(refs.name.len())
+    for r in facts.refs {
+        refs.name.push(ln_word(mut w, r.name))
+        refs.receiver.push(if r.receiver.len() == 0 { LN_EMPTY } else { ln_word(mut w, r.receiver) })
+    }
+}
+
+fn ln_take_bindings(mut w: LnWorld, facts: Facts, f: u64) {
+    if facts.symbols.len() == 0 { return }
+    let start = w.first[f]
+    for b in facts.bindings {
+        w.bind_owner.push(if b.owner < facts.symbols.len() { start + b.owner } else { start })
+        w.bind_name.push(ln_word(mut w, b.name))
+        w.bind_type.push(ln_word(mut w, b.type_name))
+        w.bind_call.push(ln_word(mut w, b.from_call))
+        w.bind_receiver.push(ln_word(mut w, b.from_receiver))
+        w.bind_line.push(b.line)
+    }
+}
+
+fn ln_name_modules(mut w: LnWorld) {
+    for f in 0..w.family.len() {
+        if w.family[f] != LN_RUST { continue }
+        let inner: view str = w.crates.path[f]
+        if inner.len() > 0 && w.crates.above[f] != NONE {
+            let name = ln_word(mut w, ln_leaf(inner).to_owned())
+            let up = w.crates.above[f]
+            w.subs.insert(ln_key(up, name), w.first[f])
+            if w.crates.side[f] != NONE && up == w.crates.root[f] { w.subs.insert(ln_key(w.crates.side[f], name), w.first[f]) }
+        }
+    }
+}
+
+fn ln_blood_units(mut w: LnWorld, files: [SourceFile]) {
+    let packages: Set<str> = Set.new()
+    for f in 0..w.family.len() {
+        if w.family[f] == LN_BLOOD && ln_base(files[f].path) == "package.blood" { let _ = packages.insert(ln_dir(files[f].path).to_owned()) }
+    }
+    for f in 0..w.family.len() {
+        if w.family[f] != LN_BLOOD { continue }
+        let up: view str = ln_dir(files[f].path)
+        let home: view str = if packages.len() == 0 { "" } else { up }
+        for _ in 0..64 {
+            if packages.contains(up) {
+                home = up
+                break
+            }
+            if up.len() == 0 { break }
+            up = ln_dir(up)
+        }
+        let id = w.crates.units.ensure_str("blood ${home}", 0).to_u32()
+        w.unit[f] = id
+        let need = id.to_u64() + 1
+        if w.packaged.len() < need { w.packaged.append_move(Vec.filled(need - w.packaged.len(), false)) }
+        w.packaged[id.to_u64()] = packages.contains(home)
+    }
+}
+
+fn ln_share(mut w: LnWorld, key: str, unit: u32) {
+    let packaged = w.packaged[unit.to_u64()]
+    let known = if w.shared.get_view_str(key) is .Some(x) { x } else { unit }
+    let next = if known == unit {
+        unit
+    } else if known == NONE {
+        NONE
+    } else if known == LN_MANY {
+        if packaged { unit } else { LN_MANY }
+    } else if w.packaged[known.to_u64()] {
+        if packaged { NONE } else { known }
+    } else if packaged {
+        unit
+    } else {
+        LN_MANY
+    }
+    w.shared.insert(key.clone(), next)
+}
+
+fn ln_lead_end(text: str) -> Option<u64> {
+    let b: [u8] = text
+    for i in 1..b.len() {
+        if b[i - 1] == ':' && b[i] == ':' { return .Some(i - 1) }
+    }
+    .None
+}
+
+fn ln_cargo_unit(w: LnWorld, files: [SourceFile], f: u64) -> u32 {
+    if files[f].language != .Toml || ln_base(files[f].path) != "Cargo.toml" { return NONE }
+    if w.crates.units.get_view_str(ln_dir(files[f].path)) is .Some(_) {
+        w.crates.units.index_of_str_opt(ln_dir(files[f].path)).unwrap_or(0).to_u32()
+    } else {
+        NONE
+    }
+}
+
+fn ln_desk(w: LnWorld, f: u32) -> u64 {
+    if !w.sparse { return f.to_u64() }
+    if w.near.slots.get_view(f) is .Some(k) { k.to_u64() } else { NONE.to_u64() }
+}
+
+fn ln_name_crates(mut w: LnWorld, files: [SourceFile], facts: [Facts]) {
+    for f in 0..files.len() {
+        let unit = ln_cargo_unit(w, files, f)
+        if unit == NONE { continue }
+        let home: view str = ln_dir(files[f].path)
+        let names: Vec<str> = [ln_recast(ln_base(home), '-', "_")]
+        for s in facts[f].symbols {
+            if s.name != "name" || s.kind != .Key || s.owner >= facts[f].symbols.len() { continue }
+            let up: view str = facts[f].symbols[s.owner.to_u64()].name
+            if up != "package" && up != "lib" { continue }
+            let b: [u8] = s.signature
+            let from = std.bytes.find_byte(b, 0, b.len(), '"')
+            if from >= b.len() { continue }
+            let to = std.bytes.find_byte(b, from + 1, b.len(), '"')
+            if to < b.len() { names.push(ln_recast(s.signature[from + 1..to], '-', "_")) }
+        }
+        let lib = if w.crates.roots.get_view_str(home) is .Some(pair) { pair.0 } else { NONE }
+        for name in names {
+            if !w.crates.packs.contains(name) { w.crates.packs.insert(name.clone(), unit) }
+            if lib != NONE && !w.crates.named.contains(name) { w.crates.named.insert(name.clone(), lib) }
+        }
+    }
+}
+
+fn ln_mark_units(mut w: LnWorld) {
+    w.unit_mark = [ln_hash(u) for u in w.crates.units.keys_view()]
+    if w.unit_mark.len() == 0 { w.unit_mark.push(0) }
+}
+
+fn ln_reach_wants(mut w: LnWorld, files: [SourceFile], facts: [Facts]) {
+    for f in 0..files.len() {
+        let unit = ln_cargo_unit(w, files, f)
+        if unit == NONE { continue }
+        for s in facts[f].symbols {
+            if s.owner >= facts[f].symbols.len() || s.kind != .Key { continue }
+            let want: str = ""
+            if facts[f].symbols[s.owner.to_u64()].name.ends_with("dependencies") {
+                want = ln_recast(s.name, '-', "_")
+            } else if s.owner == 0 && s.name.contains("dependencies.") {
+                let b: [u8] = s.name
+                if std.bytes.rfind_byte(b, '.') is .Some(at) { want = ln_recast(s.name[at + 1..], '-', "_") }
+            }
+            if want.len() == 0 { continue }
+            if w.crates.packs.get_view_str(want) is .Some(b) { let _ = w.reach.insert(ln_key(unit, b)) }
+        }
+    }
+}
+
+fn ln_reach_file(w: LnWorld, mut m: LnMemo, refs: LnRefs, f: u32, mut known: Map<u64, u32>, mut out: Vec<u32>) {
+    let family = w.family[f.to_u64()]
+    let unit = w.unit[f.to_u64()]
+    let k = ln_desk(w, f)
+    let last = LN_EMPTY
+    for i in refs.from[k]..refs.from[k + 1] {
+        let id = refs.receiver[i]
+        if id == LN_EMPTY || id == last { continue }
+        last = id
+        let key = ln_key(if family == LN_BLOOD { f } else { 0 }, id)
+        let b: u32 = NONE
+        if known.get_view(key) is .Some(x) {
+            b = x
+        } else {
+            let text: view str = ln_text(w, id)
+            if family == LN_BLOOD {
+                let (space, _) = ln_blood_space(w, mut m, f, id)
+                if space != NONE { b = w.unit[w.file_of[space.to_u64()].to_u64()] }
+            } else if ln_lead_end(text) is .Some(at) {
+                if w.crates.packs.get_view_str(text[0..at]) is .Some(x) { b = x }
+            }
+            known.insert(key, b)
+        }
+        if b != NONE && b != unit && !out.contains(b) { out.push(b) }
+    }
+}
+
+fn ln_index_reach(mut w: LnWorld, mut m: LnMemo, refs: LnRefs) {
+    let wide = false
+    for f in w.work { if w.family[f.to_u64()] == LN_RUST || w.family[f.to_u64()] == LN_BLOOD { wide = true } }
+    if !wide { return }
+    let known: Map<u64, u32> = Map.new()
+    let at: u64 = 0
+    for f in w.work {
+        let family = w.family[f.to_u64()]
+        let out: Vec<u32> = []
+        while at < w.own_imports && w.imports[at].file <= f {
+            let i = w.imports[at]
+            at += 1
+            if family != LN_RUST || i.file != f || i.state != LN_FOUND || i.target == NONE { continue }
+            let b = w.unit[w.file_of[i.target.to_u64()].to_u64()]
+            if b != w.unit[f.to_u64()] && !out.contains(b) { out.push(b) }
+        }
+        if family != LN_RUST && family != LN_BLOOD { continue }
+        ln_turn(mut m, f)
+        ln_reach_file(w, mut m, refs, f, mut known, mut out)
+        for b in out { w.reaching.push((f, b)) }
+    }
+    for row in w.reaching { let _ = w.reach.insert(ln_key(w.unit[row.0.to_u64()], row.1)) }
+}
+
+fn ln_turn(mut m: LnMemo, f: u32) {
+    m.trace.reader = f
+    m.trace.file = f
+}
+
+fn ln_is_vendored(path: str) -> bool {
+    for part in ["vendor/", "node_modules/", "third_party/"] {
+        if path.starts_with(part) || path.contains("/${part}") { return true }
+    }
+    false
+}
+
+fn ln_is_script(path: str) -> bool {
+    if !path.ends_with(".rb") && !path.ends_with(".rake") && !path.ends_with(".ru") { return true }
+    path.starts_with("bin/") || path.starts_with("exe/") || path.contains("/bin/") || path.contains("/exe/")
+}
+
+fn ln_take_imports(mut w: LnWorld, facts: Facts, f: u64) {
+    let family = w.family[f]
+    w.star_at[f] = w.stars.len().to_u32()
+    let has_file = facts.symbols.len() > 0
+    for i in 0..facts.imports.len() {
+        if !has_file { break }
+        let m = facts.imports[i]
+        let id = w.imports.len().to_u32()
+        let whole = m.name.len() == 0 || m.name == "*"
+        let local: u32 = NONE
+        if m.alias.len() > 0 {
+            local = ln_word(mut w, m.alias)
+        } else if !whole && m.name != "default" {
+            local = ln_word(mut w, m.name)
+        } else if m.name.len() == 0 && (family == LN_PYTHON || family == LN_RUST) {
+            let whole_path: view str = if family == LN_RUST { ln_leaf(m.path) } else { m.path }
+            local = ln_word(mut w, whole_path)
+        }
+        let star = m.alias.len() == 0 && ((m.name == "*" && family != LN_RUBY) || (m.name.len() == 0 && (family == LN_C || family == LN_BASH)))
+        if star { w.stars.push(id) }
+        let path = ln_word(mut w, m.path)
+        let name = ln_word(mut w, m.name)
+        w.rounds.push(0)
+        w.imports.push(LnImport {
+            file: f.to_u32()
+            line: m.line
+            fact: i.to_u32()
+            path
+            local
+            name
+            base: NONE
+            below: NONE
+            target: NONE
+            state: LN_PENDING
+            guess: false
+        })
+        if local != NONE && !w.scope.contains(ln_key(f.to_u32(), local)) { w.scope.insert(ln_key(f.to_u32(), local), id) }
+    }
+    w.star_end[f] = w.stars.len().to_u32()
+}
+
+fn ln_leaf(path: str) -> view str {
+    let b: [u8] = path
+    if std.bytes.rfind(b, b"::") is .Some(at) { path[at + 2..] } else { path[0..] }
+}
+
+fn ln_qualify(w: LnWorld, facts: [Facts], files: [SourceFile], qualified: Vec<str>, s: u32) -> str {
+    let at = s.to_u64()
+    let f = w.file_of[at].to_u64()
+    if w.kind[at] == .File { return files[f].path.clone() }
+    let fact = facts[f].symbols[at - w.first[f].to_u64()]
+    let up = ln_lead(w, s)
+    if up == NONE && w.family[f] == LN_GO { return fact.name.clone() }
+    if up == NONE { return ln_spell(w, fact.name, s, w.crates.path[f]) }
+    ln_spell(w, fact.name, s, qualified[up.to_u64()])
+}
+
+fn ln_lead(w: LnWorld, s: u32) -> u32 {
+    let at = s.to_u64()
+    let f = w.file_of[at].to_u64()
+    let owner = w.owner[at]
+    if owner != w.first[f] && owner != NONE { return owner }
+    if w.family[f] == LN_BLOOD && w.home[f] != NONE && w.kind[at] != .Module && w.home[f] < s { w.home[f] } else { NONE }
+}
+
+fn ln_spell(w: LnWorld, name: str, s: u32, lead: str) -> str {
+    let at = s.to_u64()
+    let family = w.family[w.file_of[at].to_u64()]
+    let own: view str = if name.len() == 0 { ln_text(w, w.name[at]) } else { name[0..] }
+    if lead.len() == 0 || lead.len() > 512 { return own.to_owned() }
+    let mark = if family == LN_RUST {
+        "::"
+    } else if family == LN_RUBY {
+        if w.flags[at] & LN_SINGLE != 0 { "." } else if w.flags[at] & LN_CALLS != 0 || w.kind[at] == .Field { "#" } else { "::" }
+    } else {
+        "."
+    }
+    "${lead}${mark}${own}"
+}
+
+fn ln_swift_extensions(mut w: LnWorld, first: u32, stop: u32) {
+    let types: Map<u32, u32> = Map.new()
+    for s in first..stop {
+        let at = s.to_u64()
+        if w.owner[at] != first || !ln_has(w, s, LN_TYPE) || w.kind[at] == .Module { continue }
+        let name = w.name[at]
+        let target = if types.contains(name) { NONE } else { s }
+        types.insert(name, target)
+    }
+    for s in first..stop {
+        let at = s.to_u64()
+        if w.owner[at] != first || w.kind[at] != .Module { continue }
+        let target = types.get(w.name[at]) ?? NONE
+        if target != NONE { w.canon[at] = target }
+    }
+}
+
+fn ln_unify(mut w: LnWorld, qualified: Vec<str>) {
+    for file in w.work {
+        let f = file.to_u64()
+        if w.family[f] == LN_SWIFT { ln_swift_extensions(mut w, w.first[f], w.first[f + 1]) }
+    }
+    for pass in 0..2 {
+        for s in 0..w.total {
+            let at = s.to_u64()
+            let family = w.family[w.file_of[at].to_u64()]
+            if family != LN_RUBY && family != LN_BLOOD && family != LN_GO { continue }
+            if w.kind[at] == .File || w.flags[at] & (LN_TYPE | LN_SPACE) == 0 { continue }
+            if pass == 0 { ln_unify_one(mut w, qualified[at], s) } else { ln_unify_rep(mut w, qualified[at], s) }
+        }
+    }
+    ln_register(mut w, qualified)
+}
+
+fn ln_unify_one(mut w: LnWorld, whole: str, s: u32) {
+    let at = s.to_u64()
+    let ruby = w.family[w.file_of[at].to_u64()] == LN_RUBY
+    let unit = w.unit[w.file_of[at].to_u64()]
+    let key = if ruby { whole.clone() } else { ln_space_key(unit, whole) }
+    let known = if ruby { w.ruby.get_view_str(key) } else { w.spaces.get_view_str(key) }
+    let rep = if known is .Some(x) { x } else { NONE }
+    if rep != NONE && !(w.kind[rep.to_u64()] == .Module && w.kind[at] != .Module) { return }
+    if ruby {
+        w.ruby.insert(key, s)
+    } else {
+        if rep == NONE && w.family[w.file_of[at].to_u64()] == LN_BLOOD { ln_share(mut w, whole, unit) }
+        w.spaces.insert(key, s)
+    }
+}
+
+fn ln_unify_rep(mut w: LnWorld, whole: str, s: u32) {
+    let file = w.file_of[s.to_u64()].to_u64()
+    let known = if w.family[file] == LN_RUBY { w.ruby.get_view_str(whole) } else { w.spaces.get_view_str(ln_space_key(w.unit[file], whole)) }
+    if known is .Some(x) { w.canon[s.to_u64()] = x }
+}
+
+fn ln_outer(w: LnWorld, whole: str, s: u32) -> view str {
+    let at = s.to_u64()
+    let family = w.family[w.file_of[at].to_u64()]
+    if family != LN_RUBY && family != LN_BLOOD && family != LN_GO { return whole[0..0] }
+    let leaf = ln_text(w, w.name[at])
+    let gap: u64 = if family == LN_RUBY { 2 } else { 1 }
+    let typed = w.flags[at] & (LN_TYPE | LN_SPACE) != 0
+    let nested = (family == LN_BLOOD || family == LN_GO) && w.flags[at] & LN_CALLS != 0
+    if (typed || nested) && whole.len() > leaf.len() + gap && whole.ends_with(leaf) { whole[0..whole.len() - leaf.len() - gap] } else { whole[0..0] }
+}
+
+fn ln_container(w: LnWorld, whole: str, s: u32) -> u32 {
+    let at = s.to_u64()
+    let f = w.file_of[at].to_u64()
+    let family = w.family[f]
+    let owner = w.owner[at]
+    if family == LN_RUBY || family == LN_BLOOD || family == LN_GO {
+        let typed = w.flags[at] & (LN_TYPE | LN_SPACE) != 0
+        let up: view str = ln_outer(w, whole, s)
+        if up.len() > 0 {
+            let found = if family == LN_RUBY { w.ruby.get_view_str(up) } else { w.spaces.get_view_str(ln_space_key(w.unit[f], up)) }
+            if found is .Some(c) { return c }
+            if typed || (owner != NONE && !up.ends_with(ln_text(w, w.name[owner.to_u64()]))) { return NONE }
+        }
+        if typed && family != LN_GO { return if family == LN_RUBY { w.total } else { w.total + 1 } }
+    }
+    if owner == NONE { return NONE }
+    if owner == w.first[f] {
+        if family == LN_RUBY { return w.total }
+        if family == LN_BLOOD && w.home[f] != NONE && w.home[f] < s { return w.canon[w.home[f].to_u64()] }
+        return owner
+    }
+    w.canon[owner.to_u64()]
+}
+
+fn ln_register(mut w: LnWorld, qualified: Vec<str>) {
+    w.members.clear()
+    w.all.clear()
+    w.tops.clear()
+    for back in 0..w.total {
+        let s = w.total - 1 - back
+        let at = s.to_u64()
+        w.next_member[at] = NONE
+        w.next_all[at] = NONE
+        if w.kind[at] == .File { continue }
+        w.holder[at] = ln_container(w, qualified[at], s)
+        ln_enlist(mut w, s)
+        ln_enlist_all(mut w, s)
+    }
+}
+
+fn ln_enlist(mut w: LnWorld, s: u32) {
+    if w.callbacks.contains(s) { return }
+    let at = s.to_u64()
+    let f = w.file_of[at]
+    let name = w.name[at]
+    let c = w.holder[at]
+    if c != NONE { w.next_member[at] = w.members.replace(ln_key(c, name), s) ?? NONE }
+    if w.family[f.to_u64()] == LN_RUBY && w.owner[at] == w.first[f.to_u64()] { w.next_top[at] = w.tops.replace(ln_key(f, name), s) ?? NONE }
+}
+
+fn ln_enlist_all(mut w: LnWorld, s: u32) {
+    if w.callbacks.contains(s) { return }
+    let at = s.to_u64()
+    w.next_all[at] = w.all.replace(ln_key(w.total + 2 + w.family[w.file_of[at].to_u64()].to_u32(), w.name[at]), s) ?? NONE
+}
+
+fn ln_default_of(w: LnWorld, mut m: LnMemo, base: u32, alias: u32) -> LnHit {
+    let f = w.file_of[base.to_u64()].to_u64()
+    if m.trace.on { ln_note(mut m, ln_mix(LN_KEY_DEFAULT, w.mark[base.to_u64()])) }
+    if w.component[f] != NONE { return ln_hit(w.component[f], LN_SURE) }
+    let own = ln_in(w, mut m, base, LN_DEFAULT)
+    if own != NONE { return ln_hit(own, LN_SURE) }
+    let one: u32 = NONE
+    let many = false
+    for id in base..w.first[f + 1] {
+        let flags = w.flags[id.to_u64()]
+        if flags & LN_DEFAULTED != 0 { return ln_hit(id, LN_SURE) }
+        if flags & LN_EXPORTED != 0 {
+            many = one != NONE
+            one = id
+        }
+    }
+    let same = if alias == NONE { NONE } else { ln_in(w, mut m, base, alias) }
+    if same != NONE { return ln_hit(same, LN_LIKELY) }
+    if one != NONE && !many { ln_hit(one, LN_LIKELY) } else { ln_hit(NONE, LN_NONE) }
+}
+
+fn ln_open_child(w: LnWorld, mut m: LnMemo, c: u32, name: u32, want: u8) -> LnHit {
+    let hit = ln_child(w, mut m, c, name, want)
+    if hit.sym == NONE && ln_is_file(w, c) { hit = ln_starred(w, mut m, w.file_of[c.to_u64()], name, want) }
+    ln_touch(w, mut m, hit.sym)
+    hit
+}
+
+fn ln_rust_walk(w: LnWorld, mut m: LnMemo, here: u32, file: u32, parts: Vec<u32>, start: u32) -> LnHit {
+    if parts.len() == 0 { return ln_hit(NONE, LN_NONE) }
+    let at: u64 = 0
+    let c = start
+    let how: u8 = LN_SURE
+    if start == NONE {
+        c = here
+        let lead = parts[0]
+        if lead == LN_CRATE {
+            c = w.crates.root[file.to_u64()]
+            at = 1
+        } else if lead == LN_SELF {
+            at = 1
+        } else if lead == LN_SUPER {
+            while at < parts.len() && parts[at] == LN_SUPER && c != NONE {
+                c = ln_rust_above(w, c)
+                at += 1
+            }
+        } else {
+            let own = ln_pick(w, ln_in(w, mut m, c, lead), LN_TYPES)
+            let sub = if own == NONE && ln_is_file(w, c) { ln_head(w.subs, c, lead) } else { own }
+            if sub == NONE {
+                c = if lead == NONE { NONE } else if w.crates.named.get_view_str(ln_text(w, lead)) is .Some(x) { x } else { NONE }
+            } else {
+                c = w.canon[sub.to_u64()]
+            }
+            at = 1
+        }
+    }
+    if c == NONE { return ln_hit(NONE, LN_NONE) }
+    let sym = c
+    while at < parts.len() {
+        let hit = ln_open_child(w, mut m, w.canon[sym.to_u64()], parts[at], if at + 1 == parts.len() { LN_ANY } else { LN_TYPES })
+        if hit.sym == NONE { return hit }
+        how = ln_worse(how, hit.how)
+        sym = hit.sym
+        at += 1
+    }
+    ln_hit(sym, how)
+}
+
+fn ln_inline_module(w: LnWorld, facts: Facts, file: u32, line: u32) -> u32 {
+    let best = w.first[file.to_u64()]
+    let seen: u64 = 0
+    for i in 1..std.num.min(std.num.max(facts.symbols.len(), 1), 4096) {
+        let s = facts.symbols[i]
+        if s.kind != .Module || !ln_has(w, w.first[file.to_u64()] + i.to_u32(), LN_SPACE) { continue }
+        if s.start_line <= line && line <= s.end_line { best = w.first[file.to_u64()] + i.to_u32() }
+        seen += 1
+        if seen > 64 { break }
+    }
+    best
+}
+
+fn ln_try_import(w: LnWorld, mut m: LnMemo, facts: [Facts], i: LnImport, start: u32) -> LnHit {
+    if w.family[i.file.to_u64()] != LN_RUST {
+        if i.base == NONE { return ln_hit(NONE, LN_NONE) }
+        if w.family[i.file.to_u64()] == LN_LUA && i.name == LN_EMPTY {
+            let name = w.returns[i.base.to_u64()]
+            if name != LN_EMPTY {
+                let hit = ln_child(w, mut m, i.base, name, LN_ANY)
+                if hit.sym != NONE && w.kind[hit.sym.to_u64()] == .Variable && w.owner[hit.sym.to_u64()] == i.base { return hit }
+                return ln_hit(NONE, LN_NONE)
+            }
+        }
+        if i.name == LN_EMPTY || i.name == LN_STAR { return ln_hit(i.base, LN_SURE) }
+        if i.name == LN_DEFAULT {
+            let hit = ln_default_of(w, mut m, i.base, i.local)
+            if hit.sym != NONE { return hit }
+        }
+        return ln_open_child(w, mut m, i.base, i.name, LN_ANY)
+    }
+    let (from, count) = ln_path(w, mut m, i.path)
+    let parts: Vec<u32> = []
+    for k in (if start == NONE { 0u32 } else { 1u32 })..count { parts.push(m.segments[(from + k).to_u64()]) }
+    let here = ln_inline_module(w, facts[ln_desk(w, i.file)], i.file, i.line)
+    let whole = i.name == LN_EMPTY || i.name == LN_STAR || i.name == LN_SELF
+    if !whole {
+        parts.push(i.name)
+        let hit = ln_rust_walk(w, mut m, here, i.file, parts, start)
+        if hit.sym != NONE || parts.len() < 2 || parts[parts.len() - 2] != i.name { return hit }
+        parts.truncate(parts.len() - 1)
+    }
+    ln_rust_walk(w, mut m, here, i.file, parts, start)
+}
+
+fn ln_import_round(mut w: LnWorld, mut m: LnMemo, files: [SourceFile], facts: [Facts], round: u8) {
+    let own_crate = round == 2
+    w.round = if w.sparse { round } else { 0 }
+    let changed = true
+    for _ in 0..8 {
+        changed = false
+        for k in 0..w.own_imports {
+            let i = w.imports[k]
+            if i.state != LN_PENDING { continue }
+            ln_turn(mut m, i.file)
+            let start: u32 = NONE
+            if own_crate {
+                if w.family[i.file.to_u64()] != LN_RUST { continue }
+                let (from, count) = ln_path(w, mut m, i.path)
+                if count == 0 { continue }
+                let lead = m.segments[from.to_u64()]
+                if lead == LN_CRATE || lead == LN_SELF || lead == LN_SUPER || ln_global(w, lead, LN_RUST) { continue }
+                start = ln_near_crate(w, files[ln_desk(w, i.file)].path)
+                if start == NONE || start == w.crates.root[i.file.to_u64()] { continue }
+            }
+            let hit = ln_try_import(w, mut m, facts, i, start)
+            if hit.sym == NONE { continue }
+            let to = if ln_has(w, hit.sym, LN_TYPE | LN_SPACE) { w.canon[hit.sym.to_u64()] } else { hit.sym }
+            w.imports[k] = LnImport { target: to, state: LN_FOUND, guess: i.guess || own_crate || hit.how == LN_LIKELY, ..i }
+            w.rounds[k] = round
+            changed = true
+        }
+        if !changed { break }
+    }
+    if changed { w.wound = true }
+    w.round = 0
+}
+
+fn ln_near_crate(w: LnWorld, path: str) -> u32 {
+    let up: view str = ln_dir(path)
+    for _ in 0..32 {
+        if w.crates.roots.get_view_str(up) is .Some(pair) { return pair.0 }
+        if up.len() == 0 { break }
+        up = ln_dir(up)
+    }
+    NONE
+}
+
+fn ln_find_imports(mut w: LnWorld, mut m: LnMemo, files: [SourceFile], facts: [Facts]) {
+    for k in 0..w.own_imports {
+        let i = w.imports[k]
+        let f = i.file.to_u64()
+        if w.family[f] == LN_RUST { continue }
+        let slot = ln_desk(w, i.file)
+        let fact = facts[slot].imports[i.fact.to_u64()]
+        if m.trace.on {
+            ln_turn(mut m, i.file)
+            for stem in ln_import_stems(w.family[f], files[slot], fact) { ln_note(mut m, ln_mix(LN_KEY_STEM, ln_hash(stem))) }
+        }
+        let r = ln_import_file(w.paths, files, w.family[f], slot, fact.path, fact.name)
+        ln_place_import(mut w, k, r)
+    }
+}
+
+fn ln_place_import(mut w: LnWorld, k: u64, r: LnReach) {
+    let i = w.imports[k]
+    let base = if r.file == NONE { NONE } else { w.first[r.file.to_u64()] }
+    let below = if r.below == NONE { NONE } else { w.first[r.below.to_u64()] }
+    let state = if r.state != LN_FOUND { r.state } else if base == NONE { LN_FOUND } else { LN_PENDING }
+    w.imports[k] = LnImport { base, below, target: if state == LN_FOUND { below } else { NONE }, state, guess: i.guess || r.guess, ..i }
+}
+
+fn ln_plain_stem(name: str) -> view str {
+    let b: [u8] = name
+    name[0..std.bytes.find_byte(b, std.num.min(1, b.len()), b.len(), '.')]
+}
+
+fn ln_push_stems(mut out: Vec<str>, path: str) {
+    if path.len() == 0 {
+        out.push("/")
+        return
+    }
+    out.push(ln_plain_stem(ln_base(path)).to_owned())
+    let up: view str = ln_base(ln_dir(path))
+    if up.len() > 0 { out.push(ln_plain_stem(up).to_owned()) }
+}
+
+fn ln_import_stems(family: u8, file: SourceFile, fact: ImportFact) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: view str = fact.path
+    if family == LN_STARLARK {
+        if ln_starlark_path(file.path, raw) is .Some(to) { ln_push_stems(mut out, to) }
+        return out
+    }
+    if family == LN_LUA {
+        if ln_lua_path(raw) is .Some(to) {
+            ln_push_stems(mut out, "${to}.lua")
+            ln_push_stems(mut out, "${to}/init.lua")
+        }
+        return out
+    }
+    if family == LN_PYTHON {
+        let dots = ln_dots(raw)
+        let up: view str = if dots > 0 { ln_dir(file.path) } else { "" }
+        for _ in 1..std.num.min(std.num.max(dots, 1), 64) { up = ln_dir(up) }
+        if ln_join(up, ln_recast(raw[dots..], '.', "/")) is .Some(to) { ln_push_stems(mut out, to) }
+        if fact.name.len() > 0 && fact.name != "*" { ln_push_stems(mut out, fact.name) }
+        return out
+    }
+    let web = family == LN_WEB || file.language == .Html || file.language == .Css
+    let path = if web { ln_clean_url(raw).to_owned() } else { raw.to_owned() }
+    let relative = path.starts_with("./") || path.starts_with("../") || path == "." || path == ".."
+    if web && !relative && file.language != .Html && file.language != .Css && !path.starts_with("$$lib") && !path.starts_with("@/") && !path.starts_with("~/") && !path.starts_with("/") { return out }
+    if path.starts_with("<") || path.contains("://") { return out }
+    if path == "$$lib" || path == "$$lib/" { out.push("lib") }
+    let near: view str = if relative || web { ln_dir(file.path) } else { file.path[0..0] }
+    let joined = ln_join(near, path)
+    if joined is .Some(to) { ln_push_stems(mut out, to) }
+    out.push(ln_plain_stem(ln_base(path)).to_owned())
+    out
+}
+
+fn ln_resolve_imports(mut w: LnWorld, mut m: LnMemo, files: [SourceFile], facts: [Facts]) {
+    for round in 1u8..4 { ln_import_round(mut w, mut m, files, facts, round) }
+    ln_close_imports(mut w, mut m, facts)
+}
+
+fn ln_close_imports(mut w: LnWorld, mut m: LnMemo, facts: [Facts]) {
+    for k in 0..w.own_imports {
+        let i = w.imports[k]
+        if i.state == LN_PENDING {
+            let state = if i.base == NONE { LN_OUTSIDE } else if i.below != NONE { LN_FOUND } else { LN_NAMELESS }
+            w.imports[k] = LnImport { state, target: if state == LN_FOUND { i.below } else { NONE }, ..i }
+            w.rounds[k] = 4
+        }
+        let f = i.file.to_u64()
+        if w.family[f] == LN_RUST && w.imports[k].state == LN_OUTSIDE {
+            ln_turn(mut m, i.file)
+            let (_, count) = ln_path(w, mut m, i.path)
+            let lead: view str = if count == 0 { "" } else { ln_text(w, i.path) }
+            let b: [u8] = lead
+            let crate_name: view str = lead[0..std.bytes.find_byte(b, 0, b.len(), ':')]
+            let name: view str = ln_text(w, i.name)
+            if LN_PLAIN_CRATES.contains(" ${crate_name} ") { continue }
+            let loud = name.ends_with("Ext") || i.name == LN_STAR || lead.ends_with("prelude")
+            if loud || (ln_upper(w, i.name) && !LN_QUIET_TRAITS.contains(" ${name} ") && !ln_used(facts[ln_desk(w, i.file)], if i.local == NONE { name } else { ln_text(w, i.local) })) {
+                w.foreign[f] = true
+            }
+        }
+    }
+}
+
+fn ln_used(facts: Facts, name: str) -> bool {
+    for r in facts.refs {
+        if r.name == name || r.receiver == name || (r.receiver.len() > name.len() && r.receiver.starts_with(name) && !is_word_byte(r.receiver.byte(name.len()))) { return true }
+    }
+    for s in facts.symbols {
+        if s.signature.contains(name) { return true }
+    }
+    for b in facts.bindings {
+        if b.type_name.contains(name) || b.from_receiver.contains(name) { return true }
+    }
+    false
+}
+
+fn ln_join_declared_modules(mut w: LnWorld, files: [SourceFile], facts: [Facts]) {
+    for f in 0..w.family.len() {
+        if w.family[f] == LN_RUST { ln_join_declared(mut w, files[f].path, facts[f].symbols.len().to_u32(), f.to_u32()) }
+    }
+}
+
+fn ln_declares(w: LnWorld, id: u32) -> bool {
+    let at = id.to_u64()
+    w.kind[at] == .Module && ln_has(w, id, LN_SPACE) && !ln_has(w, id, LN_KIDS) && w.owner[at] == w.first[w.file_of[at].to_u64()]
+}
+
+fn ln_join_declared(mut w: LnWorld, path: str, count: u32, f: u32) {
+    let first = w.first[f.to_u64()]
+    let base = ln_base(path)
+    let flat = base == "mod.rs" || base == "lib.rs" || base == "main.rs" || w.crates.root[f.to_u64()] == first
+    let dir = if flat { ln_dir(path).to_owned() } else { ln_stem(path).to_owned() }
+    for i in 1..std.num.max(count, 1) {
+        if !ln_declares(w, first + i) { continue }
+        let name = ln_text(w, w.name[(first + i).to_u64()])
+        let to = ln_file_under(w.paths, dir, "${name}.rs")
+        if to == NONE { to = ln_file_under(w.paths, dir, "${name}/mod.rs") }
+        if to != NONE { ln_declare(mut w, first + i, ln_shelved(w, to)) }
+    }
+}
+
+fn ln_declare(mut w: LnWorld, id: u32, to: u32) {
+    let t = to.to_u64()
+    let f = w.file_of[id.to_u64()].to_u64()
+    if w.family[t] != LN_RUST { return }
+    w.canon[id.to_u64()] = w.first[t]
+    if w.crates.above[t] == NONE && t != f {
+        w.crates.above[t] = w.first[f]
+        w.crates.root[t] = w.crates.root[f]
+    }
+}
+
+fn ln_impl_step(w: LnWorld, mut m: LnMemo, s: u32) -> LnHit {
+    let at = s.to_u64()
+    let file = w.file_of[at]
+    let name = w.name[at]
+    let o = w.owner[at]
+    for _ in 0..64 {
+        if o >= w.total { break }
+        let i = ln_in(w, mut m, o, name)
+        while i != NONE {
+            if w.kind[i.to_u64()] != .Module && ln_has(w, i, LN_TYPE) {
+                ln_touch(w, mut m, i)
+                return ln_hit(i, LN_SURE)
+            }
+            i = w.next_member[i.to_u64()]
+        }
+        o = w.owner[o.to_u64()]
+    }
+    let via = ln_imported(w, mut m, file, name)
+    if via != NONE {
+        let i = w.imports[via.to_u64()]
+        if i.state != LN_FOUND { return ln_hit(NONE, LN_ELSEWHERE) }
+        ln_touch(w, mut m, i.target)
+        return ln_hit(i.target, LN_SURE)
+    }
+    ln_starred_once(w, mut m, file, name, LN_TYPES)
+}
+
+fn ln_impl_in_crate(w: LnWorld, mut m: LnMemo, s: u32) -> u32 {
+    let root = w.crates.root[w.file_of[s.to_u64()].to_u64()]
+    let one: u32 = NONE
+    let i = ln_all(w, mut m, LN_RUST, w.name[s.to_u64()])
+    let steps: u64 = 0
+    while i != NONE && steps < 64 {
+        let k = i.to_u64()
+        if w.kind[k] != .Module && ln_has(w, i, LN_TYPE) && w.crates.root[w.file_of[k].to_u64()] == root {
+            if one != NONE { return NONE }
+            one = i
+        }
+        i = w.next_all[k]
+        steps += 1
+    }
+    if steps < 64 { one } else { NONE }
+}
+
+fn ln_join_impls(mut w: LnWorld, mut m: LnMemo) -> bool {
+    let joined = false
+    for k in 0..w.work.len() {
+        let f = w.work[k]
+        if w.family[f.to_u64()] != LN_RUST { continue }
+        ln_turn(mut m, f)
+        for s in w.first[f.to_u64()]..w.first[f.to_u64() + 1] {
+            if w.kind[s.to_u64()] != .Module || !ln_has(w, s, LN_TYPE) { continue }
+            let to = ln_impl_type(w, mut m, s)
+            if to != NONE {
+                w.canon[s.to_u64()] = to
+                joined = true
+            }
+        }
+    }
+    joined
+}
+
+fn ln_impl_type(w: LnWorld, mut m: LnMemo, s: u32) -> u32 {
+    let to = s
+    let foreign = false
+    for _ in 0..16 {
+        if to == NONE || w.kind[to.to_u64()] != .Module || !ln_has(w, to, LN_TYPE) { break }
+        let step = ln_impl_step(w, mut m, to)
+        foreign = step.how == LN_ELSEWHERE
+        to = if step.sym == to { NONE } else { step.sym }
+    }
+    if foreign { return NONE }
+    if to == NONE || w.kind[to.to_u64()] == .Module { to = ln_impl_in_crate(w, mut m, s) }
+    if to != NONE && ln_has(w, to, LN_TYPE) { to } else { NONE }
+}
+
+fn ln_memo() -> LnMemo { ln_memo_with(ln_trace_off()) }
+
+fn ln_memo_with(move trace: LnTrace) -> LnMemo {
+    LnMemo {
+        parsed: Map.new()
+        segments: []
+        spelled: []
+        found: []
+        lone: Map.new()
+        starred: Map.new()
+        barren: Set.new()
+        quiet: Set.new()
+        shared: Map.new()
+        guesses: Map.new()
+        crossed: []
+        pool: []
+        hosted: Map.new()
+        trace: move trace
+        wants: ln_no_wants()
+    }
+}
+
+fn ln_no_wants() -> LnWants {
+    LnWants { asked: 0, names: Set.new(), heads: Set.new(), scopes: Set.new(), bound: Set.new(), words: Set.new(), texts: Set.new(), paths: Set.new(), wholes: Set.new(), stuck: false }
+}
+
+fn ln_trace_off() -> LnTrace {
+    LnTrace { on: false, reader: NONE, file: NONE, via: NONE, reads: [], recent: [], heard: [], paths: [], units: [], closures: [] }
+}
+
+fn ln_trace_on(w: LnWorld) -> LnTrace {
+    LnTrace {
+        on: true
+        reader: 0
+        file: 0
+        via: NONE
+        reads: Vec.with_capacity(w.total.to_u64() * 2)
+        recent: Vec.filled(8192, 0)
+        heard: []
+        paths: Vec.filled(w.names.len(), 0)
+        units: []
+        closures: Vec.filled(w.family.len(), 0)
+    }
+}
+
+fn ln_next_memo(mut m: LnMemo) {
+    let trace = std.mem.replace(mut m.trace, ln_trace_off())
+    m = ln_memo_with(move trace)
+}
+
+fn ln_index_bindings(mut w: LnWorld) {
+    w.bound.clear()
+    w.bound.reserve(w.bind_owner.len())
+    w.next_bound = Vec.filled(w.bind_owner.len(), NONE)
+    for back in 0..w.bind_owner.len() {
+        let i = w.bind_owner.len() - 1 - back
+        let owner = w.canon[w.bind_owner[i].to_u64()]
+        w.next_bound[i] = w.bound.replace(ln_key(owner, w.bind_name[i]), i.to_u32()) ?? NONE
+    }
+}
+
+fn ln_place_within(mut w: LnWorld) {
+    for s in 0..w.total {
+        let at = s.to_u64()
+        let family = w.family[w.file_of[at].to_u64()]
+        if ln_has(w, s, LN_SPACE) { continue }
+        if ln_has(w, s, LN_TYPE) {
+            if s != w.component[w.file_of[at].to_u64()] { w.within[at] = w.canon[at] }
+        } else if family == LN_WEB && ln_object_literal(w, s) {
+            w.within[at] = s
+        } else if w.owner[at] != NONE {
+            let parent = w.owner[at]
+            if family == LN_WEB && w.property_arrows.contains(s) {
+                while ln_object_literal(w, parent) { parent = w.owner[parent.to_u64()] }
+            }
+            if parent != NONE { w.within[at] = w.within[parent.to_u64()] }
+        }
+    }
+}
+
+fn ln_parent_hit(w: LnWorld, mut m: LnMemo, file: u32, owner: u32, line: u32, receiver: u32, name: u32) -> LnHit {
+    let t = ln_type_around(w, owner)
+    let from = owner
+    if ln_has(w, owner, LN_TYPE) && w.family[file.to_u64()] == LN_RUBY && line == w.start_line[owner.to_u64()] { from = w.owner[owner.to_u64()] }
+    let hit = ln_qualified_name(w, mut m, file, from, receiver, name, LN_TYPES)
+    if hit.sym != NONE && w.canon[hit.sym.to_u64()] == t { ln_hit(NONE, LN_ELSEWHERE) } else { hit }
+}
+
+fn ln_unseal(mut w: LnWorld, t: u32, file: u32) {
+    if t >= w.total { return }
+    w.open[t.to_u64()] = true
+    let row = ln_key(t, file)
+    if w.opened.len() == 0 || w.opened[w.opened.len() - 1] != row { w.opened.push(row) }
+}
+
+fn ln_quiet_base(w: LnWorld, file: u32, r: RefFact, name: u32) -> bool {
+    let family = w.family[file.to_u64()]
+    let key: str = " ${r.name} "
+    if family == LN_RUST { return LN_QUIET_TRAITS.contains(key) }
+    if family == LN_RUBY { return r.receiver.len() == 0 && LN_QUIET_RUBY.contains(key) }
+    if family != LN_PYTHON || !LN_QUIET_PYTHON.contains(key) { return false }
+    let typing = r.name == "ABC" || r.name == "Protocol" || r.name == "Generic"
+    typing || (r.receiver.len() == 0 && ln_head(w.scope, file, name) == NONE)
+}
+
+fn ln_inherits(mut w: LnWorld, mut m: LnMemo, facts: [Facts], refs: LnRefs) -> Vec<LnKinRow> {
+    let rows: Vec<LnKinRow> = []
+    for n in 0..w.work.len() {
+        let file = w.work[n]
+        let k = ln_desk(w, file)
+        let start = w.first[file.to_u64()]
+        let ruby = w.family[file.to_u64()] == LN_RUBY
+        let count = facts[k].symbols.len()
+        ln_turn(mut m, file)
+        for i in 0..facts[k].refs.len() {
+            let r = facts[k].refs[i]
+            if r.kind != .Inherit || count == 0 { continue }
+            let owner = if r.owner < count { start + r.owner } else { start }
+            let t = ln_type_around(w, owner)
+            if t == NONE { continue }
+            let at = refs.from[k] + i
+            if ruby && refs.name[at] == LN_SELF { continue }
+            let hit = ln_parent_hit(w, mut m, file, owner, r.line, refs.receiver[at], refs.name[at])
+            if hit.sym == NONE || !ln_has(w, hit.sym, LN_TYPE) {
+                if !ln_quiet_base(w, file, r, refs.name[at]) { ln_unseal(mut w, t, file) }
+                continue
+            }
+            let plain = ruby && ln_has(w, owner, LN_TYPE) && r.line == w.start_line[owner.to_u64()]
+            rows.push(LnKinRow { type: t, up: w.canon[hit.sym.to_u64()], file, guess: hit.how != LN_SURE, plain })
+        }
+    }
+    rows
+}
+
+fn ln_build_lines(mut w: LnWorld, rows: [LnKinRow]) {
+    let mixed: Map<u32, u32> = Map.new()
+    let base: Map<u32, u32> = Map.new()
+    let next: Vec<u32> = Vec.filled(rows.len(), NONE)
+    let types: Vec<u32> = []
+    for turn in 0..2 {
+        for k in 0..rows.len() {
+            let i = if turn == 0 { k } else { rows.len() - 1 - k }
+            let r = rows[i]
+            if (w.family[r.file.to_u64()] == LN_RUBY) != (turn == 0) { continue }
+            w.heirs[r.up.to_u64()] = true
+            next[i] = if r.plain { base.replace(r.type, i.to_u32()) ?? NONE } else { mixed.replace(r.type, i.to_u32()) ?? NONE }
+            types.push(r.type)
+        }
+    }
+    std.slice.sort_u32(mut types.view_of_mut())
+    let last = NONE
+    for t in types {
+        if t == last || w.canon[t.to_u64()] != t { continue }
+        last = t
+        let start = w.line_of.len()
+        let stack: Vec<(u32, bool)> = [(t, false)]
+        while (try stack.pop()).ok() is .Some(top) {
+            let count = w.line_of.len() - start
+            if ln_holds(w.line_of, start, top.0) { continue }
+            if count >= 128 {
+                w.open[t.to_u64()] = true
+                w.endless = true
+                break
+            }
+            w.line_of.push(top.0)
+            w.line_guess.push(top.1)
+            let kin: Vec<(u32, bool)> = []
+            for chain in [mixed.get_cloned(top.0) ?? NONE, base.get_cloned(top.0) ?? NONE] {
+                let i = chain
+                while i != NONE && kin.len() < 256 {
+                    kin.push((rows[i.to_u64()].up, top.1 || rows[i.to_u64()].guess))
+                    i = next[i.to_u64()]
+                }
+            }
+            kin.reverse()
+            for up in kin { stack.push(up) }
+        }
+        w.line_at[t.to_u64()] = start.to_u32()
+        w.line_len[t.to_u64()] = (w.line_of.len() - start).to_u32()
+        for _ in start..w.line_of.len() { w.host_of.push(t) }
+    }
+}
+
+fn ln_holds(list: Vec<u32>, from: u64, x: u32) -> bool {
+    for i in from..list.len() { if list[i] == x { return true } }
+    false
+}
+
+fn ln_index_hosts(mut w: LnWorld) {
+    w.next_host.reserve(w.line_of.len())
+    for e in 0..w.line_of.len() {
+        let up = w.line_of[e]
+        w.next_host.push(if up == w.host_of[e] { NONE } else { w.hosts.replace(up, e.to_u32()) ?? NONE })
+    }
+}
+
+fn ln_index_loads(mut w: LnWorld) {
+    for k in 0..w.own_imports {
+        let i = w.imports[k]
+        if w.family[i.file.to_u64()] != LN_RUBY || i.state != LN_FOUND || i.base == NONE { continue }
+        let to = w.file_of[i.base.to_u64()]
+        if w.script[to.to_u64()] { let _ = w.loads.insert(ln_key(i.file, to)) }
+    }
+}
+
+fn ln_squash(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    for c in b {
+        if c == '/' || c == ':' { break }
+        if c != '_' && c != '-' { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn ln_reshapes(w: LnWorld, mut m: LnMemo, file: u32, owner: u32, t: u32, r: RefFact, name: u32, receiver: u32) -> bool {
+    if ln_tagged(w, name, LN_TAG_SAFE) { return false }
+    if receiver == LN_EMPTY || receiver == LN_SELF {
+        if ln_common(w, name, LN_RUBY) { return false }
+        let own = ln_member(w, mut m, t, name, 2, file, 0)
+        return own.sym == NONE
+    }
+    if r.args == 0 || ln_common(w, name, LN_RUBY) { return false }
+    let (from, count) = ln_path(w, mut m, receiver)
+    count == 0 || !ln_global(w, m.segments[from.to_u64()], LN_RUBY)
+}
+
+fn ln_lib_leaf(path: str) -> str {
+    let b: [u8] = path
+    let at = if path.starts_with("lib/") { 4 } else if std.bytes.rfind(b, b"/lib/") is .Some(x) { x + 5 } else { return "" }
+    let leaf: view str = path[at..]
+    let end = if leaf.ends_with(".rb") { leaf.len() - 3 } else { leaf.len() }
+    ln_squash(leaf[0..end])
+}
+
+fn ln_find_away(mut w: LnWorld, files: [SourceFile]) {
+    for i in w.imports {
+        if i.state != LN_FOUND && w.family[i.file.to_u64()] == LN_RUBY { let _ = w.away.insert(ln_hash(ln_squash(ln_text(w, i.path)))) }
+    }
+    if w.away.len() == 0 { return }
+    for f in w.work {
+        if w.family[f.to_u64()] == LN_RUBY && files[f.to_u64()].path.contains("lib/") { let _ = w.away.remove(ln_hash(ln_lib_leaf(files[f.to_u64()].path))) }
+    }
+}
+
+fn ln_find_open(mut w: LnWorld, mut m: LnMemo, facts: [Facts], refs: LnRefs, qualified: Vec<str>) {
+    for n in 0..w.work.len() {
+        let file = w.work[n]
+        let f = file.to_u64()
+        let k = ln_desk(w, file)
+        let family = w.family[f]
+        let all_open = !w.checked[f]
+        let start = w.first[f]
+        let marks: Vec<(u32, u32)> = []
+        ln_turn(mut m, file)
+        for i in 0..facts[k].refs.len() {
+            let r = facts[k].refs[i]
+            if r.kind == .Inherit || r.kind == .Mention { continue }
+            let at = refs.from[k] + i
+            let owner = if r.owner < facts[k].symbols.len() { start + r.owner } else { start }
+            let name = refs.name[at]
+            let t = ln_type_around(w, owner)
+            let body = ln_has(w, owner, LN_TYPE)
+            if family == LN_RUBY && r.kind == .Call {
+                if r.name == "refine" && (w.refined.len() == 0 || w.refined[w.refined.len() - 1] != file) { w.refined.push(file) }
+                let shapes = ln_tagged(w, name, LN_TAG_SHAPES)
+                if t != NONE && (shapes || (body && ln_reshapes(w, mut m, file, owner, t, r, name, refs.receiver[at]))) { ln_unseal(mut w, t, file) }
+                let outer = shapes || r.name == "include" || r.name == "prepend"
+                if outer && refs.receiver[at] != LN_EMPTY && refs.receiver[at] != LN_SELF {
+                    let p = ln_receiver(w, mut m, file, owner, r.line, refs.receiver[at], 0)
+                    if p.container != NONE { ln_unseal(mut w, p.container, file) }
+                }
+            } else if family == LN_WEB {
+                if name == LN_PROXY || refs.receiver[at] == LN_PROXY { all_open = true }
+                if r.receiver == "Object" && (r.name == "assign" || r.name == "defineProperty" || r.name == "defineProperties" || r.name == "setPrototypeOf") {
+                    if t == NONE { all_open = true } else { ln_unseal(mut w, t, file) }
+                }
+                if body && r.kind != .TypeUse { ln_unseal(mut w, t, file) }
+            } else if family == LN_PYTHON {
+                if r.name == "setattr" || (r.name == "type" && r.args == 3) {
+                    if t == NONE { all_open = true } else { ln_unseal(mut w, t, file) }
+                }
+                if body && r.kind == .Call && LN_LOUD_PYTHON.contains(" ${r.name} ") { ln_unseal(mut w, t, file) }
+                if r.kind == .TypeUse && !LN_QUIET_MARKS.contains(" ${r.name} ") { marks.push((owner, r.line)) }
+            } else if family == LN_RUST && r.kind == .Call && r.args == ANY_ARGS && refs.receiver[at] == LN_EMPTY && !ln_global(w, name, LN_RUST) && !ln_common(w, name, LN_RUST) {
+                if t != NONE && body {
+                    ln_unseal(mut w, t, file)
+                } else if ln_has(w, owner, LN_SPACE) {
+                    all_open = true
+                }
+            }
+        }
+        for s in start..w.first[f + 1] {
+            let at = s.to_u64()
+            if ln_has(w, s, LN_TYPE) {
+                if all_open { ln_unseal(mut w, w.canon[at], file) }
+                let sig: view str = facts[k].symbols[at - start.to_u64()].signature
+                if family == LN_PYTHON {
+                    let meta = sig.contains("metaclass") && !sig.contains("metaclass=ABCMeta") && !sig.contains("metaclass=abc.ABCMeta")
+                    let marked = false
+                    for mark in marks {
+                        if mark.0 == w.owner[at] && mark.1 <= w.start_line[at] && mark.1 + 12 > w.start_line[at] { marked = true }
+                    }
+                    if meta || marked || sig.len() >= 230 { ln_unseal(mut w, w.canon[at], file) }
+                }
+                if family == LN_RUBY {
+                    let whole = ln_whole(w, mut m, qualified, s).to_owned()
+                    let b: [u8] = whole
+                    let top: view str = whole[0..std.bytes.find_byte(b, 0, b.len(), ':')]
+                    let made = sig.contains("Struct.new") || sig.contains("Data.define") || sig.contains("DelegateClass")
+                    let squashed = ln_hash(ln_squash(top))
+                    ln_note(mut m, ln_mix(LN_KEY_AWAY, squashed))
+                    if made || w.away.contains(squashed) || ln_global(w, ln_name(w, mut m, top), LN_RUBY) { ln_unseal(mut w, w.canon[at], file) }
+                }
+            }
+            if w.within[at] != NONE {
+                let own = ln_text(w, w.name[at])
+                if own == "method_missing" || own == "respond_to_missing?" || own == "const_missing" || (family == LN_RUBY && (own == "included" || own == "extended" || own == "inherited" || own == "prepended" || own == "method_added")) || own == "__getattr__" || own == "__getattribute__" {
+                    ln_unseal(mut w, w.within[at], file)
+                }
+            }
+        }
+    }
+}
+
+fn ln_unseal_ruby(mut w: LnWorld) {
+    for s in 0..w.total {
+        if w.family[w.file_of[s.to_u64()].to_u64()] == LN_RUBY { w.open[s.to_u64()] = true }
+    }
+}
+
+struct LnOut {
+    edges: Vec<Edge>
+    loose: Vec<LooseRef>
+    actions: Vec<ActionRow>
+    edge_tally: LnTally
+    loose_tally: LnTally
+}
+
+fn ln_target(w: LnWorld, sym: u32) -> u32 { if ln_has(w, sym, LN_TYPE | LN_SPACE) { w.canon[sym.to_u64()] } else { sym } }
+
+fn ln_rank(c: Certainty) -> u8 {
+    match c {
+        .Proven => 1
+        .Inferred => 2
+        .Ambiguous => 3
+    }
+}
+
+fn ln_kind_code(k: RefKind) -> u64 {
+    match k {
+        .Call => 0
+        .Construct => 1
+        .Import => 2
+        .Inherit => 3
+        .TypeUse => 4
+        .ValueUse => 5
+        .Mention => 6
+    }
+}
+
+fn ln_emit(w: LnWorld, mut m: LnMemo, mut out: LnOut, e: Edge) {
+    ln_touch(w, mut m, e.target)
+    let at = out.edges.len().to_u32()
+    let family = w.family[w.file_of[e.source.to_u64()].to_u64()]
+    let module = e.kind == .Import && (family == LN_WEB || family == LN_LUA) && ln_is_file(w, e.target)
+    let site = if module { 0u64 } else { e.line.to_u64() }
+    let known = ln_seen(mut out.edge_tally, ln_key(e.source, e.target), (site << 3) | ln_kind_code(e.kind), at)
+    if known == NONE {
+        out.edges.push(e)
+        return
+    }
+    let old = out.edges[known.to_u64()]
+    let better = ln_rank(e.certainty) < ln_rank(old.certainty)
+    out.edges[known.to_u64()] = Edge {
+        certainty: if better { e.certainty } else { old.certainty }
+        args: if better { e.args } else { old.args }
+        action: if old.action == .Nothing { e.action } else { old.action }
+        ..old
+    }
+}
+
+fn ln_lose(mut out: LnOut, source: u32, r: RefFact, name: u32, receiver: u32, container: u32, certain: bool) {
+    let kb = (receiver.to_u64() << 32) | (r.line & 268435455).to_u64() << 3 | ln_kind_code(r.kind)
+    let at = out.loose.len().to_u32()
+    let known = ln_seen(mut out.loose_tally, ln_key(source, name), kb, at)
+    if known != NONE {
+        if !certain && out.loose[known.to_u64()].certain { out.loose[known.to_u64()].certain = false }
+        return
+    }
+    out.loose.push(LooseRef {
+        source
+        line: r.line
+        kind: r.kind
+        args: r.args
+        name: r.name.clone()
+        receiver: r.receiver.clone()
+        container
+        certain
+    })
+}
+
+fn ln_sure(how: u8) -> Certainty { if how == LN_SURE { Certainty.Proven } else if how == LN_LIKELY { Certainty.Inferred } else { Certainty.Ambiguous } }
+
+fn ln_arity(w: LnWorld, sym: u32, args: u16) -> bool {
+    if args == ANY_ARGS || w.loose_args[w.file_of[sym.to_u64()].to_u64()] { return true }
+    let own = w.args[sym.to_u64()]
+    let most = (own >> 16).to_u16()
+    args >= own.to_u16() && (most == ANY_ARGS || args <= most)
+}
+
+fn ln_fits(w: LnWorld, sym: u32, args: u16) -> bool {
+    if args == ANY_ARGS { return true }
+    let own = w.args[sym.to_u64()]
+    let most = (own >> 16).to_u16()
+    (w.loose_args[w.file_of[sym.to_u64()].to_u64()] || args >= own.to_u16()) && (most == ANY_ARGS || args <= most)
+}
+
+fn ln_guess(w: LnWorld, mut m: LnMemo, family: u8, name: u32, args: u16, mode: u8, file: u32) -> LnGuess {
+    let nothing = LnGuess { from: 0, count: 0, alone: false, crossed_from: 0, crossed: 0 }
+    if ln_common(w, name, family) || ln_global(w, name, family) || (family == LN_WEB && ln_tagged(w, name, LN_TAG_WRAPS)) { return nothing }
+    let bound = family == LN_RUST || family == LN_BLOOD || family == LN_GO
+    let key = ((name.to_u64() << 32) | (args.to_u64() << 8) | (family.to_u64() << 2) | mode.to_u64(), if bound { w.unit[file.to_u64()] } else if w.vendored[file.to_u64()] { 1 } else { 0 })
+    let before = m.wants.asked
+    let i = ln_all(w, mut m, family, name)
+    if m.guesses.get_view(key) is .Some(row) {
+        let known: LnGuess = LnGuess { from: row.from, count: row.count, alone: row.alone, crossed_from: row.crossed_from, crossed: row.crossed }
+        if m.trace.on { for k in known.crossed_from.to_u64()..(known.crossed_from + known.crossed).to_u64() { ln_note(mut m, m.crossed[k]) } }
+        return known
+    }
+    let start = m.pool.len().to_u32()
+    let crossed_from = m.crossed.len().to_u32()
+    let count: u32 = 0
+    let total: u32 = 0
+    let steps: u64 = 0
+    while i != NONE && count <= 8 {
+        let at = i.to_u64()
+        let kind = w.kind[at]
+        let here = i
+        steps += 1
+        if steps > 4096 {
+            count = 9
+            break
+        }
+        i = w.next_all[at]
+        if kind == .Key || kind == .Section { continue }
+        total += 1
+        let up = w.owner[at]
+        let inside = up != NONE && (ln_has(w, up, LN_TYPE) && up != w.component[w.file_of[at].to_u64()] || w.kind[up.to_u64()] == .Constant || w.kind[up.to_u64()] == .Variable)
+        let calls = ln_has(w, here, LN_CALLS) || (family == LN_RUBY && kind == .Field)
+        if !calls || inside != (mode == 2) || !ln_arity(w, here, args) || !ln_reaches(w, mut m, file, here) { continue }
+        m.pool.push(here)
+        count += 1
+    }
+    if count > 8 {
+        m.pool.truncate(start.to_u64())
+        count = 0
+    }
+    let alone = count == 1 && (total == 1 || family != LN_WEB || mode != 2 || ln_has(w, w.owner[m.pool[start.to_u64()].to_u64()], LN_TYPE))
+    let made = LnGuess { from: start, count, alone, crossed_from, crossed: m.crossed.len().to_u32() - crossed_from }
+    if m.wants.asked == before { m.guesses.insert(key, made) }
+    made
+}
+
+fn ln_adjusted(args: u16, adjust: u8) -> u16 {
+    if args == ANY_ARGS { return args }
+    if adjust == 1 { args.wrapping_add(1) } else if adjust == 2 && args > 0 { args - 1 } else { args }
+}
+
+fn ln_do_call(w: LnWorld, mut m: LnMemo, mut out: LnOut, file: u32, source: u32, r: RefFact, name: u32, receiver: u32) {
+    let family = w.family[file.to_u64()]
+    if family == LN_BASH && r.action != .Nothing { return }
+    if family == LN_OTHER {
+        ln_lose(mut out, source, r, name, receiver, NONE, false)
+        return
+    }
+    let a = ln_call(w, mut m, file, source, r.line, name, receiver, r.args, 0)
+    let args = ln_adjusted(r.args, a.adjust)
+    if a.adjust == 2 && a.sym != NONE && !ln_fits(w, a.sym, args) && ln_fits(w, a.sym, r.args) { args = r.args }
+    if a.how == LN_SPLIT {
+        let fits: Vec<u32> = []
+        for s in m.found {
+            if ln_fits(w, s, args) { fits.push(s) }
+        }
+        let one = fits.len() == 1 && receiver != LN_UNKNOWN
+        for s in if fits.len() == 0 { m.found.clone() } else { move fits } {
+            ln_emit(w, mut m, mut out, Edge { source, target: s, line: r.line, kind: .Call, action: r.action, certainty: if one { .Inferred } else { .Ambiguous }, args })
+        }
+        return
+    }
+    if a.sym != NONE {
+        if family == LN_GO && receiver != LN_EMPTY && w.kind[a.sym.to_u64()] == .Function {
+            let via = ln_imported(w, mut m, file, receiver)
+            if via != NONE {
+                let item = w.imports[via.to_u64()]
+                ln_emit(w, mut m, mut out, Edge { source: w.first[file.to_u64()], target: a.sym, line: item.line, kind: .Import, action: .Nothing, certainty: .Inferred, args: ANY_ARGS })
+            }
+        }
+        let made = ln_has(w, a.sym, LN_TYPE)
+        let kind: RefKind = if made { .Construct } else { r.kind }
+        let how = ln_syntax_evidence(family, a.how)
+        ln_emit(w, mut m, mut out, Edge { source, target: ln_target(w, a.sym), line: r.line, kind, action: r.action, certainty: ln_sure(how), args })
+        if made { ln_link_maker(w, mut m, mut out, file, source, r, a.sym, a.how) }
+        return
+    }
+    if a.mode != 0 && family != LN_STARLARK && family != LN_LUA {
+        let vague = receiver == LN_UNKNOWN
+        let wide = if w.loose_args[file.to_u64()] { ANY_ARGS } else { r.args }
+        let free: u32 = NONE
+        if family == LN_BLOOD && a.mode >= 2 && !ln_common(w, name, family) {
+            let hit = ln_child(w, mut m, ln_space_of(w, source), name, LN_CALLABLE)
+            if ln_has(w, hit.sym, LN_CALLS) && ln_arity(w, hit.sym, ln_adjusted(r.args, 1)) { free = hit.sym }
+        }
+        let (from, count, unique) = if a.mode == 3 {
+            (0u32, 0u32, false)
+        } else {
+            let known = ln_guess(w, mut m, family, name, wide, a.mode, file)
+            (known.from, known.count, known.alone)
+        }
+        if unique { unique = ln_fits(w, m.pool[from.to_u64()], r.args) }
+        let lone_free = free != NONE && count == 0
+        if free != NONE {
+            let certainty: Certainty = if lone_free && !vague { .Inferred } else { .Ambiguous }
+            ln_emit(w, mut m, mut out, Edge { source, target: free, line: r.line, kind: .Call, action: r.action, certainty, args: ln_adjusted(r.args, 1) })
+        }
+        for k in from.to_u64()..(from + count).to_u64() {
+            let certainty: Certainty = if unique && !vague && free == NONE { .Inferred } else { .Ambiguous }
+            ln_emit(w, mut m, mut out, Edge { source, target: m.pool[k], line: r.line, kind: .Call, action: r.action, certainty, args: r.args })
+        }
+        if count > 0 || free != NONE { return }
+    }
+    ln_touch(w, mut m, a.container)
+    ln_lose(mut out, source, r, name, receiver, a.container, a.certain && receiver != LN_UNKNOWN)
+}
+
+fn ln_link_maker(w: LnWorld, mut m: LnMemo, mut out: LnOut, file: u32, source: u32, r: RefFact, t: u32, how: u8) {
+    let c = w.canon[t.to_u64()]
+    let family = w.family[file.to_u64()]
+    let maker = if family == LN_RUBY { LN_INITIALIZE } else if family == LN_WEB { LN_CONSTRUCTOR } else if family == LN_PYTHON { LN_INIT } else if family == LN_RUST || family == LN_BLOOD { LN_NEW } else { return }
+    let hit = ln_member(w, mut m, c, maker, 0, file, 0)
+    if hit.sym == NONE || !ln_has(w, hit.sym, LN_CALLS) { return }
+    if maker == LN_NEW {
+        if hit.sym == source || r.args == ANY_ARGS || !ln_arity(w, hit.sym, r.args) { return }
+    }
+    let worst = if maker == LN_NEW { LN_LIKELY } else { ln_worse(how, hit.how) }
+    ln_emit(w, mut m, mut out, Edge { source, target: hit.sym, line: r.line, kind: .Construct, action: r.action, certainty: ln_sure(worst), args: r.args })
+}
+
+fn ln_do_name(w: LnWorld, mut m: LnMemo, mut out: LnOut, file: u32, source: u32, r: RefFact, name: u32, receiver: u32) {
+    let family = w.family[file.to_u64()]
+    if r.kind == .Construct && name == LN_SUPER {
+        ln_do_call(w, mut m, mut out, file, source, r, name, LN_EMPTY)
+        return
+    }
+    let hit = ln_hit(NONE, LN_NONE)
+    if family != LN_OTHER {
+        if r.kind == .Inherit {
+            hit = ln_parent_hit(w, mut m, file, source, r.line, receiver, name)
+        } else {
+            let want = if r.kind == .ValueUse { LN_ANY } else { LN_TYPES }
+            if receiver == LN_EMPTY || receiver == LN_UNKNOWN {
+                if receiver == LN_EMPTY { hit = ln_named_type(w, mut m, file, source, name, want) }
+            } else {
+                hit = ln_qualified_name(w, mut m, file, source, receiver, name, want)
+                if hit.sym == NONE && r.kind == .ValueUse {
+                    let p = ln_receiver(w, mut m, file, source, r.line, receiver, 0)
+                    if p.container != NONE {
+                        let own = ln_member(w, mut m, p.container, name, 0, file, 0)
+                        if own.sym != NONE && own.how != LN_SPLIT { hit = ln_hit(own.sym, ln_worse(own.how, p.how)) }
+                    }
+                }
+            }
+            if hit.sym == NONE && r.kind == .Construct && family == LN_PYTHON {
+                ln_do_call(w, mut m, mut out, file, source, RefFact { kind: .Call, ..r.clone() }, name, receiver)
+                return
+            }
+        }
+    }
+    if hit.sym == NONE {
+        ln_lose(mut out, source, r, name, receiver, NONE, false)
+        return
+    }
+    let how = if r.kind == .Construct { ln_syntax_evidence(family, hit.how) } else { hit.how }
+    ln_emit(w, mut m, mut out, Edge { source, target: ln_target(w, hit.sym), line: r.line, kind: r.kind, action: r.action, certainty: ln_sure(how), args: r.args })
+    if r.kind == .Construct && ln_has(w, hit.sym, LN_TYPE) { ln_link_maker(w, mut m, mut out, file, source, r, hit.sym, hit.how) }
+}
+
+fn ln_mention_file(w: LnWorld, mut m: LnMemo, files: [SourceFile], file: u32, text: str) -> LnHit {
+    let b: [u8] = text
+    let path: view str = text[0..std.bytes.find_byte(b, 0, b.len(), '#')]
+    if path.len() == 0 { return ln_hit(NONE, LN_NONE) }
+    let own = files[ln_desk(w, file)].path.clone()
+    for dir in [ln_dir(own).to_owned(), ""] {
+        if ln_join(dir, path) is .Some(to) {
+            if m.trace.on {
+                ln_note(mut m, ln_mix(LN_KEY_STEM, ln_hash(ln_head_stem(to))))
+            }
+            let i = ln_file(w.paths, to)
+            if i != NONE { return ln_hit(w.first[ln_shelved(w, i).to_u64()], LN_SURE) }
+            if path.contains("/") && w.paths.dirs.contains_str(to) { return ln_hit(NONE, LN_ELSEWHERE) }
+        }
+    }
+    let .Some(tail) = ln_join("", path) else { return ln_hit(NONE, LN_NONE) }
+    let i = if w.paths.tails.get_view_str(ln_base(tail)) is .Some(head) { head } else { NONE }
+    m.found.clear()
+    let steps: u64 = 0
+    while i != NONE && steps < 256 && m.found.len() <= 8 {
+        let own: view str = if w.sparse { w.near.shelf[i.to_u64()].path } else { files[i.to_u64()].path }
+        if own.ends_with(tail) && (own.len() == tail.len() || own.byte(own.len() - tail.len() - 1) == '/') { m.found.push(w.first[ln_shelved(w, i).to_u64()]) }
+        i = w.paths.next_tail[i.to_u64()]
+        steps += 1
+    }
+    if m.found.len() == 1 { return ln_hit(m.found[0], LN_LIKELY) }
+    if m.found.len() > 1 && m.found.len() <= 8 { return LnHit { sym: m.found[0], how: LN_SPLIT } }
+    ln_hit(NONE, LN_NONE)
+}
+
+fn ln_head_stem(path: str) -> view str { if path.len() == 0 { "/" } else { ln_plain_stem(ln_base(path)) } }
+
+fn ln_shelved(w: LnWorld, i: u32) -> u32 { if w.sparse { w.near.shelf_ids[i.to_u64()] } else { i } }
+
+fn ln_stem_name(w: LnWorld, mut m: LnMemo, files: [SourceFile], f: u32) -> str {
+    if !w.sparse { return ln_base(ln_stem(files[f.to_u64()].path)).to_owned() }
+    if w.near.paths.get_view(f) is .Some(path) { return ln_base(ln_stem(path)).to_owned() }
+    let _ = m.wants.paths.insert(f)
+    m.wants.asked += 1
+    ""
+}
+
+fn ln_mention_fits(w: LnWorld, mut m: LnMemo, files: [SourceFile], sym: u32, from: u32, count: u32) -> bool {
+    let o = w.owner[sym.to_u64()]
+    for back in 1..count {
+        let want = m.segments[(from + count - 1 - back).to_u64()]
+        if o == NONE || want == NONE { return false }
+        if ln_is_file(w, o) {
+            return back + 1 == count && ln_stem_name(w, mut m, files, w.file_of[o.to_u64()]) == ln_text(w, want)
+        }
+        if w.name[o.to_u64()] != want { return false }
+        o = w.owner[o.to_u64()]
+    }
+    true
+}
+
+fn ln_mention_name(w: LnWorld, mut m: LnMemo, files: [SourceFile], qualified: Vec<str>, name: u32) -> LnHit {
+    let (from, count) = ln_path(w, mut m, name)
+    if count == 0 { return ln_hit(NONE, LN_NONE) }
+    let text: view str = ln_text(w, name)
+    let last = m.segments[(from + count - 1).to_u64()]
+    let key = if last == NONE { name } else { last }
+    ln_ask_all(w, mut m, 8, key)
+    m.found.clear()
+    let exact: u32 = NONE
+    for turn in 1u32..9 {
+        let family = turn & 7
+        if family == 0 && m.found.len() > 0 { break }
+        let i = ln_head(w.all, w.total + 2 + family, key)
+        let steps: u64 = 0
+        while i != NONE && steps < 512 && m.found.len() <= 8 {
+            let at = i.to_u64()
+            let here = ln_target(w, i)
+            let sym = i
+            i = w.next_all[at]
+            steps += 1
+            if w.kind[at] == .Section || !ln_mention_fits(w, mut m, files, sym, from, count) || m.found.contains(here) { continue }
+            if ln_whole(w, mut m, qualified, sym) == text { exact = here }
+            m.found.push(here)
+        }
+        if i != NONE && steps >= 512 { return ln_hit(NONE, LN_NONE) }
+    }
+    if m.found.len() == 1 { return ln_hit(m.found[0], if exact != NONE && count > 1 { LN_SURE } else { LN_LIKELY }) }
+    if m.found.len() > 1 && m.found.len() <= 8 { return LnHit { sym: m.found[0], how: LN_SPLIT } }
+    ln_hit(NONE, LN_NONE)
+}
+
+fn ln_do_mention(w: LnWorld, mut m: LnMemo, mut out: LnOut, files: [SourceFile], qualified: Vec<str>, file: u32, source: u32, r: RefFact, name: u32) {
+    let text: view str = r.name
+    let hit = ln_hit(NONE, LN_NONE)
+    if text.contains("/") || text.contains(".") { hit = ln_mention_file(w, mut m, files, file, text) }
+    if hit.how == LN_ELSEWHERE { return }
+    if hit.sym == NONE && !text.contains("/") { hit = ln_mention_name(w, mut m, files, qualified, name) }
+    if hit.how == LN_SPLIT {
+        for s in m.found.clone() {
+            ln_emit(w, mut m, mut out, Edge { source, target: s, line: r.line, kind: .Mention, action: r.action, certainty: .Ambiguous, args: r.args })
+        }
+        return
+    }
+    if hit.sym == NONE {
+        ln_lose(mut out, source, r, name, LN_EMPTY, NONE, false)
+        return
+    }
+    ln_emit(w, mut m, mut out, Edge { source, target: hit.sym, line: r.line, kind: .Mention, action: r.action, certainty: ln_sure(hit.how), args: r.args })
+}
+
+fn ln_do_import(w: LnWorld, mut m: LnMemo, mut out: LnOut, i: LnImport) {
+    let source = w.first[i.file.to_u64()]
+    ln_turn(mut m, i.file)
+    let to = if i.state == LN_FOUND { i.target } else if i.state == LN_NAMELESS { i.base } else { NONE }
+    let certainty: Certainty = if i.guess { .Inferred } else { .Proven }
+    if (w.family[i.file.to_u64()] == LN_WEB || w.family[i.file.to_u64()] == LN_JAVA || w.family[i.file.to_u64()] == LN_STARLARK || w.family[i.file.to_u64()] == LN_LUA) && i.base != NONE && i.base != to && ln_is_file(w, i.base) {
+        ln_emit(w, mut m, mut out, Edge { source, target: i.base, line: i.line, kind: .Import, action: .Nothing, certainty, args: ANY_ARGS })
+    }
+    if to != NONE {
+        ln_emit(w, mut m, mut out, Edge { source, target: ln_target(w, to), line: i.line, kind: .Import, action: .Nothing, certainty, args: ANY_ARGS })
+        return
+    }
+    let row = RefFact { kind: .Import, name: ln_text(w, i.path).to_owned(), receiver: "", owner: 0, line: i.line, args: ANY_ARGS, action: .Nothing, operand: "" }
+    let certain = i.state == LN_BROKEN
+    ln_lose(mut out, source, row, i.path, LN_EMPTY, NONE, certain)
+}
+
+fn ln_whole(w: LnWorld, mut m: LnMemo, qualified: Vec<str>, sym: u32) -> view str {
+    if !w.sparse { return qualified[sym.to_u64()] }
+    if w.near.wholes.get_view(sym) is .Some(text) { return text }
+    let _ = m.wants.wholes.insert(sym)
+    m.wants.asked += 1
+    w.near.blank
+}
+
+fn ln_link_file(w: LnWorld, mut m: LnMemo, mut out: LnOut, files: [SourceFile], facts: [Facts], qualified: Vec<str>, refs: LnRefs, file: u32) {
+    let f = ln_desk(w, file)
+    let start = w.first[file.to_u64()]
+    if facts[f].symbols.len() == 0 { return }
+    ln_turn(mut m, file)
+    for k in 0..facts[f].refs.len() {
+        let r = facts[f].refs[k]
+        let source = if r.owner < facts[f].symbols.len() { start + r.owner } else { start }
+        let at = refs.from[f] + k
+        let name = refs.name[at]
+        let receiver = refs.receiver[at]
+        if r.action != .Nothing {
+            out.actions.push(ActionRow { source, line: r.line, action: r.action, name: r.name.clone(), operand: r.operand.clone() })
+        }
+        if name == LN_EMPTY || (name == LN_THROW && r.action == .Raises) { continue }
+        ln_link_ref(w, mut m, mut out, files, qualified, file, source, r, name, receiver)
+    }
+}
+
+fn ln_link_ref(w: LnWorld, mut m: LnMemo, mut out: LnOut, files: [SourceFile], qualified: Vec<str>, file: u32, source: u32, r: RefFact, name: u32, receiver: u32) {
+    if r.kind == .Call {
+        ln_do_call(w, mut m, mut out, file, source, r, name, receiver)
+    } else if r.kind == .Mention {
+        ln_do_mention(w, mut m, mut out, files, qualified, file, source, r, name)
+    } else {
+        ln_do_name(w, mut m, mut out, file, source, r, name, receiver)
+    }
+}
+
+pub fn link_facts(files: [SourceFile], facts: [Facts]) -> Linked {
+    let whole = ln_link_all(files, facts, false)
+    Linked { qualified: std.mem.take(mut whole.qualified), edges: std.mem.take(mut whole.out.edges), loose: std.mem.take(mut whole.out.loose), actions: std.mem.take(mut whole.out.actions) }
+}
+
+struct LnFull {
+    w: LnWorld
+    m: LnMemo
+    out: LnOut
+    refs: LnRefs
+    kin: Vec<LnKinRow>
+    qualified: Vec<str>
+    words: LnCount
+}
+
+struct LnCount {
+    own: Vec<u32>
+    files: Vec<u32>
+    import: u64
+    bind: u64
+    heard: u64
+    early: u64
+}
+
+fn ln_mark_all(mut w: LnWorld, files: [SourceFile], qualified: Vec<str>) {
+    let hash: Vec<u64> = Vec.with_capacity(w.names.len())
+    for text in w.names.keys_view() { hash.push(ln_hash(text)) }
+    let mark: Vec<u64> = Vec.with_capacity(w.total.to_u64() + 2)
+    for s in 0..w.total {
+        let at = s.to_u64()
+        let f = w.file_of[at].to_u64()
+        let family = w.family[f]
+        if w.kind[at] == .File {
+            mark.push(ln_mix(LN_KEY_FILE, ln_hash(files[f].path)))
+        } else if (family == LN_RUBY || family == LN_BLOOD) && w.flags[at] & (LN_TYPE | LN_SPACE) != 0 {
+            mark.push(ln_mix(LN_KEY_SPACE + family.to_u64(), ln_hash(qualified[at])))
+        } else {
+            let up = if w.owner[at] == NONE { w.first[f] } else { w.owner[at] }
+            mark.push(ln_mix(mark[up.to_u64()] ^ ln_kind_rank(w.kind[at]), hash[w.name[at].to_u64()]))
+        }
+    }
+    mark.push(ln_mix(LN_KEY_ROOT, 1))
+    mark.push(ln_mix(LN_KEY_ROOT, 2))
+    w.hash = move hash
+    w.mark = move mark
+}
+
+fn ln_kind_rank(k: SymbolKind) -> u64 { store_symbol_kind_code(k).to_u64() }
+
+fn ln_note_spaces(w: LnWorld, mut m: LnMemo, qualified: Vec<str>) {
+    for s in 0..w.total {
+        let f = w.file_of[s.to_u64()]
+        let family = w.family[f.to_u64()]
+        if (family != LN_RUBY && family != LN_BLOOD) || w.kind[s.to_u64()] == .File { continue }
+        ln_turn(mut m, f)
+        let whole: view str = qualified[s.to_u64()]
+        if w.flags[s.to_u64()] & (LN_TYPE | LN_SPACE) != 0 { ln_note(mut m, ln_mix(LN_KEY_SPACE, ln_hash(whole))) }
+        let up: view str = ln_outer(w, whole, s)
+        if up.len() > 0 { ln_note(mut m, ln_mix(LN_KEY_SPACE, ln_hash(up))) }
+    }
+}
+
+fn ln_count_new(w: LnWorld, mut m: LnMemo, traced: bool) -> LnCount {
+    if !traced { return LnCount { own: [], files: [], import: 0, bind: 0, heard: 0, early: 0 } }
+    m.trace.heard.sort_u64()
+    LnCount { own: Vec.filled(w.names.len(), NONE), files: Vec.filled(w.names.len(), 0), import: 0, bind: 0, heard: 0, early: m.trace.heard.len() }
+}
+
+fn ln_count_one(mut c: LnCount, f: u32, name: u32) {
+    if name == NONE { return }
+    let at = name.to_u64()
+    if c.own[at] == f { return }
+    c.own[at] = f
+    c.files[at] += 1
+}
+
+fn ln_count_words(w: LnWorld, mut m: LnMemo, refs: LnRefs, f: u32, mut c: LnCount) {
+    let at = f.to_u64()
+    for s in w.first[at] + 1..std.num.max(w.first[at + 1], w.first[at] + 1) {
+        ln_count_one(mut c, f, w.name[s.to_u64()])
+        ln_count_one(mut c, f, w.returns[s.to_u64()])
+    }
+    for i in refs.from[at]..refs.from[at + 1] {
+        ln_count_one(mut c, f, refs.name[i])
+        ln_count_one(mut c, f, refs.receiver[i])
+    }
+    while c.bind < w.bind_owner.len() && w.file_of[w.bind_owner[c.bind].to_u64()] == f {
+        for name in [w.bind_name[c.bind], w.bind_type[c.bind], w.bind_call[c.bind], w.bind_receiver[c.bind]] { ln_count_one(mut c, f, name) }
+        c.bind += 1
+    }
+    while c.import < w.imports.len() && w.imports[c.import].file == f {
+        let i = w.imports[c.import]
+        for name in [i.path, i.local, i.name] { ln_count_one(mut c, f, name) }
+        c.import += 1
+    }
+    if w.family[at] == LN_RUST && w.crates.path[at].len() > 0 && w.crates.above[at] != NONE {
+        if w.names.index_of_str_opt(ln_leaf(w.crates.path[at])) is .Some(i) { ln_count_one(mut c, f, i.to_u32()) }
+    }
+    if !m.trace.on { return }
+    ln_turn(mut m, f)
+    while c.heard < c.early && m.trace.heard[c.heard] >> 32 <= f.to_u64() {
+        ln_keep_heard(w, mut m, c, f, m.trace.heard[c.heard].to_u32())
+        c.heard += 1
+    }
+    for i in c.early..m.trace.heard.len() { ln_keep_heard(w, mut m, c, f, m.trace.heard[i].to_u32()) }
+    m.trace.heard.truncate(c.early)
+}
+
+fn ln_keep_heard(w: LnWorld, mut m: LnMemo, c: LnCount, f: u32, name: u32) {
+    if c.own[name.to_u64()] != f { ln_note(mut m, ln_mix(LN_KEY_WORD, w.hash[name.to_u64()])) }
+}
+
+fn ln_out_new(room: u64) -> LnOut {
+    LnOut {
+        edges: Vec.with_capacity(room)
+        loose: []
+        actions: []
+        edge_tally: ln_tally_new()
+        loose_tally: ln_tally_new()
+    }
+}
+
+fn ln_out_turn(mut out: LnOut) {
+    out.edge_tally.now += 1
+    out.edge_tally.used = 0
+    out.loose_tally.now += 1
+    out.loose_tally.used = 0
+}
+
+fn ln_link_all(files: [SourceFile], facts: [Facts], traced: bool) -> LnFull {
+    let refs = LnRefs { name: [], receiver: [], from: [] }
+    let w = ln_world(files, facts, mut refs)
+    let qualified: Vec<str> = Vec.with_capacity(w.total.to_u64())
+    for s in 0..w.total {
+        let text = ln_qualify(w, facts, files, qualified, s)
+        qualified.push(text)
+    }
+    ln_join_declared_modules(mut w, files, facts)
+    ln_unify(mut w, qualified)
+    ln_name_crates(mut w, files, facts)
+    ln_mark_units(mut w)
+    if traced { ln_mark_all(mut w, files, qualified) }
+    let m = ln_memo_with(if traced { ln_trace_on(w) } else { ln_trace_off() })
+    if traced { ln_note_spaces(w, mut m, qualified) }
+    ln_find_imports(mut w, mut m, files, facts)
+    ln_resolve_imports(mut w, mut m, files, facts)
+    ln_next_memo(mut m)
+    if ln_join_impls(mut w, mut m) {
+        for s in 0..w.total {
+            let at = s.to_u64()
+            if w.family[w.file_of[at].to_u64()] != LN_RUST { continue }
+            let c = w.canon[at]
+            let joined = c != s && ln_has(w, s, LN_TYPE)
+            let text = if joined && c < s { qualified[c.to_u64()].clone() } else { ln_qualify(w, facts, files, qualified, if joined { c } else { s }) }
+            qualified[at] = text
+        }
+        ln_unify(mut w, qualified)
+    }
+    ln_next_memo(mut m)
+    ln_reach_wants(mut w, files, facts)
+    ln_index_reach(mut w, mut m, refs)
+    ln_index_bindings(mut w)
+    ln_place_within(mut w)
+    ln_next_memo(mut m)
+    let kin = ln_inherits(mut w, mut m, facts, refs)
+    ln_build_lines(mut w, kin)
+    ln_index_hosts(mut w)
+    ln_index_loads(mut w)
+    ln_find_away(mut w, files)
+    ln_next_memo(mut m)
+    ln_find_open(mut w, mut m, facts, refs, qualified)
+    if w.refined.len() > 0 { ln_unseal_ruby(mut w) }
+    ln_next_memo(mut m)
+    let out = ln_out_new(refs.name.len() + w.imports.len())
+    let words = ln_count_new(w, mut m, traced)
+    let next_import: u64 = 0
+    for f in 0..w.family.len() {
+        ln_out_turn(mut out)
+        while next_import < w.imports.len() && w.imports[next_import].file <= f {
+            ln_do_import(w, mut m, mut out, w.imports[next_import])
+            next_import += 1
+        }
+        ln_link_file(w, mut m, mut out, files, facts, qualified, refs, f.to_u32())
+        if traced { ln_count_words(w, mut m, refs, f.to_u32(), mut words) }
+    }
+    LnFull { w: move w, m: move m, out: move out, refs: move refs, kin: move kin, qualified: move qualified, words: move words }
+}

@@ -1,6 +1,6 @@
 # Benchmark evidence
 
-No independently reproducible comparative result for this release is published here yet. The benchmark material described below is a methodology record, not a ranking or a claim about this release's speed or accuracy. A result remains pending until its inputs, program versions, raw samples, and scoring are available for independent review.
+The [recorded comparisons](../benchmarks/comparison.md) cover rbench with Veins 0.14.0 and a separate prepared-lookup pilot with the 0.15.0 preview. The older plugin description below documents the original protocol. The run record specifies the plugin version and measures used for each chart.
 
 ## What the benchmark measures
 
@@ -19,5 +19,3 @@ The plugin describes its references as compiler or parser derived for some code-
 ## Publication gate
 
 A publishable run should include the exact runner and plugin revisions and hashes, all subject revisions and acquisition instructions, case and truth data with provenance, program binaries and versions, configuration, host and isolation details, raw per-sample outputs and exit statuses, exclusions and failures, and reproducible aggregation instructions. Review the output adapters against actual answers, including ambiguous names and truncated output. State which measures include startup, indexing, refresh, and parsing. Report timeouts and missing cells instead of treating them as zero or dropping them. Publish only data and source for which redistribution is authorized, and identify any unavailable inputs and their effect on reproducibility.
-
-Until that evidence accompanies a run, no winner, performance ratio, coverage rate, or cross-version conclusion is asserted here.

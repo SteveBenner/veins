@@ -1,0 +1,721 @@
+{
+  "source_sha256": {
+    "A": "71718265cca6e8ef1296f584c1cb4e75dd6d50ab94cd8ebd483c2e4c88d0652c",
+    "B": "bf326c80dc5dd0ed2d72e4b53fdf5ae79b81f747ef070806b3b06f94c8fa036f"
+  },
+  "python": "3.14.4",
+  "fixture_sha256": {
+    "graphlib.py": "1cfcffd2270ce6b96f300671a88932a3873438d7eb74004431852439fcdd976a",
+    "queue.py": "5c2a0057e95a12f5de3e5c7d3f8de747eaea7139a5eb64626f185d93f48f8b79",
+    "statistics.py": "b7558385a2005432c0ae74a222866316bf4f9c3ed448555659e7014b1077173a",
+    "calendar.py": "071c962f9000d42c565b92bae4063e1b7f615ae2db4f574e7c682c41f99c5146",
+    "heapq.py": "f2d644de141a488db66fc13608a794ef5f2d33162299f6751ea92c3cb0b4c9ea"
+  },
+  "scope": "prepared CLI wall time including process launch and output capture",
+  "machines": {
+    "A": [
+      {
+        "symbol": "TopologicalSorter",
+        "expected": {
+          "file": "graphlib.py",
+          "line": 41,
+          "source": "class TopologicalSorter:"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              1615835,
+              971160,
+              828020,
+              1088431,
+              920925
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 19241828
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              669848463,
+              922545976,
+              668730266,
+              926230127,
+              669784974
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1467985007
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              70473888,
+              81085344,
+              60627664,
+              64495773,
+              63002770
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 528439999
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              7697855,
+              4338836,
+              4266079,
+              3399495,
+              3623137
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5207935727
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              2810667,
+              2783155,
+              2704276,
+              2451780,
+              2861232
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 26565760
+          }
+        }
+      },
+      {
+        "symbol": "PriorityQueue",
+        "expected": {
+          "file": "queue.py",
+          "line": 280,
+          "source": "class PriorityQueue(Queue):"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              1148966,
+              811870,
+              826418,
+              1189932,
+              1285412
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 19241828
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              668788466,
+              926860595,
+              670193153,
+              934876921,
+              928422629
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1467985007
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              67360161,
+              55682556,
+              68501090,
+              68421721,
+              73640164
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 528439999
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              3831750,
+              4053919,
+              4163816,
+              4632480,
+              4523574
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5207935727
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              2431091,
+              2280367,
+              2466327,
+              3413873,
+              3369931
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 26565760
+          }
+        }
+      },
+      {
+        "symbol": "heappush",
+        "expected": {
+          "file": "heapq.py",
+          "line": 133,
+          "source": "def heappush(heap, item):"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              1427960,
+              2535608,
+              2492727,
+              1054797,
+              2275989
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 19241828
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              688229419,
+              717973057,
+              679707431,
+              937057901,
+              965753343
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1467985007
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              89525819,
+              92194748,
+              75721847,
+              79206353,
+              85536601
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 528439999
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              5387853,
+              6526729,
+              6031225,
+              6039150,
+              4885096
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5207935727
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              3286001,
+              4869937,
+              4432653,
+              3325025,
+              4058197
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 26565760
+          }
+        }
+      },
+      {
+        "symbol": "median",
+        "expected": {
+          "file": "statistics.py",
+          "line": 327,
+          "source": "def median(data):"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              1337591,
+              1036152,
+              1161359,
+              1096766,
+              1339154
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 19241828
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              719549598,
+              708932852,
+              742902924,
+              945907847,
+              946361372
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1467985007
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              82913258,
+              90072879,
+              87721929,
+              92986109,
+              76110830
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 528439999
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              6068174,
+              4771171,
+              5440982,
+              6869555,
+              8448199
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5207935727
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              3232190,
+              2726617,
+              3287976,
+              3503272,
+              3558756
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 26565760
+          }
+        }
+      },
+      {
+        "symbol": "monthrange",
+        "expected": {
+          "file": "calendar.py",
+          "line": 167,
+          "source": "def monthrange(year, month):"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              1634430,
+              1120451,
+              1056571,
+              1283959,
+              1214579
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 19241828
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              711288090,
+              702098714,
+              690339977,
+              970374210,
+              948630358
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1467985007
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              73385484,
+              90444549,
+              91710215,
+              68959775,
+              91865407
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 528439999
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              5171264,
+              4389992,
+              6489769,
+              4679828,
+              4785698
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5207935727
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              3068852,
+              3301802,
+              3256165,
+              3522147,
+              2991627
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 26565760
+          }
+        }
+      }
+    ],
+    "B": [
+      {
+        "symbol": "TopologicalSorter",
+        "expected": {
+          "file": "graphlib.py",
+          "line": 41,
+          "source": "class TopologicalSorter:"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              2087506,
+              2122922,
+              1815063,
+              1561505,
+              1709569
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 22637992
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              720028866,
+              970981935,
+              726655758,
+              974701065,
+              974246286
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1303592961
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              87129626,
+              86151920,
+              91151406,
+              84736034,
+              85228534
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 758728651
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              6864522,
+              3953604,
+              4640083,
+              3920212,
+              4099533
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5268813033
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              4692029,
+              3731895,
+              3605691,
+              3721926,
+              3839052
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 52172334
+          }
+        }
+      },
+      {
+        "symbol": "PriorityQueue",
+        "expected": {
+          "file": "queue.py",
+          "line": 280,
+          "source": "class PriorityQueue(Queue):"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              2057681,
+              1583105,
+              1920388,
+              1723133,
+              1359672
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 22637992
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              723446740,
+              972924163,
+              722685423,
+              975543242,
+              1975138859
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1303592961
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              94341370,
+              81370016,
+              85511216,
+              84820210,
+              84590014
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 758728651
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              5143302,
+              4728375,
+              4595811,
+              5584066,
+              4161739
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5268813033
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              3466695,
+              3326265,
+              3429526,
+              4156950,
+              3550269
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 52172334
+          }
+        }
+      },
+      {
+        "symbol": "heappush",
+        "expected": {
+          "file": "heapq.py",
+          "line": 133,
+          "source": "def heappush(heap, item):"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              1868763,
+              1497126,
+              1817598,
+              1610295,
+              1811487
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 22637992
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              727740823,
+              972517292,
+              728902539,
+              989912839,
+              1978718722
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1303592961
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              84331978,
+              85691970,
+              83487057,
+              85243362,
+              84256398
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 758728651
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              4384019,
+              4630394,
+              6004473,
+              4302068,
+              5633016
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5268813033
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              3379784,
+              3893503,
+              3694866,
+              3360178,
+              3696950
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 52172334
+          }
+        }
+      },
+      {
+        "symbol": "median",
+        "expected": {
+          "file": "statistics.py",
+          "line": 327,
+          "source": "def median(data):"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              1822537,
+              1383576,
+              1621355,
+              1625834,
+              1889050
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 22637992
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              720425619,
+              974134990,
+              729785651,
+              977614989,
+              1974188402
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1303592961
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              81128189,
+              80668290,
+              87765380,
+              88755470,
+              87537429
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 758728651
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              5092808,
+              4324329,
+              4717465,
+              4662383,
+              5657050
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5268813033
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              3590112,
+              3345020,
+              3687452,
+              3287543,
+              3336143
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 52172334
+          }
+        }
+      },
+      {
+        "symbol": "monthrange",
+        "expected": {
+          "file": "calendar.py",
+          "line": 167,
+          "source": "def monthrange(year, month):"
+        },
+        "engines": {
+          "Veins": {
+            "version": "0.15.0",
+            "elapsed_ns": [
+              2019490,
+              1668883,
+              1989365,
+              1883119,
+              1741608
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 22637992
+          },
+          "CBM": {
+            "version": "0.12.1",
+            "elapsed_ns": [
+              721443449,
+              979041775,
+              723987789,
+              978433812,
+              976117783
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 1303592961
+          },
+          "CodeGraph": {
+            "version": "1.6.7",
+            "elapsed_ns": [
+              88326418,
+              81391456,
+              86456352,
+              81018937,
+              84182481
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 758728651
+          },
+          "XERJ": {
+            "version": "v1.0.0-rc.108",
+            "elapsed_ns": [
+              4439001,
+              4426889,
+              4928956,
+              3840796,
+              4093192
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 5268813033
+          },
+          "BloodGraph": {
+            "version": "0.1.0",
+            "elapsed_ns": [
+              3571347,
+              3406433,
+              5517403,
+              3390984,
+              4468555
+            ],
+            "expected_location_hits": 5,
+            "setup_ns": 52172334
+          }
+        }
+      }
+    ]
+  }
+}
